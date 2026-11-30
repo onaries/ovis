@@ -1,42 +1,64 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState, type Dispatch, type FormEvent, type ReactNode, type SetStateAction } from "react";
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type Dispatch, type FormEvent, type MutableRefObject, type ReactNode, type SetStateAction } from "react";
 import { createPortal } from "react-dom";
-import { Check, RefreshCw, X } from "lucide-react";
+import { Check, Copy, RefreshCw, Smartphone, X } from "lucide-react";
 
 import "./ConnectPhoneDialog.css";
 import "./DevicesPanel.css";
 
-import type { Machine } from "../../shared/machines.ts";
+import { ADDRESS_PC_FAILURES, type AddressPcFailure, type Machine } from "../../shared/machines.ts";
 import type { AddPcPreset } from "../lib/actions.ts";
-import { indexedAccountStore, type AccountSession } from "../lib/account/store.ts";
-import { pcAccountStatus } from "../lib/account/join.ts";
+import { indexedAccountStore, type AccountProvider, type AccountSession } from "../lib/account/store.ts";
+import { pcAccountStatus, type PcAccountStatus } from "../lib/account/join.ts";
 import { listOfferedPc } from "../lib/account/addThisPc.ts";
+import { cancelPcMove, MOVE_STATUS_MS, moveThisPc, pcMoveStatus } from "../lib/account/movePc.ts";
 import { decodeOffer } from "../../shared/relay-offer.ts";
 import { AccountService } from "../lib/account/service.ts";
+import type { AddConnectionTab } from "../lib/addConnectionRequest.ts";
 import { ACCOUNT_QR_ALONE_MS, ACCOUNT_QR_POLL_MS, ACCOUNT_QR_WATCH_EVENT, accountQrFindings, accountQrNoticeWaiting, accountQrPending, addedBy, holdAccountQrNotice, resetAccountQrWatch, stopAccountQrWatch, takeAccountQrNotice, watchEndedAccountQr, type AccountQrBaseline, type AccountQrStray } from "../lib/accountQrWatch.ts";
-import { ApiError, endPairing, fetchDevices, findSshCandidates, findTailnetPcs, requestRelayOffer, revokeAllDevices, revokeDevice, startPairing, type RelayOffer, type SshCandidate } from "../lib/api.ts";
+import { addAddressPc, ApiError, endPairing, fetchDevices, fetchListAccount, fetchRemoteAccess, findSshCandidates, findTailnetPcs, openTailscaleApp, requestRelayOffer, revokeAllDevices, revokeDevice, serveOnTailscale, startPairing, type RelayOffer, type SshCandidate } from "../lib/api.ts";
 import { apiFetch } from "../lib/api-request-id.ts";
 import { copyText } from "../lib/clipboard.ts";
 import { useT } from "../lib/i18n.ts";
-import type { PhonePlan } from "../lib/phone.ts";
+import { tailscalePlan, type PhonePlan } from "../lib/phone.ts";
+import { reachablePcs, reachableState, savedAt, type ReachableFacts, type ReachablePc, type ReachableState } from "../lib/reachablePcs.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { usePhoneSheetBack } from "../lib/sheetHistory.ts";
 import { useSheetSwipe } from "../lib/sheets.ts";
 import { nativeModalOver, useFocusTrap } from "../lib/useFocusTrap.ts";
 import { announcePairingCode, announceQrCodeEnded, DEVICES_CHANGED_EVENT, inRelayShell, PAIRING_CODE_EVENT, tellOtherWindowsQrCodeEnded, type AnnouncedCode, type RelayState } from "../lib/useRelay.ts";
-import type { PairedDevice, PairingCode } from "../../shared/protocol.ts";
+import type { AccountMoveAnswer, PairedDevice, PairingCode, PortalStatus, RemoteAccess } from "../../shared/protocol.ts";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import { PROVIDER_NAMES } from "./AccountPcs.tsx";
+import { methodRefusalText } from "./AccountMethods.tsx";
+import type { LinkRefusal } from "../lib/account/useLinkPageSignIn.ts";
+import { AddThisPc, useSignInAgainHere, type SignedInHere } from "./AccountSection.tsx";
 import { PhonePanel, QrReveal, ShareLink } from "./PhonePanel.tsx";
 import { QrCode } from "./QrCode.tsx";
 import { failureText, openOwnOffer, RelayPairing, statusText } from "./RelayPanel.tsx";
 import { RelaySignIn } from "./RelaySignIn.tsx";
-import { RelayAccountPcs } from "./RelayAccountPcs.tsx";
+import { atDots } from "./RelayAddPc.tsx";
 import { SettingsQuery, Toggle } from "./SettingsControls.tsx";
 import { PortalPanel } from "./PortalPanel.tsx";
 import { usePortal } from "../lib/portal.ts";
 import { CompactPair } from "./CompactPair.tsx";
+import { ExternalLink } from "../lib/externalLink.ts";
 
-export type ConnectTab = "ssh" | "devices" | "relay";
+/**
+ * The ways to connect are the tabs (the relay, Tailscale, a typed address): each adds a PC its own way, and under that
+ * shows the QR code a phone scans to connect that same way (PhoneScan).
+ */
+export type ConnectTab = AddConnectionTab;
+
+const TAILSCALE_DOWNLOAD = "https://tailscale.com/download";
+/** Tailscale's download page for the platform this PC's server reports (RemoteAccess.platform) */
+const TAILSCALE_DOWNLOADS: Readonly<Record<string, string>> = { darwin: `${TAILSCALE_DOWNLOAD}/mac`, win32: `${TAILSCALE_DOWNLOAD}/windows`, linux: `${TAILSCALE_DOWNLOAD}/linux` };
+/** how often an open Tailscale step reads this PC's Tailscale again, so it moves on by itself once Tailscale is on */
+export const TAILSCALE_POLL_MS = 3000;
+/** the command that lets this Linux user run `tailscale serve` without root, shown only after Tailscale refused it for want of it */
+const TAILSCALE_OPERATOR = "sudo tailscale set --operator=$USER";
+
+/** an address the SSH tab takes for another PC's Ovis rather than SSH: any http(s) scheme, as a browser reads `https:host` too */
+const OVIS_ADDRESS = /^https?:/i;
 
 const PHONE_QUERY = "(pointer: coarse), (max-width: 768px)";
 
@@ -51,29 +73,94 @@ export function sameNameRelayDevice(devices: readonly PairedDevice[], label: str
 
 export const relayOffered = (relay: RelayState): boolean => !relay.unsupported && relay.status !== null && !inRelayShell();
 
+/**
+ * the relay's first state is still on its way on a page that may offer it: the tab may come, so nothing is drawn in its
+ * stead. A read that failed is no longer pending, so a relay that never answers leaves the account card in place.
+ */
+export const relayPending = (relay: RelayState): boolean => !relay.unsupported && relay.status === null && !relay.readFailed && !inRelayShell();
+
+/**
+ * The QR code of a PC in an account: this PC's page in the hosted app (the Ovis app opens it), which signs in with
+ * `provider` (this page's own sign-in, when it is that account's) and then joins the PC as a device of the account.
+ * No code, key or token: whoever scans it still needs that account, and the PC's approval.
+ */
+export function signInLink(app: string, serverId: string, provider: AccountProvider | null): string {
+  return `${new URL(app).origin}/s/${serverId}/${provider === null ? "" : `#sign-in=${provider}`}`;
+}
+
+/**
+ * This PC's page in the hosted app (signInLink without a sign-in), the address its QR code opens, to paste in any
+ * browser. Copying asks nothing of the PC; where the browser will not copy, the address is selected instead.
+ */
+function PcAddress({ url }: { readonly url: string }) {
+  const t = useT();
+  const shown = useRef<HTMLElement>(null);
+  const [copied, setCopied] = useState(false);
+  const label = copied ? t("Copied") : t("Copy address");
+  return (
+    <p className="connect-pc-address" data-testid="connect-pc-address">
+      <span className="connect-pc-address-label">{t("This PC's address")}</span>
+      <code ref={shown}>{url}</code>
+      <button type="button" className="icon-button" aria-label={label} title={label} onClick={() => void copyText(url, shown.current).then(setCopied)}>
+        {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+      </button>
+    </p>
+  );
+}
+
 const relayOn = (relay: RelayState): boolean => relay.status !== null && relay.status.blocked === null && relay.status.phase !== "off";
 
 /**
- * SSH is the owner's, on a page of this PC (not the hosted shell, not a device that only watches); the relay's tab is
- * the owner's on a direct page of a PC that has the relay.
+ * The relay's tab is the owner's on a direct page of a PC that has the relay; Tailscale and SSH (an SSH login, or another
+ * PC's Ovis by its https address) add a PC from here, the owner's on a page of this PC (not the hosted shell, not a
+ * device that only watches).
  */
 export function connectTabs({ sshOffered, relay, readOnly }: { sshOffered: boolean; relay: RelayState; readOnly: boolean }): ConnectTab[] {
-  return [...(sshOffered ? ["ssh" as const] : []), "devices", ...(relayOffered(relay) && !readOnly ? ["relay" as const] : [])];
+  return [...(relayOffered(relay) && !readOnly ? ["relay" as const] : []), ...(sshOffered ? ["tailscale" as const, "ssh" as const] : [])];
 }
 
-export function openingTab({ tabs, phone, noticeWaiting, hasAccount }: { tabs: readonly ConnectTab[]; phone: boolean; noticeWaiting: boolean; hasAccount: boolean }): ConnectTab {
+/**
+ * The tab the dialog shows until one is picked: the relay, but only where the page has the Ovis account. Without it the
+ * relay tab is the relay's own pairing, so the window opens on the first way that adds a PC instead. Null with no tab:
+ * the window then shows what a phone scans alone (a phone's page, the hosted shell, a device that only watches).
+ */
+export function openingTab({ tabs, noticeWaiting, hasAccount, asked = null }: { tabs: readonly ConnectTab[]; noticeWaiting: boolean; hasAccount: boolean; asked?: ConnectTab | null }): ConnectTab | null {
+  // the setup checklist's Connect your phone asks for the relay, which needs no Tailscale
+  if (asked !== null && tabs.includes(asked)) return asked;
   if (noticeWaiting && hasAccount && tabs.includes("relay")) return "relay";
-  return phone && tabs.includes("devices") ? "devices" : tabs[0]!;
+  return tabs.find((way) => way !== "relay" || hasAccount) ?? tabs[0] ?? null;
 }
 
 export interface RelayAccount {
   service: string;
   onOpen: () => void;
-  onSignedIn: () => void;
+  /** `home`: the sign-in is to the account this PC is already in, with its relay on, so nothing is left to do here
+   * (closedBySignIn); with the relay off the tab stays, with the relay's switch */
+  onSignedIn: (home: boolean) => void;
+  /** this PC's step-2 switch, as Settings reads it: only then does Add this PC try the one press */
+  opensAll?: () => boolean;
+}
+
+/**
+ * What a sign-in on the relay tab closes. One with nothing left to do here (`home`) closes the sheet, and Settings stays
+ * open on the page that now shows the account and its PCs; a sheet the setup checklist's Connect your phone opened
+ * (`asked`) goes on to the main screen, where that step began.
+ */
+export function closedBySignIn(home: boolean, asked: ConnectTab | null): "nothing" | "sheet" | "settings" {
+  if (!home) return "nothing";
+  return asked === null ? "sheet" : "settings";
 }
 
 export interface ConnectPhoneDialogProps {
+  /** the tab it was asked to open on (the setup checklist's Connect your phone: the relay), until another is picked */
+  asked?: ConnectTab | null;
+  pcAddFromAccount?: PcAccountStatus["pcAddFromAccount"];
+  onAccountSetup?: () => void;
   plan: PhonePlan;
+  /** what Tailscale alone offers a phone (tailscalePlan), for the Tailscale tab; `plan` when omitted */
+  tailscale?: PhonePlan;
+  /** the platform this PC's server reports (RemoteAccess.platform): which Tailscale download and app this PC takes */
+  platform?: string | undefined;
   pairUrl: string | null;
   relay: RelayState;
   /** a watching device or a Portal visitor: it reads, and starts nothing */
@@ -84,6 +171,8 @@ export interface ConnectPhoneDialogProps {
   canPair: boolean;
   signedIn: boolean;
   accountId?: string | null;
+  /** how this page is signed in: the relay tab's QR code for a PC in this account opens that sign-in on the phone */
+  provider?: AccountProvider | null;
   /**
    * Signed in, with this PC in that account and its relay on: a new device joins by signing in to the
    * same account, and a device already in it approves it once by picking the matching number
@@ -95,6 +184,13 @@ export interface ConnectPhoneDialogProps {
   machines: readonly Machine[];
   onConnectMachine: (machine: Machine) => void;
   /**
+   * Add PC over SSH adds a PC to the account here (this PC's own window, signed in to the account this PC is in:
+   * sshAddOffered): the relay tab then lists the PCs this PC can reach, each with Add (ReachablePcList)
+   */
+  addsOverSsh?: boolean;
+  /** the relay IDs of the account's PCs, so the relay tab's list says which are in it already */
+  accountPcs?: readonly string[];
+  /**
    * The relay tab's QR code may put this PC in an account, and the dialog then says which and by which device, and asks
    * about a device nobody vouched for: while that can still come, or is on screen, a device that pairs does not close
    * the dialog (`held`).
@@ -104,7 +200,7 @@ export interface ConnectPhoneDialogProps {
   onClose: () => void;
 }
 
-export function ConnectPhoneDialog({ plan, pairUrl, relay, readOnly, closesGate, canPair, signedIn, accountId = null, joinBySignIn, account, onAddPc, machines, onConnectMachine, onPairingHeld, onRevokedAll, onClose }: ConnectPhoneDialogProps) {
+export function ConnectPhoneDialog({ asked = null, plan: givenPlan, tailscale: givenTailscale = givenPlan, platform: givenPlatform, pairUrl, relay, readOnly, closesGate, canPair, signedIn, accountId = null, provider = null, joinBySignIn, account, onAddPc, machines, onConnectMachine, addsOverSsh = false, accountPcs, pcAddFromAccount, onAccountSetup, onPairingHeld, onRevokedAll, onClose }: ConnectPhoneDialogProps) {
   const t = useT();
   const id = useId();
   const surface = useFocusTrap<HTMLDivElement>(true);
@@ -124,19 +220,42 @@ export function ConnectPhoneDialog({ plan, pairUrl, relay, readOnly, closesGate,
   }, [onClose, surface]);
 
   const phone = useMediaQuery(PHONE_QUERY);
+  // what this PC's Tailscale says now, read again while a Tailscale step is up (useTailscaleWatch) or after a serve
+  const [fresh, setFresh] = useState<RemoteAccess | null>(null);
+  const plan = fresh !== null && tailscaleStepKind(givenPlan) ? tailscalePlan(fresh) : givenPlan;
+  const tailscale = fresh !== null && tailscaleStepKind(givenTailscale) ? tailscalePlan(fresh) : givenTailscale;
+  const platform = fresh?.platform ?? givenPlatform;
   const tabs = connectTabs({ sshOffered: onAddPc !== null && !readOnly && !inRelayShell(), relay, readOnly });
   const hasAccount = account !== null;
-  const [chosen, setChosen] = useState<ConnectTab>(() => openingTab({ tabs, phone, noticeWaiting: accountQrNoticeWaiting(), hasAccount }));
+  // until a tab is picked, the opening one follows the tabs as they arrive (the relay's state comes a moment later)
+  const [chosen, setChosen] = useState<ConnectTab | null>(() => asked ?? (accountQrNoticeWaiting() && hasAccount ? "relay" : null));
+  const found = useFoundPcs(machines, tabs.includes("tailscale"));
+  const inAccount = useMemo(() => new Set(accountPcs), [accountPcs]);
   useEffect(() => {
     if (!hasAccount) return;
     const onWatch = (event: Event) => { if ((event as CustomEvent<{ notice: boolean }>).detail.notice) setChosen("relay"); };
     window.addEventListener(ACCOUNT_QR_WATCH_EVENT, onWatch);
     return () => window.removeEventListener(ACCOUNT_QR_WATCH_EVENT, onWatch);
   }, [hasAccount]);
-  const tab = tabs.includes(chosen) ? chosen : tabs[0]!;
+  const tab = chosen !== null && tabs.includes(chosen) ? chosen : openingTab({ tabs, noticeWaiting: false, hasAccount, asked });
+  // until the relay's state comes, which tab opens is not known: nothing is mounted, so no pairing code is made unasked
+  const waiting = !readOnly && relayPending(relay);
   const opened = useRef(new Set<ConnectTab>());
-  opened.current.add(tab);
-  const label: Record<ConnectTab, string> = { ssh: "SSH", devices: t("Phones and devices"), relay: t("Ovis relay") };
+  if (tab !== null && !waiting) opened.current.add(tab);
+  const label: Record<ConnectTab, string> = { relay: t("Ovis relay"), tailscale: "Tailscale", ssh: "SSH" };
+  const { status: portal } = usePortal();
+  const local = localWays({ plan, readOnly, canPair, portal });
+  const tailnet = localWays({ plan: tailscale, readOnly, canPair, portal: null });
+  // one pairing code for both tabs that show one: the PC keeps one pending code, so a second would end the first
+  const sharedCode = useRef<SharedCode>({ code: null, asking: false, waiting: new Set(), wanted: false, views: new Set() });
+  // the six-digit code a device types where it opens this PC's Ovis: under the relay tab, else under SSH. Where the
+  // relay tab's top offers it beside the account QR code (AccountQr `pairHere`: online, this PC's relay ID known), that
+  // is its one place
+  const codeTab: ConnectTab = tabs.includes("relay") ? "relay" : "ssh";
+  const codeOnTop = addsOverSsh && tabs.includes("tailscale") && relay.status?.phase === "online" && relay.status.blocked === null
+    && machines.some((machine) => machine.kind === "local" && machine.server_id !== undefined);
+  const pairByCode = local.code && <PairByCode shared={sharedCode} phone={phone} />;
+  useTailscaleWatch(!waiting && ((tab === "tailscale" && tailnet.tailscaleStep !== null) || (tab === null && local.tailscaleStep !== null)), setFresh);
 
   return createPortal(
     <SettingsQuery.Provider value={[]}>
@@ -146,25 +265,43 @@ export function ConnectPhoneDialog({ plan, pairUrl, relay, readOnly, closesGate,
           <h1 className="modal-title" id={`${id}-title`} tabIndex={-1}>{t("Add a connection")}</h1>
           <button type="button" className="icon-button" aria-label={t("Close")} onClick={onClose}><X aria-hidden="true" /></button>
         </header>
-        <div className="modal-body connect-phone-body">
-          {tabs.length > 1 && (
+        {/* the tabs stay put above the body, which scrolls: a long tab (many PCs) never hides its phone part below the window */}
+        {tabs.length > 0 && (
+          <div className="connect-tabs-bar">
             <div className="segmented connect-tabs" role="group" aria-label={t("How to connect")}>
               {tabs.map((way) => <button key={way} type="button" aria-pressed={tab === way} data-tab={way} onClick={() => setChosen(way)}>{label[way]}</button>)}
+            </div>
+          </div>
+        )}
+        <div className="modal-body connect-phone-body">
+          {waiting && <p className="settings-hint" role="status" data-testid="connect-pending">{t("Loading…")}</p>}
+          {tab === null && !waiting && <LocalWay plan={plan} pairUrl={pairUrl} readOnly={readOnly} local={local} phone={phone} platform={platform} onAccess={setFresh} />}
+          {opened.current.has("tailscale") && tabs.includes("tailscale") && (
+            <div className="connect-tab" data-tab-panel="tailscale" hidden={tab !== "tailscale"}>
+              {/* the phone's QR code and code first: the list of tailnet PCs can be long */}
+              <PhoneScan>
+                {tailnet.address !== null ? (
+                  tailnet.code ? <CodeRoute pairUrl={tailnet.address} startAtOnce={tab === "tailscale"} shared={sharedCode} phone={phone} compact /> : <PhonePanel url={tailnet.address} phone={phone} />
+                ) : tailnet.tailscaleStep !== null ? <TailscaleStep step={tailnet.tailscaleStep} platform={platform} onAccess={setFresh} /> : null}
+                {(tailscale.kind === "served" || tailnet.tailscaleStep !== null) && <p className="settings-hint">{t("The phone needs the Tailscale app turned on too.")}</p>}
+              </PhoneScan>
+              <TailscaleTab found={found} onAddPc={onAddPc!} onConnectMachine={onConnectMachine} />
             </div>
           )}
           {opened.current.has("ssh") && tabs.includes("ssh") && (
             <div className="connect-tab" data-tab-panel="ssh" hidden={tab !== "ssh"}>
-              <SshTab machines={machines} onAddPc={onAddPc!} onConnectMachine={onConnectMachine} />
-            </div>
-          )}
-          {opened.current.has("devices") && (
-            <div className="connect-tab" data-tab-panel="devices" hidden={tab !== "devices"}>
-              <DevicesTab plan={plan} pairUrl={pairUrl} readOnly={readOnly} canPair={canPair} phone={phone} />
+              <SshTab found={found} machines={machines} onAddPc={onAddPc!} onConnectMachine={onConnectMachine} />
+              {codeTab === "ssh" && pairByCode}
+              {portal?.supported === true && <PortalRow readOnly={readOnly} status={portal} />}
             </div>
           )}
           {opened.current.has("relay") && tabs.includes("relay") && (
             <div className="connect-tab" data-tab-panel="relay" hidden={tab !== "relay"}>
-              <RelayTab relay={relay} closesGate={closesGate} signedIn={signedIn} accountId={accountId} joinBySignIn={joinBySignIn} account={account} phone={phone} active={tab === "relay"} onPairingHeld={onPairingHeld} onRevokedAll={onRevokedAll} machines={machines} onConnectMachine={onConnectMachine} />
+              <RelayTab relay={relay} closesGate={closesGate} signedIn={signedIn} accountId={accountId} provider={provider} joinBySignIn={joinBySignIn} account={account} phone={phone}
+                pcAddFromAccount={pcAddFromAccount} onAccountSetup={onAccountSetup}
+                active={tab === "relay"} onPairingHeld={onPairingHeld} onRevokedAll={onRevokedAll} machines={machines} onConnectMachine={onConnectMachine} addsOverSsh={addsOverSsh && tabs.includes("tailscale")} pairShared={sharedCode} />
+              {codeTab === "relay" && !codeOnTop && pairByCode}
+              {addsOverSsh && tabs.includes("tailscale") && <ReachablePcList found={found} accountPcs={inAccount} onAddPc={onAddPc!} />}
             </div>
           )}
         </div>
@@ -175,152 +312,680 @@ export function ConnectPhoneDialog({ plan, pairUrl, relay, readOnly, closesGate,
   );
 }
 
-type FoundSource = "herdr" | SshCandidate["source"];
-const SOURCE_LABEL: Record<FoundSource, string> = { herdr: "herdr", ssh_config: "ssh config", tailscale: "Tailscale" };
-
 /**
- * SSH: the PCs found, each with Connect (saved in herdr, its own dialog), Add (Add PC with its address) or Added,
- * then a field for any other address. A window the server will not tell (an open LAN window, Portal, the relay)
- * gets the field; one refused as owner_only (an open LAN window: the relay shell and a Portal visitor show no SSH tab)
- * is told where the list can be seen, so an empty tab is not taken for a PC that knows none.
+ * The PCs this PC's server could reach over SSH (its ssh config, its Tailscale login), for the Tailscale and SSH
+ * tabs. A window the server will not tell (owner_only, read_only) gets an empty list that says nothing of the PC
+ * (`unread`); one refused as owner_only is told where the list can be seen, so an empty tab is not taken for a PC that
+ * knows none.
  */
-export function SshTab({ machines, onAddPc, onConnectMachine }: { machines: readonly Machine[]; onAddPc: (preset?: AddPcPreset) => void; onConnectMachine: (machine: Machine) => void }) {
-  const t = useT();
+export type FoundPcs = ReturnType<typeof useFoundPcs>;
+
+/** read once per dialog, for both tabs, so their lists, version rules and retry agree; `enabled` false reads nothing */
+export function useFoundPcs(machines: readonly Machine[], enabled = true) {
   const [found, setFound] = useState<SshCandidate[] | null>(null);
   const [failed, setFailed] = useState(false);
+  // refused or failed: the empty list is not the PC's answer
+  const [unread, setUnread] = useState(false);
   // the server keeps its list from this window (owner_only): one line above the field says where it can be seen
   const [withheld, setWithheld] = useState(false);
   const [reads, setReads] = useState(0);
-  const [typed, setTyped] = useState("");
-  const [outdated, setOutdated] = useState<ReadonlySet<string>>(new Set());
+  // what each PC of the Tailscale login says of itself, by its MagicDNS name: its Ovis's age and its relay ID
+  const [tailnet, setTailnet] = useState<ReachableFacts["tailnet"]["pcs"]>(new Map());
   const [tailnetRead, setTailnetRead] = useState(false);
   useEffect(() => {
+    if (!enabled) return;
     let live = true;
     setTailnetRead(false);
     findTailnetPcs().then(({ pcs }) => {
-      if (live) setOutdated(new Set(pcs.filter((pc) => pc.outdated).map((pc) => new URL(pc.url).hostname.toLowerCase())));
+      if (live) setTailnet(new Map(pcs.map((pc) => [new URL(pc.url).hostname.toLowerCase(), { outdated: pc.outdated, server_id: pc.server_id ?? null }])));
     }, () => undefined).finally(() => { if (live) setTailnetRead(true); });
     return () => { live = false; };
-  }, [reads]);
+  }, [reads, enabled]);
   useEffect(() => {
+    if (!enabled) return;
     let live = true;
     setFailed(false);
+    setUnread(false);
     setWithheld(false);
     findSshCandidates().then(({ pcs }) => { if (live) setFound(pcs); }, (error: unknown) => {
       const refused = error instanceof ApiError && (error.code === "owner_only" || error.code === "read_only");
       if (!refused) console.warn("Ovis: the PCs to add over SSH could not be read", error instanceof Error ? error.name : error);
       if (!live) return;
       setFound([]);
+      setUnread(true);
       setFailed(!refused);
       // a watching device (read_only) adds no PC: it is told nothing new
       setWithheld(error instanceof ApiError && error.code === "owner_only");
     });
     return () => { live = false; };
-  }, [reads]);
-  const saved = machines.filter((machine) => machine.herdr_profile_id !== undefined && machine.action_required === "connect");
-  const added = (destination: string) => machines.some(({ target }) => target?.destination === destination && (target.port ?? 22) === 22 && target.session === undefined);
-  const add = (event: FormEvent) => {
-    event.preventDefault();
-    const destination = typed.trim();
-    if (destination !== "") onAddPc({ destination });
-  };
-  const row = (key: string, name: string, detail: string | null, source: FoundSource, action: ReactNode) => (
-    <li key={key} className="connect-found-row">
-      <span className="connect-found-name">{name}</span>
-      {detail !== null && <span className="connect-found-detail">{detail}</span>}
-      <span className="connect-found-source">{SOURCE_LABEL[source]}</span>
-      {action}
-    </li>
-  );
+  }, [reads, enabled]);
+  const rows = useMemo(() => found === null ? null : reachablePcs(found), [found]);
+  // until the Tailscale PCs' Ovis is known (it asks each PC, a few seconds), one of them waits, so an older one is not added
+  const facts = { machines, tailnet: { read: tailnetRead, pcs: tailnet } };
+  const rowState = (row: ReachablePc, accountPcs?: ReadonlySet<string>): ReachableState => reachableState(row, accountPcs === undefined ? facts : { ...facts, accountPcs });
+  const stateOf = (pc: SshCandidate): ReachableState => rowState(reachablePcs([pc])[0]!);
+  const retry = () => { setFound(null); setReads((count) => count + 1); };
+  const saved = (row: ReachablePc): Machine | undefined => savedAt(row, machines);
+  return { found, rows, unread, failed, withheld, stateOf, rowState, saved, retry };
+}
+
+/** The found list's failure with Try again, or where a list this window is refused can be seen. */
+function FoundPcsTrouble({ failed, withheld, retry }: { failed: boolean; withheld: boolean; retry: () => void }) {
+  const t = useT();
   return (
     <>
-      <p className="settings-description">{t("Add another PC over SSH.")}</p>
-      {found === null ? <p className="settings-hint" role="status">{t("Looking for PCs…")}</p> : (saved.length > 0 || found.length > 0) && (
-        <div className="connect-found">
-          <ul className="connect-found-list">
-            {saved.map((machine) => row(`herdr:${machine.id}`, machine.name, machine.target?.destination ?? null, "herdr",
-              <button type="button" className="btn" onClick={() => onConnectMachine(machine)}>{t("Connect")}</button>))}
-            {found.map((pc) => row(`${pc.source}:${pc.destination}`, pc.name, pc.detail, pc.source, added(pc.destination)
-              ? <span className="connect-found-added"><Check aria-hidden="true" />{t("Added")}</span>
-              : pc.tailnet !== undefined && outdated.has(pc.tailnet.toLowerCase())
-              ? <span className="settings-hint">{t("Update Ovis on that PC to 0.5 first.")}</span>
-              : <button type="button" className="btn" disabled={pc.tailnet !== undefined && !tailnetRead} aria-label={t("Add {name}", { name: pc.name })} onClick={() => onAddPc({ destination: pc.destination, name: pc.name })}>{t("Add")}</button>))}
-          </ul>
-        </div>
-      )}
       {failed && (
         <div className="connect-found-failed" role="alert">
           <p className="settings-hint">{t("The PCs this PC knows could not be read.")}</p>
-          <button type="button" className="btn" onClick={() => { setFound(null); setReads((count) => count + 1); }}><RefreshCw aria-hidden="true" />{t("Try again")}</button>
+          <button type="button" className="btn" onClick={retry}><RefreshCw aria-hidden="true" />{t("Try again")}</button>
         </div>
       )}
       {withheld && <p className="settings-hint" role="status">{t("See the PCs this PC knows on this PC itself, or from a device paired with it directly.")}</p>}
-      <form className="connect-ssh-form" onSubmit={add}>
-        <label className="settings-label" htmlFor="connect-ssh-address">{t("Or type an SSH address")}</label>
-        <div className="connect-ssh-field">
-          <input id="connect-ssh-address" className="input" type="text" value={typed} placeholder="user@host" autoComplete="off" spellCheck={false} autoCapitalize="off" autoCorrect="off" onChange={(event) => setTyped(event.target.value)} />
-          <button type="submit" className="btn" disabled={typed.trim() === ""}>{t("Add")}</button>
-        </div>
-      </form>
-    </>
-  );
-}
-
-function DevicesTab({ plan, pairUrl, readOnly, canPair, phone }: { plan: PhonePlan; pairUrl: string | null; readOnly: boolean; canPair: boolean; phone: boolean }) {
-  const t = useT();
-  const { status: portal } = usePortal();
-  const address = plan.kind === "here" || plan.kind === "served";
-  const pairs = canPair && !readOnly;
-  const portalShown = portal?.supported === true && (portal.phase !== "idle" || (portal.usable && portal.blocked === null));
-  if (!address && !pairs && !portalShown) return <p className="settings-description">{t("Open Ovis on the PC itself to add a connection.")}</p>;
-  return (
-    <>
-      {address && (
-        <section className="connect-section" aria-label="Tailscale">
-          <p className="settings-label">Tailscale</p>
-          <PhonePanel url={plan.url} phone={phone} />
-        </section>
-      )}
-      {pairs && (
-        <section className="connect-section" aria-label={t("Pairing code")}>
-          <p className="settings-label">{t("Pairing code")}</p>
-          <CodeRoute pairUrl={inRelayShell() ? null : pairUrl} startAtOnce phone={phone} compact />
-        </section>
-      )}
-      {portalShown && (
-        <section className="connect-section" aria-label="Portal">
-          <PortalPanel readOnly={readOnly} />
-        </section>
-      )}
     </>
   );
 }
 
 /**
- * The Ovis relay, the owner's on a direct page. With an account, either state ends in AccountQr: the relay's QR code
- * behind a press for a PC in no account, and for a PC that is in one how a device is added instead, with no QR code.
+ * Tailscale: the PCs of this PC's Tailscale login, one row a machine as Tailscale's own machine list has them (the ssh
+ * config aliases that reach one are that row, reachablePcs), then a field for a PC not in the list, connected as the
+ * SSH tab connects a typed one.
  */
-export function RelayTab({ relay, closesGate, signedIn, accountId = null, joinBySignIn, account, phone, active = true, onPairingHeld, onRevokedAll, machines = [], onConnectMachine }: {
+export function TailscaleTab({ found: { rows, unread, failed, withheld, rowState, retry }, onAddPc, onConnectMachine }: {
+  found: FoundPcs; onAddPc: (preset?: AddPcPreset) => void; onConnectMachine: (machine: Machine) => void;
+}) {
+  const t = useT();
+  const pcs = rows?.filter((pc) => pc.way === "tailscale") ?? null;
+  return (
+    <>
+      <p className="settings-description">{t("The PCs of this Tailscale login. Connect goes over SSH, with nothing to install there.")}</p>
+      {pcs === null ? <p className="settings-hint" role="status">{t("Looking for PCs…")}</p>
+        : pcs.length > 0 ? (
+          <div className="connect-found">
+            <ul className="connect-found-list connect-reach-list">
+              {pcs.map((pc) => {
+                const state = rowState(pc);
+                return (
+                  <li key={pc.key} className="connect-found-row">
+                    <span className="connect-found-name">{pc.name}</span>
+                    <span className="connect-found-detail">{atDots(pc.address)}</span>
+                    {state === "added" ? <span className="connect-found-added"><Check aria-hidden="true" />{t("Added")}</span>
+                      : state === "outdated" ? <span className="settings-hint">{t("Update Ovis on that PC to 0.5 first.")}</span>
+                      : <button type="button" className="btn" disabled={state === "waiting"} aria-label={`${t("Connect")} ${pc.name}`} onClick={() => onAddPc({ destination: pc.destination, name: pc.name })}>{t("Connect")}</button>}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>
+        ) : !unread && <p className="settings-hint" role="status">{t("No other PC of this Tailscale login was found.")}</p>}
+      <FoundPcsTrouble failed={failed} withheld={withheld} retry={retry} />
+      <TypedPcForm label={t("A PC not in the list")} placeholder={t("user@host or address")} onAddPc={onAddPc} onConnectMachine={onConnectMachine} />
+    </>
+  );
+}
+
+/**
+ * The relay tab's other PCs, where Add PC over SSH adds a PC to the account (this PC's own window, signed in to the
+ * account this PC is in): the Tailscale login's PCs and the ssh config's hosts in one list, the Tailscale tab's rows
+ * with their way. Add, and a PC typed at the foot, open Add PC with that host filled in and Add it to my account
+ * ticked, which reaches that PC's own Ovis over SSH, offers to install it, and adds it to the account
+ * (docs/account.md "Adding a PC over SSH"). A PC in the account, here already or with an older Ovis says so instead.
+ */
+export function ReachablePcList({ found: { rows, failed, withheld, rowState, saved, retry }, accountPcs, onAddPc }: {
+  found: FoundPcs; accountPcs: ReadonlySet<string>; onAddPc: (preset?: AddPcPreset) => void;
+}) {
+  const t = useT();
+  const id = useId();
+  const [typed, setTyped] = useState("");
+  // another PC's https address is no SSH address: the add over SSH cannot take it (the SSH tab's Add by address can)
+  const [notSsh, setNotSsh] = useState(false);
+  const host = typed.trim();
+  const way: Record<ReachablePc["way"], string> = { tailscale: "Tailscale", ssh_config: t("SSH config") };
+  const add = (event: FormEvent) => {
+    event.preventDefault();
+    if (host === "") return;
+    if (OVIS_ADDRESS.test(host)) { setNotSsh(true); return; }
+    onAddPc({ destination: host });
+  };
+  return (
+    <section className="connect-reachable">
+      <p className="settings-description">{t("Other PCs this PC can reach. Add goes in over SSH, installs Ovis there if it is missing, and adds it to your account.")}</p>
+      {rows === null ? <p className="settings-hint" role="status">{t("Looking for PCs…")}</p>
+        : rows.length > 0 && (
+          <ul className="connect-found-list connect-reach-list">
+            {rows.map((pc) => {
+              const state = rowState(pc, accountPcs);
+              // a PC saved here that is not in the account is added on that same PC, never as a second one
+              const here = state === "open" ? saved(pc) : undefined;
+              return (
+                <li key={pc.key} className="connect-found-row" data-reachable-state={state}>
+                  <span className="connect-found-name">{pc.name}</span>
+                  <span className="connect-found-detail">{way[pc.way]} · {atDots(pc.address)}</span>
+                  {state === "in-account" ? <span className="connect-found-added"><Check aria-hidden="true" />{t("In your account")}</span>
+                    : state === "added" ? <span className="connect-found-added"><Check aria-hidden="true" />{t("Added")}</span>
+                    : state === "outdated" ? <span className="settings-hint">{t("Update Ovis on that PC to 0.5 first.")}</span>
+                    : <button type="button" className="btn" disabled={state === "waiting"} aria-label={`${t("Add")} ${pc.name}`} onClick={() => onAddPc({ destination: pc.destination, name: pc.name, ...(here === undefined ? {} : { machine_id: here.id }) })}>{t("Add")}</button>}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      <FoundPcsTrouble failed={failed} withheld={withheld} retry={retry} />
+      <form className="connect-ssh-form" onSubmit={add}>
+        <label className="settings-label" htmlFor={`${id}-host`}>{t("A PC not in the list")}</label>
+        <div className="connect-ssh-field">
+          <input id={`${id}-host`} className="input" type="text" value={typed} placeholder="user@host" autoComplete="off" spellCheck={false} autoCapitalize="off" autoCorrect="off" aria-invalid={notSsh || undefined} aria-describedby={notSsh ? `${id}-not-ssh` : undefined} onChange={(event) => { setNotSsh(false); setTyped(event.target.value); }} />
+          <button type="submit" className="btn" disabled={host === ""}>{t("Add")}</button>
+        </div>
+        {notSsh && <p className="settings-hint" id={`${id}-not-ssh`} role="alert">{t("Enter an SSH address, such as user@host.")}</p>}
+      </form>
+    </section>
+  );
+}
+
+function addressFailureText(t: ReturnType<typeof useT>, error: unknown): string {
+  const code = error instanceof ApiError && typeof error.code === "string" && error.code.startsWith("address_pc_") ? error.code.slice("address_pc_".length) : null;
+  const failure: AddressPcFailure | undefined = ADDRESS_PC_FAILURES.find((known) => known === code);
+  switch (failure) {
+    case "address": return t("Enter only that PC's Ovis address, starting with https://");
+    case "target": return t("That address cannot be another PC's Ovis.");
+    case "code": return t("Type the six-digit code that PC shows.");
+    case "wrong_code": return t("That code is wrong, spent or expired. Show a new code on that PC and type it.");
+    case "waiting": return t("That PC refuses codes for a while after wrong ones. Wait a minute, then try again.");
+    case "unreachable": return t("No PC answered at that address. Check it, and that Ovis runs there.");
+    case "not_ovis": return t("No Ovis that pairs devices answered at that address. Update Ovis there, or check the address.");
+    case "added": return t("That PC is already added.");
+    case "self": return t("That address is this PC's own Ovis.");
+    default: return t("That PC could not be added. Try again.");
+  }
+}
+
+/**
+ * A PC typed in, the SSH and Tailscale tabs' one connect for it: an SSH alias, user@host or a tailnet name opens Add PC
+ * with it (the host's fingerprint first); another PC's https address opens AddressPcForm with it, where the code that PC
+ * shows is typed. `byAddressLink`: Add by address, a text link under the field, opens that form empty.
+ */
+function TypedPcForm({ label, placeholder, byAddressLink = false, onAddPc, onConnectMachine }: {
+  label: string; placeholder: string; byAddressLink?: boolean; onAddPc: (preset?: AddPcPreset) => void; onConnectMachine: (machine: Machine) => void;
+}) {
+  const t = useT();
+  const id = useId();
+  const [typed, setTyped] = useState("");
+  // the address form, once opened: with the address it opens on (an https address typed in the field moves there)
+  const [byAddress, setByAddress] = useState<string | null>(null);
+  const address = typed.trim();
+  const add = (event: FormEvent) => {
+    event.preventDefault();
+    if (address === "") return;
+    if (OVIS_ADDRESS.test(address)) { setByAddress(address); setTyped(""); return; }
+    onAddPc({ destination: address });
+  };
+  return (
+    <>
+      <form className="connect-ssh-form" onSubmit={add}>
+        <label className="settings-label" htmlFor={`${id}-address`}>{label}</label>
+        <div className="connect-ssh-field">
+          <input id={`${id}-address`} className="input" type="text" value={typed} placeholder={placeholder} autoComplete="off" spellCheck={false} autoCapitalize="off" autoCorrect="off" aria-describedby={address === "" ? undefined : `${id}-kind`} onChange={(event) => setTyped(event.target.value)} />
+          <button type="submit" className="btn" disabled={address === ""}>{t("Connect")}</button>
+        </div>
+        {address !== "" && !OVIS_ADDRESS.test(address) && <p className="settings-hint" id={`${id}-kind`} role="status" data-address-kind="ssh">{t("An SSH address: Connect checks that PC's fingerprint first.")}</p>}
+      </form>
+      {byAddressLink && <button type="button" className="connect-address-link" aria-expanded={byAddress !== null} aria-controls={`${id}-by-address`} onClick={() => setByAddress((open) => open === null ? "" : null)}>{t("Add by address")}</button>}
+      {byAddress !== null && <AddressPcForm key={byAddress} id={`${id}-by-address`} initial={byAddress} onConnectMachine={onConnectMachine} />}
+    </>
+  );
+}
+
+/**
+ * SSH: its one field (TypedPcForm) takes an SSH alias, user@host or a tailnet name, or another PC's Ovis by its https
+ * address and the code that PC shows. Under it the hosts of this PC's ssh config and the PCs saved in herdr, one press each.
+ */
+export function SshTab({ found: { found, failed, withheld, stateOf, retry }, machines, onAddPc, onConnectMachine }: { found: FoundPcs; machines: readonly Machine[]; onAddPc: (preset?: AddPcPreset) => void; onConnectMachine: (machine: Machine) => void }) {
+  const t = useT();
+  const saved = machines.filter((machine) => machine.herdr_profile_id !== undefined && machine.action_required === "connect");
+  const hosts = (found?.filter((pc) => pc.source === "ssh_config") ?? []).map((pc) => ({ pc, state: stateOf(pc) }));
+  const outdated = hosts.filter(({ state }) => state === "outdated").map(({ pc }) => pc.name);
+  return (
+    <>
+      <TypedPcForm label={t("Add another PC from this one")} placeholder="user@host" byAddressLink onAddPc={onAddPc} onConnectMachine={onConnectMachine} />
+      {(saved.length > 0 || hosts.length > 0) && (
+        <section className="connect-picks" aria-label="ssh config">
+          <p className="settings-label">ssh config</p>
+          <div className="connect-picks-list">
+            {saved.map((machine) => <button key={`herdr:${machine.id}`} type="button" className="btn" title={machine.target?.destination} onClick={() => onConnectMachine(machine)}>{machine.name}</button>)}
+            {hosts.map(({ pc, state }) => state === "added"
+              ? <span key={pc.destination} className="connect-found-added" data-pick-state={state}><Check aria-hidden="true" />{pc.name} · {t("Added")}</span>
+              : <button key={pc.destination} type="button" className="btn" disabled={state !== "open"} data-pick-state={state} title={pc.detail ?? undefined}
+                  onClick={() => onAddPc({ destination: pc.destination, name: pc.name })}>{pc.name}</button>)}
+          </div>
+          {outdated.length > 0 && <p className="settings-hint">{outdated.join(", ")}: {t("Update Ovis on that PC to 0.5 first.")}</p>}
+        </section>
+      )}
+      {found === null && <p className="settings-hint" role="status">{t("Looking for PCs…")}</p>}
+      <FoundPcsTrouble failed={failed} withheld={withheld} retry={retry} />
+    </>
+  );
+}
+
+/**
+ * Add by address: another PC's Ovis by its https address takes the six-digit code that PC shows and opens it in this
+ * window once this PC's server paired with it (server/address-pc.ts); the code stays in its input alone.
+ */
+function AddressPcForm({ id, initial, onConnectMachine }: { id: string; initial: string; onConnectMachine: (machine: Machine) => void }) {
+  const t = useT();
+  const [typed, setTyped] = useState(initial);
+  const [adding, setAdding] = useState(false);
+  const [failure, setFailure] = useState<string | null>(null);
+  const codeRef = useRef<HTMLInputElement>(null);
+  // a second press before the first one's render would spend the same code twice
+  const pairing = useRef(false);
+  // what the pairing in flight was asked for: its answer is dropped once the address changes or the tab closes
+  const asked = useRef<string | null>(null);
+  useEffect(() => () => { asked.current = null; }, []);
+  // the code admits whoever holds it: it is typed only where it cannot cross the network in clear (as an SSH password)
+  const secretAllowed = window.isSecureContext;
+  const address = typed.trim();
+  const add = (event: FormEvent) => {
+    event.preventDefault();
+    const code = codeRef.current;
+    if (address === "" || code === null || pairing.current || !secretAllowed) return;
+    pairing.current = true;
+    asked.current = address;
+    setAdding(true);
+    setFailure(null);
+    const current = () => asked.current === address;
+    void addAddressPc(address, code.value.replace(/\s/g, "")).then(({ machine }) => {
+      if (!current()) return;
+      code.value = "";
+      if (machine && typeof machine.id === "string") onConnectMachine(machine); else setFailure(t("That PC could not be added. Try again."));
+    }, (error: unknown) => { if (current()) setFailure(addressFailureText(t, error)); })
+      .finally(() => { pairing.current = false; setAdding(false); });
+  };
+  return (
+    <form id={id} className="connect-ssh-form connect-address-form" onSubmit={add}>
+      <label className="settings-label" htmlFor={`${id}-input`}>{t("PC address")}</label>
+      <input id={`${id}-input`} className="input" type="url" inputMode="url" value={typed} placeholder="https://my-pc.example.com" autoComplete="off" spellCheck={false} autoCapitalize="off" autoCorrect="off" autoFocus onChange={(event) => {
+        // a code typed for one PC is never sent to another
+        if (codeRef.current) codeRef.current.value = "";
+        asked.current = null;
+        setFailure(null);
+        setTyped(event.target.value);
+      }} />
+      <label className="settings-label" htmlFor={`${id}-code`}>{t("Pairing code")}</label>
+      <div className="connect-ssh-field">
+        <input ref={codeRef} id={`${id}-code`} className="input connect-address-code" type="text" inputMode="numeric" autoComplete="one-time-code" maxLength={7} placeholder="000000" required pattern="\d{3} ?\d{3}" spellCheck={false} disabled={adding || !secretAllowed} />
+        <button type="submit" className="btn" disabled={address === "" || adding || !secretAllowed}>{t("Connect")}</button>
+      </div>
+      <p className="settings-hint" data-address-kind="ovis">{t("The code is on that PC under Pair with a code.")}</p>
+      {!secretAllowed && <p className="settings-hint">{t("Needs HTTPS or localhost.")}</p>}
+      {failure !== null && <p className="settings-hint" role="alert">{failure}</p>}
+    </form>
+  );
+}
+
+/** What pairing a device without signing in can offer on this page; `any` is false when it offers nothing. */
+export interface LocalWays {
+  /** the address a phone opens, as a QR code */
+  address: string | null;
+  /** this PC's Tailscale is one step from giving a phone an address: the step to show (owner's page of this PC only) */
+  tailscaleStep: Extract<PhonePlan, { kind: "missing" | "stopped" | "command" }> | null;
+  /**
+   * a six-digit code: with a QR code where the page knows an address a phone opens, else typed where this PC's Ovis is
+   * open another way (Portal, a proxy, another PC adding it by its address)
+   */
+  code: boolean;
+  portal: boolean;
+  any: boolean;
+}
+
+/**
+ * The ways to pair a device without signing in: an address a phone opens, the pairing code, Portal, and with no
+ * address the one Tailscale step that would make one.
+ */
+export function localWays({ plan, readOnly, canPair, portal }: { plan: PhonePlan; readOnly: boolean; canPair: boolean; portal: PortalStatus | null }): LocalWays {
+  const shell = inRelayShell();
+  const address = plan.kind === "here" || plan.kind === "served" ? plan.url : null;
+  const tailscaleStep = address === null && !readOnly && !shell && (plan.kind === "missing" || plan.kind === "stopped" || plan.kind === "command") ? plan : null;
+  const code = canPair && !readOnly;
+  const portalShown = portal?.supported === true && (portal.phase !== "idle" || (portal.usable && portal.blocked === null));
+  return { address, tailscaleStep, code, portal: portalShown, any: address !== null || tailscaleStep !== null || code || portalShown };
+}
+
+/** What a phone scans on each way's tab, under that way's own part: the QR code and the code it carries, or the step that gives this PC an address a phone opens. */
+function PhoneScan({ children }: { children: ReactNode }) {
+  const t = useT();
+  return (
+    <section className="connect-phone-scan" aria-label={t("Phone")} data-testid="connect-phone-scan">
+      <p className="settings-label connect-phone-scan-title"><Smartphone aria-hidden="true" />{t("Scan it with the Ovis app on your phone")}</p>
+      {children}
+    </section>
+  );
+}
+
+/**
+ * Pair with a code: the six-digit code a device types where it opens this PC's Ovis (Portal, a proxy, another PC adding
+ * this one by its https address). Made on a press, as the relay tab opens by itself; one the Tailscale tab made shows here.
+ */
+function PairByCode({ shared, phone }: { shared: MutableRefObject<SharedCode>; phone: boolean }) {
+  const t = useT();
+  return (
+    <section className="connect-section" aria-label={t("Pair with a code")} data-testid="pair-with-code">
+      <p className="settings-label">{t("Pair with a code")}</p>
+      <CodeRoute pairUrl={null} startAtOnce={false} shared={shared} phone={phone} compact />
+    </section>
+  );
+}
+
+/** where the guide says how to install Portal and run it with a token (docs/guide.md) */
+const PORTAL_HELP = "https://github.com/devswha/ovis/blob/main/docs/guide.md#behind-a-reverse-proxy";
+
+/**
+ * Portal at the foot of the SSH tab, always: one row. Where it can run, its controls (PortalPanel) behind Settings; where it
+ * cannot (not installed, too old, or no token here), one line why and the guide's way to it, and nothing to press.
+ */
+function PortalRow({ readOnly, status }: { readOnly: boolean; status: PortalStatus }) {
+  const t = useT();
+  const [open, setOpen] = useState(false);
+  const id = useId();
+  const ready = status.phase !== "idle" || (status.usable && status.blocked === null);
+  if (!ready) {
+    const [line, link] = !status.usable
+      ? [status.version === null ? t("Portal is not installed on this PC.") : t("Update Portal on this PC to {version} or later.", { version: status.min_version }), t("How to install")]
+      : [status.blocked === "serve_only" ? t("Portal is off while only tailscale serve may reach this PC.") : t("Portal needs an access token on this PC."), t("How to set up")];
+    return (
+      <section className="connect-section connect-portal" aria-label="Portal" data-testid="portal-row">
+        <div className="connect-portal-row">
+          <span className="settings-label">Portal</span>
+          <span className="settings-hint connect-portal-state">{line}</span>
+          <ExternalLink kind="link" className="settings-link connect-portal-help" href={PORTAL_HELP}>{link}</ExternalLink>
+        </div>
+      </section>
+    );
+  }
+  return (
+    <section className="connect-section connect-portal" aria-label="Portal" data-testid="portal-row">
+      <div className="connect-portal-row">
+        <span className="settings-label">Portal</span>
+        <span className="settings-hint connect-portal-state">{status.url ?? (status.phase === "idle" ? t("Not running") : t("Starting…"))}</span>
+        <button type="button" className="btn" aria-expanded={open} aria-controls={id} onClick={() => setOpen((shown) => !shown)}>{t("Settings")}</button>
+      </div>
+      {open && <div id={id}><PortalPanel readOnly={readOnly} /></div>}
+    </section>
+  );
+}
+
+/** With no way to add a PC on this page (a phone's page, the hosted shell, a device that only watches), what pairs a device without signing in. */
+function LocalWay({ plan, pairUrl, readOnly, local, phone, platform, onAccess }: { plan: PhonePlan; pairUrl: string | null; readOnly: boolean; local: LocalWays; phone: boolean; platform: string | undefined; onAccess: (access: RemoteAccess) => void }) {
+  const t = useT();
+  if (!local.any) return <p className="settings-description">{t("Open Ovis on the PC itself to add a connection.")}</p>;
+  const needsTailscale = <p className="settings-hint">{t("The phone needs the Tailscale app turned on too.")}</p>;
+  // the hosted shell's page is no address of this PC: its code is typed, as before
+  const codeUrl = inRelayShell() ? null : pairUrl;
+  return (
+    <>
+      {local.address !== null && (
+        <section className="connect-section" aria-label="Tailscale">
+          <p className="settings-label">Tailscale</p>
+          <PhonePanel url={local.address} phone={phone} />
+          {plan.kind === "served" && needsTailscale}
+        </section>
+      )}
+      {local.tailscaleStep !== null && (
+        <section className="connect-section" aria-label="Tailscale" data-tailscale={local.tailscaleStep.kind}>
+          <p className="settings-label">Tailscale</p>
+          <TailscaleStep step={local.tailscaleStep} platform={platform} onAccess={onAccess} />
+          {needsTailscale}
+        </section>
+      )}
+      {local.code && (
+        <section className="connect-section" aria-label={t("Pairing code")}>
+          <p className="settings-label">{t("Pairing code")}</p>
+          {codeUrl === null && <p className="settings-description">{t("Type it on the other device where it opens this PC's Ovis: at its Portal address, through a proxy, or from another PC adding this one by its address.")}</p>}
+          {/* the hosted shell makes its code on a press: opening the sheet there asks the PC for nothing */}
+          <CodeRoute pairUrl={codeUrl} startAtOnce={!inRelayShell()} phone={phone} compact />
+        </section>
+      )}
+      {local.portal && (
+        <section className="connect-section" aria-label="Portal">
+          {/* the hosted shell is no local window of this PC: Portal's controls are local only (account-row-rights.ts) */}
+          <PortalPanel readOnly={readOnly || inRelayShell()} />
+        </section>
+      )}
+    </>
+  );
+}
+
+const tailscaleStepKind = (plan: PhonePlan): boolean => plan.kind === "missing" || plan.kind === "stopped" || plan.kind === "command";
+
+/**
+ * While `active` (a Tailscale step is on screen), reads this PC's Tailscale again every TAILSCALE_POLL_MS and whenever
+ * the window comes back to the front, so turning Tailscale on or signing in moves the step on with nothing else to do.
+ * It stops when the step is gone or the dialog closes.
+ */
+function useTailscaleWatch(active: boolean, onAccess: (access: RemoteAccess) => void) {
+  useEffect(() => {
+    if (!active) return;
+    let live = true;
+    const read = () => { fetchRemoteAccess().then((access) => { if (live) onAccess(access); }, () => undefined); };
+    const timer = window.setInterval(read, TAILSCALE_POLL_MS);
+    window.addEventListener("focus", read);
+    return () => { live = false; window.clearInterval(timer); window.removeEventListener("focus", read); };
+  }, [active, onAccess]);
+}
+
+/**
+ * The one Tailscale step that would give a phone an address, each one press with no terminal: get Tailscale (its
+ * download for this PC's platform), open the Tailscale app to turn it on and sign in (macOS and Windows; Linux has no
+ * app, so one line says so), or have this PC's server serve Ovis on the tailnet. Only a serve Tailscale refused shows
+ * the command, as the way left.
+ */
+function TailscaleStep({ step, platform, onAccess }: { step: NonNullable<LocalWays["tailscaleStep"]>; platform: string | undefined; onAccess: (access: RemoteAccess) => void }) {
+  const t = useT();
+  const [busy, setBusy] = useState(false);
+  const [refused, setRefused] = useState<{ operator: boolean; ownerUnknown: boolean } | null>(null);
+  const [noApp, setNoApp] = useState(false);
+  if (step.kind === "missing") return (
+    <>
+      <p className="settings-description">{t("Tailscale isn't installed.")}</p>
+      <div className="phone-actions"><ExternalLink kind="link" className="btn" href={TAILSCALE_DOWNLOADS[platform ?? ""] ?? TAILSCALE_DOWNLOAD}>{t("Get Tailscale")}</ExternalLink></div>
+    </>
+  );
+  if (step.kind === "stopped") {
+    if (noApp || (platform !== "darwin" && platform !== "win32")) return <p className="settings-description">{t("Turn on Tailscale and sign in.")}</p>;
+    const open = () => {
+      setBusy(true);
+      void openTailscaleApp().catch(() => false).then((opened) => { setBusy(false); if (!opened) setNoApp(true); });
+    };
+    return (
+      <>
+        <p className="settings-description">{t("Tailscale on this PC is off or not signed in.")}</p>
+        <div className="phone-actions"><button type="button" className="btn" disabled={busy} onClick={open}>{t("Open Tailscale")}</button></div>
+      </>
+    );
+  }
+  const serve = () => {
+    setBusy(true);
+    setRefused(null);
+    void serveOnTailscale().catch(() => ({ ok: false as const, code: null, operator: false })).then((answer) => {
+      setBusy(false);
+      if (answer.ok) onAccess(answer.access);
+      else setRefused({ operator: answer.operator, ownerUnknown: answer.code === "tailscale_owner_unknown" });
+    });
+  };
+  return (
+    <>
+      <p className="settings-description">{t("Tailscale is on, but Ovis is not open at a Tailscale address yet.")}</p>
+      <div className="phone-actions">
+        <button type="button" className="btn" disabled={busy} aria-busy={busy} onClick={serve}>{busy ? t("Opening…") : t("Open with Tailscale")}</button>
+      </div>
+      {/* this PC's Tailscale login is not known: no serve, and no command that would serve it anyway */}
+      {refused?.ownerUnknown === true && <p className="settings-description" role="status" data-testid="tailscale-owner-unknown">{t("This PC's Tailscale login can't be confirmed, so it can't be opened. Check the sign-in in the Tailscale app.")}</p>}
+      {refused !== null && !refused.ownerUnknown && (
+        <div data-testid="tailscale-serve-refused">
+          <p className="settings-description" role="status">{t("Tailscale didn't allow it. Run this once on this PC:")}</p>
+          <CommandToCopy command={step.command} />
+          {refused.operator && (
+            <>
+              <p className="settings-hint">{t("Or allow it once, then press Open with Tailscale again:")}</p>
+              <CommandToCopy command={TAILSCALE_OPERATOR} />
+            </>
+          )}
+        </div>
+      )}
+    </>
+  );
+}
+
+function CommandToCopy({ command }: { command: string }) {
+  const t = useT();
+  const [copied, setCopied] = useState(false);
+  useEffect(() => {
+    if (!copied) return;
+    const timer = window.setTimeout(() => setCopied(false), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copied]);
+  return (
+    <div className="connect-command">
+      <code>{command}</code>
+      <button type="button" className="btn btn-ghost" onClick={() => void copyText(command).then((ok) => { if (ok) setCopied(true); })}>{t(copied ? "Copied" : "Copy")}</button>
+    </div>
+  );
+}
+
+/**
+ * The Ovis relay, the owner's on a direct page. With an account, either state ends in AccountQr: the relay's QR code
+ * behind a press for a PC in no account, and for a PC that is in one a QR code that opens this PC's page in the Ovis
+ * app, which signs in to that account and joins it there (no code, key or token in it).
+ */
+export function RelayTab({ relay, closesGate, signedIn, accountId = null, provider = null, joinBySignIn, account, phone, active = true, onPairingHeld, onRevokedAll, machines = [], onConnectMachine, pcAddFromAccount, onAccountSetup, addsOverSsh = false, pairShared }: {
+  pcAddFromAccount?: PcAccountStatus["pcAddFromAccount"]; onAccountSetup?: (() => void) | undefined;
+  /** this PC's own window, signed in to the account this PC is in (ConnectPhoneDialog `addsOverSsh`): the top is laid out as the Tailscale tab's (AccountQr `pairHere`) */
+  addsOverSsh?: boolean;
+  /** the dialog's one pending six-digit code, which that top's Pair with a code shares */
+  pairShared?: MutableRefObject<SharedCode>;
   relay: RelayState; closesGate: boolean; signedIn: boolean; joinBySignIn: boolean; account: RelayAccount | null; phone: boolean;
   accountId?: string | null;
+  provider?: AccountProvider | null;
   active?: boolean;
   onPairingHeld?: (held: boolean) => void;
   onRevokedAll?: () => void;
   machines?: readonly Machine[]; onConnectMachine?: (machine: Machine) => void;
 }) {
   const t = useT();
+  // signed in to the PC's own account, the tab is the signed-in line and the phone's QR code (the account's PCs are in
+  // the sidebar); signed in to another, the prompt opens the account. A window signed out of a PC in an account gets the sign-in alone (below), not this prompt beside it
+  const accountAdd = pcAddFromAccount === true && onConnectMachine && !(signedIn && joinBySignIn) ? (
+      <div className="connect-found" data-testid="pc-add-source-bound">
+        <p className="settings-hint">{t("This PC is in an account. Add PCs from your account.")}</p>
+        <button type="button" className="btn btn-secondary" onClick={() => { (onAccountSetup ?? account?.onOpen)?.(); }}>{t("Add from account")}</button>
+      </div>
+  ) : null;
   const [switchError, setSwitchError] = useState<string | null>(null);
   const [signedInProvider, setSignedInProvider] = useState<AccountSession["provider"] | null>(null);
+  const [linkRefusal, setLinkRefusal] = useState<{ readonly account: string; readonly refusal: LinkRefusal } | null>(null);
   const [pcAccount, setPcAccount] = useState<string | null | undefined>(undefined);
+  // signed in to another account than the one this PC is in: the PC's last status read says how its owner signed in to that one
+  const elsewhere = signedIn && accountId !== null && typeof pcAccount === "string" && pcAccount !== accountId ? pcAccount : null;
+  const [pcWay, setPcWay] = useState<{ readonly account: string | null; readonly provider: AccountProvider | null } | null>(null);
+  const onPcStatus = useCallback((status: PcAccountStatus) => { setPcWay({ account: status.account, provider: status.provider ?? null }); }, []);
+  const otherAccountLine = elsewhere !== null && pcWay?.account === elsewhere ? (
+    <p className="settings-hint" role="note" data-testid="connect-other-account">
+      {pcWay.provider === null
+        ? t("This PC is in another account. Sign in the way you used when you first added this PC.")
+        : t("This PC is in another account. Sign in with {provider}.", { provider: PROVIDER_NAMES[pcWay.provider] })}
+    </p>
+  ) : null;
   const signInView = useRef<HTMLDivElement>(null);
+  /** the sign-in that just finished on this tab, handed once to Add this PC below, which offers its one press at once */
+  const signedInHere = useRef<SignedInHere | null>(null);
+  const takeSignedInHere = useCallback((): SignedInHere | null => { const fresh = signedInHere.current; signedInHere.current = null; return fresh; }, []);
+  // a sheet opened already signed in gets the same next step as one signed in just now: the relay's own button when it is off
+  const mineNow = signedIn ? accountId : null;
+  const takeSignedInNow = useCallback((): SignedInHere | null => takeSignedInHere() ?? (mineNow === null ? null : { account: mineNow, adds: false }), [takeSignedInHere, mineNow]);
+  /** signed in, the tab has no sign-in of its own: Add this PC's one sign-in again is this page's own */
+  const signInAgain = useSignInAgainHere();
+  const moveEnabled = signInAgain !== undefined && account?.opensAll?.() === true;
+  const [switchSignIn, setSwitchSignIn] = useState<string | null>(null);
+  const [moveTo, setMoveTo] = useState<string | null>(null);
+  const [moveAnswer, setMoveAnswer] = useState<AccountMoveAnswer | "failed" | null>(null);
+  const moveRequest = useRef<AbortController | null>(null);
+  /** the destination of a move the PC answered pending: it finishes that by itself, and this tab reads until it has */
+  const [settling, setSettling] = useState<string | null>(null);
+  const [settleReads, setSettleReads] = useState(0);
+  const acceptMove = useCallback((answer: AccountMoveAnswer, into?: string) => {
+    setMoveAnswer(answer);
+    setSettling(answer.state === "pending" && into !== undefined ? into : null);
+    if (answer.state === "moved") setPcAccount(answer.account);
+  }, []);
+  useEffect(() => {
+    if (settling === null) return;
+    const read = new AbortController();
+    const timer = setTimeout(() => {
+      void pcMoveStatus(read.signal).then(({ into, aborted }) => {
+        if (read.signal.aborted) return;
+        if (into === settling) setSettleReads((reads) => reads + 1);
+        else if (into === null && aborted?.account === settling) acceptMove(aborted);
+        else if (into !== null) setSettling(null);
+        // the journal went with no notice of giving up: moved only if the PC is in the destination now
+        else return pcAccountStatus(apiFetch).then(({ account: now }) => {
+          if (read.signal.aborted) return;
+          if (now === settling) acceptMove({ state: "moved", account: settling });
+          else { setSettling(null); setMoveAnswer(null); setPcAccount(now); }
+        });
+      }).catch(() => { if (!read.signal.aborted) setSettleReads((reads) => reads + 1); });
+    }, MOVE_STATUS_MS);
+    return () => { read.abort(); clearTimeout(timer); };
+  }, [settling, settleReads, acceptMove]);
+  const startMove = useCallback((into: string, resuming: boolean) => {
+    if (moveRequest.current !== null) return;
+    const run = new AbortController();
+    moveRequest.current = run;
+    setMoveTo(into);
+    setMoveAnswer(null);
+    void moveThisPc(into, run.signal, resuming).then((answer) => {
+      if (!run.signal.aborted) acceptMove(answer, into);
+    }, (error: unknown) => {
+      if (run.signal.aborted) return;
+      console.warn("Ovis: the PC move could not finish", error instanceof Error ? error.name : error);
+      setMoveAnswer("failed");
+    }).finally(() => {
+      if (moveRequest.current === run) { moveRequest.current = null; setMoveTo(null); }
+    });
+  }, [acceptMove]);
+  useEffect(() => {
+    if (!active || !moveEnabled || pcAccount === undefined) return;
+    const read = new AbortController();
+    void pcMoveStatus(read.signal).then(({ into, aborted }) => {
+      if (read.signal.aborted || moveRequest.current !== null) return;
+      if (into !== null) startMove(into, true);
+      else if (aborted !== undefined) acceptMove(aborted);
+    }, (error: unknown) => {
+      if (!read.signal.aborted) console.warn("Ovis: the pending PC move could not be read", error instanceof Error ? error.name : error);
+    });
+    return () => read.abort();
+  }, [active, moveEnabled, pcAccount, accountId, acceptMove, startMove]);
+  useEffect(() => () => { moveRequest.current?.abort(); moveRequest.current = null; }, []);
+  const stopMove = (into: string) => {
+    moveRequest.current?.abort();
+    const cancelling = new AbortController();
+    moveRequest.current = cancelling;
+    setMoveTo(into);
+    void cancelPcMove(into).then((answer) => acceptMove(answer, into), () => setMoveAnswer("failed")).finally(() => {
+      if (moveRequest.current === cancelling) { moveRequest.current = null; setMoveTo(null); }
+    });
+  };
   useLayoutEffect(() => {
     const view = signInView.current;
     if (!signedIn || signedInProvider === null || view === null || view.closest("[hidden]") !== null) return;
+    // the add button comes a moment after the sign-in (it reads the PC first): until then the sheet's own title holds the focus
+    const dialog = view.closest('[role="dialog"]');
     const next = view.querySelector<HTMLElement>("button:not(:disabled), a[href]")
-      ?? view.closest('[role="dialog"]')?.querySelector<HTMLElement>("h2");
+      ?? dialog?.querySelector<HTMLElement>("h2") ?? dialog?.querySelector<HTMLElement>(".modal-title");
     next?.focus();
   }, [signedIn, signedInProvider, joinBySignIn]);
   const signInStatus = <p key="sign-in-status" className="visually-hidden" role="status" aria-live="polite">{signedInProvider === null ? null : t("Signed in with {provider}", { provider: PROVIDER_NAMES[signedInProvider] })}</p>;
+  const linkProblem = linkRefusal !== null && accountId === linkRefusal.account && (
+    <p className="account-error" role="alert">{methodRefusalText(t, { action: "add", ...linkRefusal.refusal })}</p>
+  );
   const on = relayOn(relay);
   useEffect(() => { if (on) setSwitchError(null); }, [on]);
   const switchable = relay.status?.blocked === null;
@@ -337,50 +1002,109 @@ export function RelayTab({ relay, closesGate, signedIn, accountId = null, joinBy
     </div>
   );
   const switchFailure = switchError !== null && <p className="settings-hint relay-error" role="alert">{switchError}</p>;
+  if (pcAddFromAccount === "unavailable") return (
+    <>
+      <p className="settings-hint" role="status">{t("Can't add a PC right now. Try again in a moment.")}</p>
+      {relaySwitch}
+      {switchFailure}
+    </>
+  );
   if (account === null) return (
     <>
+      {accountAdd}
       {relaySwitch}
       {switchFailure}
       <RelayRoute relay={relay} readOnly={false} phone={phone} compact />
     </>
   );
   const startFailure = switchError === null && startError !== null && <p className="settings-hint relay-error" role="alert">{t("The relay did not start: {message}", { message: startError })}</p>;
+  const pcIn = pcAccount !== undefined ? pcAccount : joinBySignIn ? (signedIn ? accountId : null) : null;
+  // A sign-in to another account is no sign-in to this PC. Moving it is an explicit action at its own window.
+  const inThisAccount = signedIn && !(accountId !== null && pcIn !== null && accountId !== pcIn);
   const mine = signedIn ? accountId : null;
-  const pcIn = pcAccount !== undefined ? pcAccount : joinBySignIn ? mine : null;
-  const bare = signedIn && pcIn !== null && relay.status?.phase === "online";
+  const bare = inThisAccount && pcIn !== null && relay.status?.phase === "online";
   const qr = (ownSwitch: boolean) => (
-    <AccountQr relay={relay} phone={phone} active={active} signedIn={signedIn} accountId={mine} pcAccount={pcIn} onPcAccount={setPcAccount} onPairingHeld={onPairingHeld} onRevokedAll={onRevokedAll}
-      first={bare} relayControls={ownSwitch ? <>{relaySwitch}{switchFailure}{startFailure}</> : null} />
+    <AccountQr relay={relay} phone={phone} active={active} signedIn={signedIn} accountId={mine} provider={provider} serverId={machines.find((machine) => machine.kind === "local")?.server_id ?? null}
+      pcAccount={pcIn} onPcAccount={setPcAccount} onPcStatus={onPcStatus} onPairingHeld={onPairingHeld} onRevokedAll={onRevokedAll}
+      first={bare} pairHere={addsOverSsh} {...(pairShared === undefined ? {} : { pairShared })} relayControls={ownSwitch ? <>{relaySwitch}{switchFailure}{startFailure}</> : null} />
   );
-  if (!signedIn) return (
+  const moveGuide = moveEnabled && elsewhere !== null && accountId !== null && switchSignIn !== accountId;
+  const abortedMove = moveAnswer !== null && moveAnswer !== "failed" && moveAnswer.state === "aborted" ? moveAnswer : null;
+  const abandonedListing = !moveEnabled || abortedMove === null ? null : (
+    <p className="settings-hint" role="status">{t("This PC is still listed in {account}; remove it there if you don't want it.", {
+      account: abortedMove.account === accountId && provider !== null ? PROVIDER_NAMES[provider] : abortedMove.account,
+    })}</p>
+  );
+  // Signed out or choosing the PC's current account, keep the existing sign-in path.
+  if (!inThisAccount) return (
     <>
       <div ref={signInView} className="connect-signin" data-testid="connect-signin">
         {signInStatus}
-        <RelaySignIn service={account.service} onOpenAccount={account.onOpen} onSignedIn={(session) => { setSignedInProvider(session.provider); account.onSignedIn(); }} />
+        {linkProblem}
+        {moveGuide ? <>
+          <p className="settings-hint" role="note" data-testid="connect-other-account">{t("This PC is in another account.")}</p>
+          <div className="account-device-actions">
+            <button type="button" className="btn btn-primary" disabled={moveTo !== null} aria-busy={moveTo !== null}
+              onClick={() => startMove(accountId, false)}>{t("Move this PC to this account")}</button>
+            {moveTo !== null || (moveAnswer !== null && moveAnswer !== "failed" && moveAnswer.state === "pending")
+              ? <button type="button" className="btn btn-ghost" onClick={() => stopMove(accountId)}>{t("Cancel")}</button>
+              : <button type="button" className="btn btn-ghost" onClick={() => setSwitchSignIn(accountId)}>{t("Sign in with the PC's account")}</button>}
+          </div>
+          {(moveAnswer === "failed" || moveAnswer?.state === "sign_in")
+            && <p className="settings-hint" role="alert">{t("Couldn't move this PC. Try again.")}</p>}
+        </> : <>
+          {otherAccountLine}
+          <RelaySignIn key={accountId ?? ""} service={account.service} onSignedIn={(session, refusal) => {
+            signedInHere.current = { account: session.account, adds: false };
+            setSignedInProvider(session.provider);
+            setLinkRefusal(refusal === undefined ? null : { account: session.account, refusal });
+            account.onSignedIn(refusal === undefined && on && pcIn !== null && session.account === pcIn);
+          }} />
+        </>}
+        {abandonedListing}
       </div>
-      {qr(true)}
+      {qr(false)}
     </>
   );
   return (
     <>
       <div ref={signInView} className="connect-signin" data-testid="connect-signin" data-bare={bare || undefined}>
         {signInStatus}
-        {joinBySignIn && onConnectMachine && <RelayAccountPcs machines={machines} onConnectMachine={onConnectMachine} />}
+        {linkProblem}
+        {accountAdd}
         {pcIn !== null ? (
           !bare && <>{relaySwitch}{switchFailure}{startFailure}</>
         ) : (
           <>
-            {switchable && <p className="settings-description">{t("Turn on the relay, then add this PC to your account.")}</p>}
-            {relaySwitch}
-            {switchFailure}
+            {/* one button: with the relay off, it turns the relay on as it adds the PC */}
             {startFailure}
-            <button type="button" className="btn connect-signin-button" onClick={account.onOpen}>{t("Open the account")}</button>
+            <AddThisPc relayOn={on} gateNote={false} signedInHere={takeSignedInNow} signInAgain={signInAgain} {...(account.opensAll === undefined ? {} : { opensAll: account.opensAll })} />
           </>
         )}
+        {pcIn !== null && <InviteElsewhere account={pcIn} />}
       </div>
       {qr(false)}
     </>
   );
+}
+
+/**
+ * Where an invite for another PC is made, said on the page of a PC that follows the signed list of `account`, the
+ * account signed in to here (docs/account-list.md, "Invites"). Only a device in that list signs one, in the phone apps
+ * or the hosted app (ConnectStart's AccountRelayPanel): a PC's page holds no copy of the list, and the PC signs none.
+ * An account with no list has no invites, so nothing is said of them there.
+ */
+function InviteElsewhere({ account }: { readonly account: string }) {
+  const t = useT();
+  const [follows, setFollows] = useState(false);
+  useEffect(() => {
+    let live = true;
+    fetchListAccount().then((listed) => { if (live) setFollows(listed === account); }, (error: unknown) => {
+      console.warn("Ovis: whether this PC follows its account's list could not be read", error instanceof Error ? error.name : error);
+    });
+    return () => { live = false; };
+  }, [account]);
+  return follows ? <p className="settings-hint" data-testid="invite-elsewhere">{t("To give an agent an invite that adds a PC, make one in the Ovis phone app or at app.ovis.sh: Add PC → Ovis relay → Invite a PC.")}</p> : null;
 }
 
 export const ACCOUNT_QR_MAX_MS = 30 * 60_000;
@@ -423,7 +1147,7 @@ const names = (strays: readonly AccountQrStray[]): string => strays.map((stray) 
  * account key and then links itself and adds the PC (lib/relay/accountController.ts), so the PC joins the scanning
  * device's account with nothing typed and no approval here (docs/account.md, "Adding a PC"). A code admits whoever
  * holds it, so:
- * - nothing is asked of the PC until Show the QR code is pressed, and the code is ended when the QR code comes down:
+ * - nothing is asked of the PC until Phone QR code is pressed, and the code is ended when the QR code comes down:
  *   as the dialog closes or another tab opens, as the page goes (a reload, a closed tab), once the page was hidden
  *   for a minute, and 30 minutes after the press;
  * - the QR code is shown alone: no code to type is made, which could be read off the screen and typed elsewhere;
@@ -451,12 +1175,25 @@ const names = (strays: readonly AccountQrStray[]): string => strays.map((stray) 
  * A press made while the page's relay state said otherwise (it is read every 15 seconds) is refused by the PC: the QR
  * code comes down with no failure to read, and the relay's state is read again, which brings that sentence.
  */
-export function AccountQr({ relay, phone, active, signedIn, accountId = null, pcAccount, onPcAccount, first = false, relayControls, onPairingHeld, onRevokedAll }: {
+export function AccountQr({ relay, phone, active, signedIn, accountId = null, provider = null, serverId = null, pcAccount, onPcAccount, onPcStatus, first = false, pairHere = false, pairShared, relayControls, onPairingHeld, onRevokedAll }: {
   relay: RelayState; phone: boolean; active: boolean; signedIn: boolean;
   first?: boolean;
+  /**
+   * In this PC's own window, signed in to the account this PC is in: the phone part is laid out as the Tailscale tab's
+   * top, the QR code that opens this PC's page beside the six digits of Pair with a code (CodeRoute), which only a press
+   * here makes, sharing the dialog's one pending code (`pairShared`); this account's line goes under it. Nothing that
+   * admits a device by itself is made as the tab opens: the QR code asks for the account's own approval
+   */
+  pairHere?: boolean;
+  pairShared?: MutableRefObject<SharedCode>;
   accountId?: string | null;
+  /** how this page is signed in, and this PC's relay ID: the QR code of a PC in an account (signInLink) */
+  provider?: AccountProvider | null;
+  serverId?: string | null;
   pcAccount: string | null;
   onPcAccount: Dispatch<SetStateAction<string | null | undefined>>;
+  /** every status this PC answered, whole: its account and how its owner signed in to it come from the one answer */
+  onPcStatus?: (status: PcAccountStatus) => void;
   relayControls: ReactNode;
   onPairingHeld?: (held: boolean) => void;
   onRevokedAll?: () => void;
@@ -473,9 +1210,25 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pc
   const [removing, setRemoving] = useState(false);
   const [settling, setSettling] = useState(false);
   const [late, setLate] = useState(accountQrPending);
+  /** the PC is in an account whose first member has not finished enrolling it: it does not read as done */
+  const [enrolling, setEnrolling] = useState(false);
+  useEffect(() => {
+    if (!enrolling) return;
+    let live = true;
+    const timer = setInterval(() => {
+      pcAccountStatus(apiFetch).then((status) => {
+        if (!live) return;
+        onPcStatus?.(status);
+        // the PC's account as read now: one that left it while enrolling is in no account again, and offers the add once more
+        onPcAccount(status.account);
+        setEnrolling(status.account !== null && status.enrolling === true);
+      }, () => undefined);
+    }, ACCOUNT_QR_POLL_MS);
+    return () => { live = false; clearInterval(timer); };
+  }, [enrolling, onPcAccount, onPcStatus]);
   const before = useRef<AccountQrBaseline | null>(null);
   const run = useRef(0);
-  /** the account this tab showed when Show the QR code was pressed: its codes' PC is listed there or nowhere */
+  /** the account this tab showed when Phone QR code was pressed: its codes' PC is listed there or nowhere */
   const pressedAs = useRef<string | null>(null);
   /** the last take-down's requests: the next press waits for them, so it never ends the code it is about to get */
   const ending = useRef<Promise<boolean>>(Promise.resolve(true));
@@ -486,7 +1239,7 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pc
 
   useEffect(() => {
     let live = true;
-    pcAccountStatus(apiFetch).then((status) => { if (live) onPcAccount((known) => known === undefined ? status.account : known); }, () => undefined);
+    pcAccountStatus(apiFetch).then((status) => { if (live) { onPcStatus?.(status); onPcAccount((known) => known === undefined ? status.account : known); setEnrolling(status.account !== null && status.enrolling === true); } }, () => undefined);
     return () => {
       live = false;
       run.current++;
@@ -496,7 +1249,7 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pc
       if (left.kind === "alone") holdAccountQrNotice({ kind: "alone", strays: left.strays, checking: left.checking, known });
       else if (left.kind === "joined") holdAccountQrNotice({ kind: "joined", account: left.account, device: left.device, strays: left.strays, checking: left.checking, known });
     };
-  }, [onPcAccount]);
+  }, [onPcAccount, onPcStatus]);
 
   useEffect(() => {
     const adopt = () => {
@@ -542,6 +1295,7 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pc
       const found = takeAccountQrNotice();
       const earlier = found?.known ?? stopAccountQrWatch();
       stopAccountQrWatch();
+      onPcStatus?.(status);
       onPcAccount(status.account);
       if (earlier !== null) {
         const { due, checking } = accountQrFindings(devices, status.account, earlier, Date.now());
@@ -571,6 +1325,7 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pc
     const [status, devices] = await Promise.all([pcAccountStatus(apiFetch), fetchDevices()]);
     const known = before.current;
     if (mine !== run.current || known === null) return null;
+    onPcStatus?.(status);
     onPcAccount(status.account);
     const { due, checking } = accountQrFindings(devices, status.account, known, Date.now());
     const up = drawn.current.kind === "shown";
@@ -581,7 +1336,7 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pc
     if (next !== null) setView((current) => sameView(current, next) ? current : next);
     else if (!up) takeDown();
     return { account: status.account, unanswered: due.length + checking.length };
-  }, [onPcAccount, takeDown]);
+  }, [onPcAccount, onPcStatus, takeDown]);
 
   const online = relay.status?.phase === "online" && relay.status.blocked === null;
   const shown = view.kind === "shown";
@@ -768,7 +1523,7 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pc
     resetAccountQrWatch();
     setConfirming(false);
     onPcAccount(null);
-    setNote(t("Every paired device was revoked. The access token, this PC and its Tailscale login get in as before."));
+    setNote(t("Every paired device was revoked, and the Tailscale devices this PC has seen are kept out. The access token and this PC get in as before."));
     dismiss();
     onRevokedAll?.();
   };
@@ -796,33 +1551,39 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pc
   const checkingLine = checking.length > 0 && <p className="settings-description" data-testid="connect-account-checking">{t("Checking a device that just paired: {devices}.", { devices: names(checking) })}</p>;
   const revokeEvery = <button type="button" className="btn btn-danger" onClick={() => setConfirming(true)}>{t("Not me: revoke every device")}</button>;
   const relayState = relay.status !== null && !(connecting && relayControls !== null) && <p className="settings-hint" role="status">{statusText(t, relay.status)}</p>;
+  // standing in another account than this page's, nothing is said: the tab above is its sign-in buttons (owner #25)
+  const standingLabel = standing && signedIn && here !== "other";
+  const phoneLink = standing && online && serverId !== null && relay.status !== null ? signInLink(relay.status.app, serverId, here === "mine" ? provider : null) : null;
+  const address = standing && here === "mine" && online && serverId !== null && relay.status !== null ? <PcAddress url={signInLink(relay.status.app, serverId, null)} /> : null;
+  const labelled = standing ? standingLabel : told || shown;
   return (
-    <section className="connect-account-qr" aria-labelledby={id} data-testid="connect-account-qr" data-account={here ?? undefined} data-first={first || undefined}>
-      {standing ? (
+    <section className="connect-account-qr" aria-labelledby={labelled ? id : undefined} data-testid="connect-account-qr" data-account={here ?? undefined} data-first={first || undefined}>
+      {standing && pairHere && here === "mine" && phoneLink !== null ? (
         <>
-          <p ref={heading} className="settings-label" id={id} title={pcAccount} tabIndex={-1}>{here === "mine" ? t("This PC is in your Ovis account ({id}).", { id: pcAccount.slice(0, 12) })
-            : here === "other" ? t("This PC is in another Ovis account ({id}), not the one this browser is signed in to ({mine}).", { id: pcAccount.slice(0, 12), mine: accountId!.slice(0, 12) })
-            : t("This PC is in an Ovis account ({id}).", { id: pcAccount.slice(0, 12) })}</p>
-          <p className="settings-description">{t("To add a device, sign in to this PC's account on it and open this PC there. A device this PC does not know yet is approved once, by picking the matching number on a device that is already a member of this PC.")}</p>
-          {here === "unknown" && !signedIn && <p className="settings-description connect-account-qr-warning">{t("This browser is not signed in, so it cannot tell whether that account is yours: sign in above to check.")}</p>}
-          {here === "other" && <p className="settings-description connect-account-qr-warning">{t("If that account is not yours, revoke every device (More settings → Devices and access): this PC then leaves it.")}</p>}
-          <p className="settings-hint">{t("This PC shows a QR code only while it is in no account.")}</p>
+          <PhoneScan>
+            <div className="compact-pair">
+              <QrCode value={phoneLink} label={t("QR code that opens this PC in the Ovis app")} size={132} />
+              <CodeRoute pairUrl={null} startAtOnce={false} {...(pairShared === undefined ? {} : { shared: pairShared })} phone={phone} compact />
+            </div>
+          </PhoneScan>
+          <p ref={heading} className="settings-label" id={id} tabIndex={-1}>{t("This PC is in your account.")}</p>
+          {address}
+          {enrolling && <p className="settings-description connect-account-qr-warning" role="status">{t("Not finished yet: the device that added this PC is still setting it up. If it stopped, open this PC on that device and choose Try again.")}</p>}
+        </>
+      ) : standing ? (
+        <>
+          {standingLabel && <p ref={heading} className="settings-label" id={id} tabIndex={-1}>{here === "mine" ? t("This PC is in your account.") : t("Sign in to this PC's account.")}</p>}
+          {address}
+          {here === "mine" && enrolling && <p className="settings-description connect-account-qr-warning" role="status">{t("Not finished yet: the device that added this PC is still setting it up. If it stopped, open this PC on that device and choose Try again.")}</p>}
           {!online && <>{relayControls}{relayState}</>}
+          {phoneLink !== null && <PhoneScan><QrCode value={phoneLink} label={t("QR code that opens this PC in the Ovis app")} size={132} /></PhoneScan>}
         </>
-      ) : (
-        <>
-          <p className="settings-label" id={id}>{t("Add with a QR code")}</p>
-          {!told && <p className="settings-description">{t("Scan it with a device that is signed in to your Ovis account: this PC joins that account, with no number to type. A device that is not signed in is paired with this PC alone.")}</p>}
-        </>
-      )}
+      ) : labelled && <p className="settings-label" id={id}>{t("Add with a QR code")}</p>}
       {standing ? null : view.kind === "joined" ? (
         <div className="connect-account-qr-notice" role="status" data-testid="connect-account-joined" data-account={whose}>
-          <p className="settings-label" title={view.account}>{whose === "mine" ? t("This PC is in your account ({id}).", { id: view.account.slice(0, 12) })
-            : whose === "other" ? t("This PC joined another Ovis account ({id}), not the one this browser is signed in to ({mine}).", { id: view.account.slice(0, 12), mine: accountId!.slice(0, 12) })
-            : t("This PC joined an Ovis account ({id}).", { id: view.account.slice(0, 12) })}</p>
+          <p className="settings-label">{whose === "mine" ? t("This PC is in your account.") : whose === "other" ? t("This PC joined a different account.") : t("Sign in to this PC's account.")}</p>
           {view.device !== null && <p className="settings-description">{t("Added by {device}.", { device: view.device })}</p>}
           {whose === "other" && <p className="settings-description connect-account-qr-warning">{t("If that was not you, revoke every device: this PC then leaves that account.")}</p>}
-          {whose === "unknown" && !signedIn && <p className="settings-description connect-account-qr-warning">{t("This browser is not signed in, so it cannot tell whether that account is yours: sign in above to check.")}</p>}
           {whose === "unknown" && <p className="settings-description connect-account-qr-warning">{t("If your own device did not just say that it added this PC, this was not you: revoke every device, and this PC leaves that account.")}</p>}
           {strays.length > 0 && <p className="settings-description connect-account-qr-warning" data-testid="connect-account-strays">{t("Paired with this PC while its QR code was up, and not in that account: {devices}.", { devices: names(strays) })}</p>}
           {checkingLine}
@@ -850,20 +1611,19 @@ export function AccountQr({ relay, phone, active, signedIn, accountId = null, pc
       ) : !online ? (
         <>
           {relayControls}
-          {needsAccount ? <p className="settings-hint">{t("Sign in above first; then this PC can show its QR code.")}</p> : relayState}
+          {/* a relay that is merely off says nothing here: the button above turns it on as it adds this PC */}
+          {needsAccount ? <p className="settings-hint">{t("Sign in above first; then this PC can show its QR code.")}</p> : relay.status?.phase !== "off" && relayState}
         </>
-      ) : shown ? <RelayRoute relay={relay} readOnly={false} phone={phone} compact qrOnly onInAccount={refusedForAccount} onOffer={listBeside} /> : unnamed ? (
-        <p className="settings-hint">{signedIn ? t("Add this PC to your account first; then it can show its QR code.") : t("Sign in above first; then this PC can show its QR code.")}</p>
-      ) : (
-        <div className="phone-actions">
-          <button ref={showButton} type="button" className="btn" disabled={view.kind === "starting"} aria-busy={view.kind === "starting" || undefined} onClick={() => void show()}>{again ? t("Show a new code") : t("Show the QR code")}</button>
-        </div>
+      ) : shown ? <RelayRoute relay={relay} readOnly={false} phone={phone} compact qrOnly onInAccount={refusedForAccount} onOffer={listBeside} />
+        // no account named for this PC yet: it makes no QR code, and the sign-in or Add this PC above names one
+        : unnamed ? null : (
+        <button ref={showButton} type="button" className="connect-qr-link" disabled={view.kind === "starting"} aria-busy={view.kind === "starting" || undefined} onClick={() => void show()}>{again ? t("Show a new code") : t("Phone QR code")}</button>
       )}
       {note !== null && view.kind === "idle" && <p className="settings-hint" role="status">{note}</p>}
       {error !== null && <p className="settings-hint relay-error" role="alert">{error}</p>}
       {confirming && (
         <ConfirmDialog title={t("Revoke every paired device?")}
-          body={t("Every paired device loses its access to this PC, and this PC leaves that account. The access token, this PC and its Tailscale login still get in.")}
+          body={t("Every paired device loses its access to this PC, and this PC leaves that account. The Tailscale devices this PC has seen are kept out too. The access token and this PC still get in.")}
           confirmLabel={t("Revoke all")} onClose={() => setConfirming(false)} onConfirm={revokeAll} />
       )}
     </section>
@@ -937,12 +1697,44 @@ export function RelayRoute({ relay, readOnly, phone = false, pairHere = false, s
   );
 }
 
+/**
+ * the code views of one dialog share (CodeRoute `shared`): the last one made or announced, whether one is being asked
+ * for, the views waiting on that ask, told when it ends with no code so one of them asks itself, and whether a view of
+ * this dialog has asked for one (`wanted`: a press, or a tab that shows one as it opens). Until then no view shows digits
+ * another place of the page made (the setup guide's relay QR code, Settings' Devices group)
+ */
+interface SharedCode { code: PairingCode | null; asking: boolean; readonly waiting: Set<() => void>; wanted: boolean; readonly views: Set<(code: PairingCode) => void> }
+
+/**
+ * The ask in `shared` ended: with `code`, its announcement reaches the waiting views; with none, the first waiting view
+ * asks itself, and the others wait on that ask (two asks would end each other's code).
+ */
+function askEnded(shared: MutableRefObject<SharedCode>, code: PairingCode | null): void {
+  shared.current = { ...shared.current, ...(code === null ? {} : { code }), asking: false };
+  if (code !== null) { shared.current.waiting.clear(); return; }
+  const [first] = shared.current.waiting;
+  if (first === undefined) return;
+  shared.current.waiting.delete(first);
+  first();
+}
+
 /** the newest code request of any opening: the server keeps one pending code, so an older answer is a dead code */
 let latestPairRequest = 0;
 
-export function CodeRoute({ pairUrl, startAtOnce, phone = false, compact = false }: { pairUrl: string | null; startAtOnce: boolean; phone?: boolean; compact?: boolean }) {
+/**
+ * `shared`: the code another view of this dialog shows already. A view that starts takes it while it is good instead of
+ * asking for another, which would end it (the PC keeps one pending code) after it was copied or scanned there.
+ */
+export function CodeRoute({ pairUrl, startAtOnce, shared, phone = false, compact = false }: { pairUrl: string | null; startAtOnce: boolean; shared?: MutableRefObject<SharedCode>; phone?: boolean; compact?: boolean }) {
   const t = useT();
-  const [code, setCode] = useState<PairingCode | null>(null);
+  /** this view asked for a code: its press, or its tab opening with one (`startAtOnce`) */
+  const wanted = useRef(false);
+  const want = (): void => { wanted.current = true; if (shared) shared.current = { ...shared.current, wanted: true }; };
+  // a view made on a press shows the code another view of the dialog shows already, while it is good
+  const [code, setCode] = useState<PairingCode | null>(() => {
+    const held = shared?.current.code;
+    return !startAtOnce && shared?.current.wanted === true && held && Date.parse(held.expires_at) > Date.now() ? held : null;
+  });
   const [left, setLeft] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -951,13 +1743,25 @@ export function CodeRoute({ pairUrl, startAtOnce, phone = false, compact = false
   const linkRef = useRef<HTMLAnchorElement>(null);
   const announcing = useRef(false);
 
+  // the dialog's other views, told when one of them takes the PC's pending code as its tab opens: that code is wanted now
+  useEffect(() => {
+    if (!shared) return;
+    const views = shared.current.views;
+    views.add(setCode);
+    return () => { views.delete(setCode); };
+  }, [shared]);
+
   useEffect(() => {
     const onCode = (event: Event) => {
       if (announcing.current) return;
       const detail = (event as CustomEvent<AnnouncedCode>).detail;
       // a QR code shown alone (the relay tab's) is never shown here as digits; the PC's one pending code is now that
       // one, so the code this showed is gone
-      setCode(detail.qrOnly === true ? null : detail);
+      const next = detail.qrOnly === true ? null : detail;
+      // read before the shared code is written: digits this dialog never asked for stay off it, whoever made them
+      const asked = wanted.current || shared?.current.wanted === true;
+      if (shared) { shared.current.waiting.clear(); shared.current = { ...shared.current, code: next, asking: false }; }
+      setCode(asked ? next : null);
     };
     window.addEventListener(PAIRING_CODE_EVENT, onCode);
     return () => window.removeEventListener(PAIRING_CODE_EVENT, onCode);
@@ -977,18 +1781,25 @@ export function CodeRoute({ pairUrl, startAtOnce, phone = false, compact = false
 
   const pair = async () => {
     if (requesting.current) return;
+    want();
     requesting.current = true;
     setBusy(true);
     setError(null);
     const request = ++latestPairRequest;
+    if (shared) shared.current = { ...shared.current, asking: true };
     try {
       const fresh = await startPairing();
       // a dialog closed and opened again asked after this one: its answer is the code that pairs, not this one
       if (request !== latestPairRequest) return;
+      if (shared) askEnded(shared, fresh);
       setCode(fresh);
       announcing.current = true;
       try { announcePairingCode(fresh); } finally { announcing.current = false; }
-    } catch (reason) { setError(failureText(reason)); }
+    } catch (reason) {
+      setError(failureText(reason));
+      // the views waiting on this ask get no announcement: told, one of them asks for its own code
+      if (shared) askEnded(shared, null);
+    }
     finally {
       requesting.current = false;
       setBusy(false);
@@ -999,17 +1810,39 @@ export function CodeRoute({ pairUrl, startAtOnce, phone = false, compact = false
   useEffect(() => {
     if (!startAtOnce || started.current) return;
     started.current = true;
+    const held = shared?.current;
+    // another view's code is good, or on its way (its announcement brings it here): no second code ends it. If that ask
+    // fails, this view asks itself
+    if (held?.asking) {
+      const ask = (): void => { void pair(); };
+      held.waiting.add(ask);
+      // a view that goes before the ask ends asks nothing; one whose effect runs again waits again
+      return () => { held.waiting.delete(ask); started.current = false; };
+    }
+    if (held?.code && Date.parse(held.code.expires_at) > Date.now()) {
+      want();
+      setCode(held.code);
+      // no announcement: no code was made, and the relay QR codes on the page already show this one
+      for (const show of held.views) show(held.code);
+      return;
+    }
     void pair();
-  }, [startAtOnce]);
+  }, [startAtOnce, shared]);
 
   const spaced = code ? `${code.code.slice(0, 3)} ${code.code.slice(3)}` : "";
   const qrValue = code && pairUrl ? `${pairUrl.replace(/\/$/, "")}/?pair=${code.code}` : null;
   const newCode = <button type="button" className="btn" disabled={busy} aria-busy={busy || undefined} onClick={() => void pair()}><RefreshCw aria-hidden="true" />{t("New code")}</button>;
+  if (compact && code === null && !busy && !started.current) return (
+    <div className="connect-phone-code">
+      <div className="phone-actions"><button type="button" className="btn" onClick={() => { started.current = true; void pair(); }}>{t("Get a pairing code")}</button></div>
+      {error !== null && <p className="settings-hint" role="alert">{error}</p>}
+    </div>
+  );
   if (compact) return (
     <div className="connect-phone-code" role="status">
       <CompactPair qr={qrValue} qrLabel={code === null ? t("Pairing code") : t("QR code that pairs a phone with code {code}", { code: code.code })}
         code={code?.code ?? null} shown={code === null ? null : spaced} codeLabel={t("Pairing code")} busy={busy}
-        qrNote={busy ? undefined : code === null ? t("This code expired.") : pairUrl === null ? t("No address a phone can open: type the code instead.") : undefined}
+        qrNote={busy || code !== null ? undefined : t("This code expired.")}
         onRefresh={() => void pair()} />
       {error !== null && <p className="settings-hint" role="alert">{error}</p>}
     </div>

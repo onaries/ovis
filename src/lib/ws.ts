@@ -1,9 +1,10 @@
 import type { ClientMessage, ClientRole, PendingMessage, ServerFeature, ServerMessage } from "../../shared/protocol.ts";
 import { receiptResumeId } from "./receiptResume.ts";
+import { ACCOUNT_OPENS_ALL_CAPABILITY, type NoticeAnswer, type NoticeSeen } from "../../shared/account-devices-api.ts";
 import { OUTPUT_STALLED_CLOSE_CODE } from "../../shared/terminal-flow.ts";
 import { promptSet } from "../../shared/secret-prompt.ts";
 import { ConnectionTrace } from "./connectionTrace.ts";
-import { abandonNativeReads, getTransport, type WebSocketLike } from "./transport.ts";
+import { abandonNativeReads, getTransport, type Transport, type WebSocketLike } from "./transport.ts";
 
 type Handler = (message: ServerMessage) => void;
 
@@ -15,7 +16,7 @@ export type SubmitDelivery = "immediate" | "queue" | "hold" | "agent-queue";
 /** `unconfirmed`: written to an older bridge that sends no receipt, so nothing says the pane took it.
  * `typedNow`: a queued send this request typed at once (ServerMessage submit-result `typed_now`).
  * `sendingAt`: the PC's clock before it typed this request's message (submit-result `sending_at`) */
-export type SubmitResult = { ok: true; pending?: PendingMessage; unconfirmed?: true; typedNow?: true; sendingAt?: string } | { ok: false; code: string; message: string; draft?: string; box?: string };
+export type SubmitResult = { ok: true; pending?: PendingMessage; unconfirmed?: true; replayed?: true; typedNow?: true; sendingAt?: string } | { ok: false; code: string; message: string; draft?: string; box?: string };
 
 const FEATURES_WAIT_MS = 2000;
 /**
@@ -62,6 +63,35 @@ const SOCKET_CONNECTING = 0;
 const SOCKET_OPEN = 1;
 const SOCKET_CLOSING = 2;
 const SOCKET_CLOSED = 3;
+
+/**
+ * One clock for every key and every connection's link: a key carries the tick it was captured at (markTyped), a
+ * connection the tick its link was last confirmed up at (linkUpAt). A key reaches a pane only over a link confirmed
+ * before the key was captured and not lost since (HerdrSocket.takesKey).
+ */
+let keyClock = 0;
+const linkWatchers = new Set<HerdrSocket>();
+
+/**
+ * The tick of a key captured now: typed into a terminal, or caught for a terminal that does not exist yet. A network
+ * the browser reports gone is counted as lost on every connection first, as its `offline` event may come later.
+ */
+export function markTyped(): number {
+  for (const socket of linkWatchers) socket.noteNetwork();
+  return ++keyClock;
+}
+
+/** A server on this device, reached directly, for this device's own panes: its path never crosses the network. */
+function deviceLocal(url: string): boolean {
+  if (getTransport().kind !== "native") return false;
+  try {
+    const target = new URL(url);
+    const host = target.hostname;
+    return (host === "localhost" || host === "[::1]" || host.startsWith("127.")) && (target.searchParams.get("machine_id") ?? "local") === "local";
+  } catch {
+    return false;
+  }
+}
 const DISCONNECTED: SubmitResult = { ok: false, code: "disconnected", message: "the connection dropped before the pane confirmed this message" };
 const NOT_TRANSMITTED: SubmitResult = { ok: false, code: "not_transmitted", message: "the connection dropped before this message was sent" };
 const CAPABILITIES_UNKNOWN: SubmitResult = { ok: false, code: "capabilities_unknown", message: "this PC has not said yet what it supports; nothing was sent" };
@@ -98,6 +128,9 @@ interface AttachState {
   rows: number;
   keepSize: boolean;
   releaseSizeOwed: boolean;
+  windowsFit: boolean;
+  fitOffered?: boolean;
+  pendingKeptFit?: boolean;
 }
 
 function defaultUrl(): string {
@@ -121,6 +154,8 @@ export class HerdrSocket {
   private readonly disconnectHandlers = new Set<() => void>();
   private readonly beforeReplayHandlers = new Set<() => void>();
   private featuresKnown = false;
+  /** what the last feature list said of the account release, kept across reconnects (accountReleaseWithdrawn) */
+  private accountOpensAllSaid: boolean | null = null;
   /** `terminal-history` from this connection's latest features frame (trusted or not) or snapshot: it says how to draw, not what to send */
   private terminalHistory = false;
   private machineEventsOffered: boolean | null = null;
@@ -165,6 +200,7 @@ export class HerdrSocket {
   private reconnectTimer: number | null = null;
   private connectTimer: number | null = null;
   private connectTimeouts = 0;
+  private routeWatch: { readonly transport: Transport; readonly stop: () => void } | null = null;
   private endedEarly = new WeakSet<WebSocketLike>();
   private disposed = false;
   private wakeListening = false;
@@ -180,6 +216,17 @@ export class HerdrSocket {
   private readonly probeIds = new Set<number>();
   private probeDone: Promise<void> = Promise.resolve();
   private markProbeDone: () => void = () => {};
+  /** the key clock's tick when this connection's link was last confirmed up; null while it is not (see markTyped) */
+  private linkUpAt: number | null = null;
+  /** the current network loss was noted (noteNetwork); the network coming back or the link confirmed opens the next */
+  private lossNoted = false;
+  /**
+   * a pong answered while the browser said it was offline: a WebView can say so all along on a working network (a Galaxy
+   * Z Flip6's did), so that pong confirms the link, and the flag staying false notes no further loss until it turns
+   */
+  private answeredOffline = false;
+  /** keys queued before the network went (an attach's resume, a new tab's catch) are held even when none is typed during it */
+  private readonly onOffline = (): void => { this.answeredOffline = false; this.noteNetwork(); };
   private probeDrops = 0;
   private pathLost = false;
   private pingKnown = false;
@@ -187,7 +234,7 @@ export class HerdrSocket {
   private nextPing = 1;
   private readonly onWake = (event?: Event): void => {
     if (event?.type === "pageshow") { this.left = false; this.trace.record("pageshow"); }
-    if (event?.type === "online") this.trace.record("online");
+    if (event?.type === "online") { this.trace.record("online"); this.lossNoted = false; }
     if (event?.type === "visibilitychange") this.trace.record(document.visibilityState === "hidden" ? "hidden" : "visible");
     // a page on its way into the back/forward cache connects again only when it is shown
     if (this.left) return;
@@ -251,15 +298,12 @@ export class HerdrSocket {
 
   constructor(url: string = defaultUrl()) {
     this.url = url;
+    linkWatchers.add(this);
     this.trace = new ConnectionTrace(url, () => ({
       connection: this.connectionEpoch, socket_state: this.socket?.readyState ?? null,
       visibility: typeof document === "undefined" ? "unknown" : document.visibilityState === "hidden" ? "hidden" : "visible",
       online: typeof navigator === "undefined" || typeof navigator.onLine !== "boolean" ? null : navigator.onLine,
     }));
-  }
-
-  get connectedSince(): number | null {
-    return this.openedAt;
   }
 
   get lostSince(): number | null {
@@ -317,7 +361,11 @@ export class HerdrSocket {
     // a backoff retry still waiting would only open a second attempt later, past whatever ends this one
     if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
-    const socket = getTransport().openSocket(this.url);
+    const transport = getTransport();
+    this.watchRoute(transport);
+    const target = new URL(this.url);
+    target.searchParams.set("receipt_resume_id", receiptResumeId());
+    const socket = transport.openSocket(target.href);
     const epoch = ++this.connectionEpoch;
     const started = Date.now();
     this.socket = socket;
@@ -352,6 +400,7 @@ export class HerdrSocket {
       this.lostAt = null;
       this.lastFrameAt = this.openedAt;
       this.watchIdle(socket);
+      this.confirmLink();
       // the path is back: reads sent on the lost one would hold the browser's connections to the server
       if (this.pathLost) {
         this.pathLost = false;
@@ -367,10 +416,15 @@ export class HerdrSocket {
       for (const handler of this.beforeReplayHandlers) handler();
       for (const [paneId, state] of this.attached) {
         state.releaseSizeOwed = !state.keepSize;
-        this.rawSend({ type: "attach", pane_id: paneId, cols: state.cols, rows: state.rows, flow_control: "ack", receipt_resume_id: receiptResumeId(), ...(state.keepSize ? { keep_size: true } : {}) });
+        delete state.fitOffered;
+        // Only the old connection could have ignored that resize. This attach already carries the current size intent.
+        delete state.pendingKeptFit;
+        this.rawSend({ type: "attach", pane_id: paneId, cols: state.cols, rows: state.rows, flow_control: "ack", ...(state.windowsFit ? { windows_fit: true } : {}), receipt_resume_id: receiptResumeId(), ...(state.keepSize ? { keep_size: true } : {}) });
       }
     });
 
+    let earlyNoticeOffer = false;
+    const pendingNotices: Extract<ServerMessage, { type: "device-notice-replay" | "device-notice" }>[] = [];
     socket.addEventListener("message", (event) => {
       if (this.socket !== socket) return;
       this.trace.flush();
@@ -390,11 +444,29 @@ export class HerdrSocket {
       if (message.type === "pong" && this.probeIds.has(message.id)) {
         this.trace.record("pong");
         this.probeDrops = 0;
-        this.endProbe();
+        this.endProbe(true);
       }
       // The server can force this connection to observe. Apply its authority before
       // waking pending submits or notifying UI handlers about the acknowledged role.
-      if (message.type === "role-ack") { this.mode = message.mode; this.roleChanges += 1; }
+      let reclaimFit: AttachState | undefined;
+      if (message.type === "pane-geometry" && message.windows_fit) {
+        const state = this.attached.get(message.pane_id);
+        if (state) {
+          if (state.pendingKeptFit && message.fixed) {
+            if (!state.keepSize && this.mode === "interact") reclaimFit = state;
+            else {
+              state.keepSize = true;
+              state.releaseSizeOwed = false;
+            }
+          }
+          delete state.pendingKeptFit;
+          state.fitOffered = true;
+        }
+      }
+      if (message.type === "role-ack") {
+        this.mode = message.mode; this.roleChanges += 1;
+        if (message.mode === "observe") for (const state of this.attached.values()) if (state.fitOffered) state.keepSize = true;
+      }
       const readyPane = "pane_id" in message && typeof message.pane_id === "string" ? message.pane_id : null;
       const wasReady = readyPane !== null && this.inputReady.has(readyPane);
       let unwatched: string[] = [];
@@ -412,6 +484,7 @@ export class HerdrSocket {
         const first = !this.featuresKnown;
         this.features = new Set(message.features ?? []);
         this.featuresKnown = true;
+        this.accountOpensAllSaid = this.features.has(ACCOUNT_OPENS_ALL_CAPABILITY);
         // typing lost on another herdr, or on one never proven, is not this herdr's pane's, whatever its ID
         this.lifetime = message.type === "snapshot" ? message.snapshot.herdr_lifetime : message.herdr_lifetime;
         for (const [paneId, lost] of this.lostInput) if (lost.lifetime !== this.lifetime) this.lostInput.delete(paneId);
@@ -429,7 +502,7 @@ export class HerdrSocket {
         // never send an unknown frame to an older bridge or replay a hidden/detached chat.
         if (first && this.features.has("conversation-watch")) {
           for (const paneId of this.attached.keys()) {
-            if (this.conversationWanted.has(paneId)) this.rawSend({ type: "conversation-watch", pane_id: paneId, enabled: true });
+            if (this.conversationWanted.has(paneId)) this.rawSend({ type: "conversation-watch", pane_id: paneId, enabled: true, visible_cards: true });
           }
         }
         if (this.features.has("watch")) {
@@ -466,7 +539,7 @@ export class HerdrSocket {
       if ((message.type === "input-ready" && message.ready === false) || message.type === "pty-exit" || (message.type === "error" && message.pane_id && ["attach_held", "input_not_ready"].includes(message.code))) this.inputReady.delete(message.pane_id!);
       if (readyPane !== null && (message.type === "input-ready" || wasReady !== this.inputReady.has(readyPane))) this.changeLease(readyPane);
       if (message.type === "submit-result" && this.matchesRequest(message.id, "submit", message.pane_id)) {
-        this.resolveRequest(message.id, message.ok ? { ok: true, ...(message.pending ? { pending: message.pending } : {}), ...(message.typed_now === true ? { typedNow: true as const } : {}), ...(typeof message.sending_at === "string" ? { sendingAt: message.sending_at } : {}) }
+        this.resolveRequest(message.id, message.ok ? { ok: true, ...(message.pending ? { pending: message.pending } : {}), ...(message.replayed === true ? { replayed: true as const } : {}), ...(message.typed_now === true ? { typedNow: true as const } : {}), ...(typeof message.sending_at === "string" ? { sendingAt: message.sending_at } : {}) }
           : { ok: false, code: message.code ?? "submit_failed", message: message.message ?? "the pane did not take the message", ...(message.draft ? { draft: message.draft } : {}),
             ...(!message.draft && typeof message.box === "string" ? { box: message.box } : {}) });
       }
@@ -498,7 +571,24 @@ export class HerdrSocket {
         this.resolveRequest(message.id, message.ok ? { ok: true } : { ok: false, code: message.code ?? "insert_failed", message: message.message ?? "the pane did not take the text" });
       }
       // A terminal/parser failure is not malformed JSON and must not disappear.
+      if (message.type === "features" && !this.featuresKnown) {
+        earlyNoticeOffer = message.features?.includes(ACCOUNT_OPENS_ALL_CAPABILITY) === true;
+        if (!earlyNoticeOffer) pendingNotices.length = 0;
+      }
+      if ((message.type === "device-notice" || message.type === "device-notice-replay") && !this.accountOpensAll()) {
+        // A first-connect offer can precede its trusted snapshot; retain frames only after that offer.
+        if (earlyNoticeOffer && !this.featuresKnown) pendingNotices.push(message);
+        return;
+      }
       this.emit(message);
+      if (message.type === "pane-geometry" && reclaimFit && this.attached.get(message.pane_id) === reclaimFit
+        && !reclaimFit.keepSize && this.mode === "interact") {
+        this.attach(message.pane_id, reclaimFit.cols, reclaimFit.rows, false, true);
+      }
+      if (this.featuresKnown && pendingNotices.length > 0) {
+        const confirmed = pendingNotices.splice(0);
+        if (this.accountOpensAll()) for (const notice of confirmed) this.emit(notice);
+      }
       for (const paneId of unwatched) this.emit({ type: "watch-end", pane_id: paneId });
     });
 
@@ -546,6 +636,8 @@ export class HerdrSocket {
     this.socket = null;
     this.clearConnectTimer();
     this.clearLiveness();
+    this.linkUpAt = null;
+    this.answeredOffline = false;
     // typing no pong confirmed may never have reached the server: the panes' terminals hold it for review
     for (const [paneId, typed] of this.unconfirmed) {
       const earlier = this.lostInput.get(paneId);
@@ -631,13 +723,51 @@ export class HerdrSocket {
     try { this.rawSend({ type: "ping", id }); } catch { /* see above */ }
   }
 
-  private endProbe(): void {
+  /** `answered`: a pong to a ping of this probe ended it, which confirmLink takes as proof over the browser's flag */
+  private endProbe(answered = false): void {
     if (this.probeTimer !== null) window.clearTimeout(this.probeTimer);
     this.probeTimer = null;
     this.probePaused = false;
     this.probeIds.clear();
     this.markProbeDone();
     if (this.connectionState === "probing") this.connectionState = "open";
+    this.confirmLink(answered);
+  }
+
+  /**
+   * The browser says its network is gone while the socket may still read OPEN: what it takes now would wait in the
+   * browser or the network and reach the pane after the network is back, typed by nobody. Unless the server is on
+   * this device, the link counts as lost at once, and the connection is probed so a dead socket is dropped. A probe
+   * already in flight pinged while the network was there, so it asks again: an earlier ping's pong proves nothing.
+   * Each loss counts once (lossNoted), so a second loss before the first probe's pong invalidates that probe too.
+   */
+  noteNetwork(): void {
+    if (typeof navigator !== "undefined" && navigator.onLine !== false) this.answeredOffline = false;
+    if (this.answeredOffline) return;
+    if (this.lossNoted || typeof navigator === "undefined" || navigator.onLine !== false || deviceLocal(this.url)) return;
+    this.lossNoted = true;
+    this.linkUpAt = null;
+    const socket = this.socket;
+    if (this.probeTimer !== null && socket !== null) {
+      window.clearTimeout(this.probeTimer);
+      this.probeIds.clear();
+      this.ping(socket, 1);
+    } else this.probe();
+  }
+
+  /**
+   * The link is up again once its connection opened or answered a probe (or, on a bridge without "ping", the network
+   * came back), and the browser reports a network or the server is on this device. While the browser says it has none,
+   * only a pong to a probe sent since (`answered`) confirms it (answeredOffline).
+   */
+  private confirmLink(answered = false): void {
+    if (this.linkUpAt !== null || !this.connected || this.probing) return;
+    if (typeof navigator !== "undefined" && navigator.onLine === false && !deviceLocal(this.url)) {
+      if (!answered) return;
+      this.answeredOffline = true;
+    }
+    this.linkUpAt = ++keyClock;
+    this.lossNoted = false;
   }
 
   private async probeSettled(socket: WebSocketLike): Promise<boolean> {
@@ -689,6 +819,7 @@ export class HerdrSocket {
     if (this.wakeListening || typeof window.addEventListener !== "function") return;
     this.wakeListening = true;
     window.addEventListener("online", this.onWake);
+    window.addEventListener("offline", this.onOffline);
     window.addEventListener("pageshow", this.onWake);
     window.addEventListener("pagehide", this.onLeave);
     if (typeof document !== "undefined") {
@@ -716,6 +847,9 @@ export class HerdrSocket {
     // an open socket may be half-open after a sleep or a network change: ask it (a bridge without "ping" is trusted)
     if (socket?.readyState === SOCKET_OPEN) {
       this.probe();
+      // a bridge without "ping" is trusted here, and its link confirmed (when the browser reports a network);
+      // one with it is confirmed by the pong of the probe just sent
+      this.confirmLink();
       return;
     }
     if (socket?.readyState === SOCKET_CLOSING) {
@@ -734,6 +868,18 @@ export class HerdrSocket {
     this.retries = 0;
     this.connectTimeouts = 0;
     this.connect();
+  }
+
+  /** A relay carrier back up reopens this stream at once, rather than when its backoff runs out. */
+  private watchRoute(transport: Transport): void {
+    if (this.routeWatch?.transport === transport) return;
+    this.routeWatch?.stop();
+    this.routeWatch = transport.onRouteChange ? {
+      transport,
+      stop: transport.onRouteChange(() => {
+        if (transport.route !== undefined && !this.left && this.socket?.readyState !== SOCKET_OPEN) this.wake();
+      }),
+    } : null;
   }
 
   private scheduleReconnect(): void {
@@ -795,14 +941,14 @@ export class HerdrSocket {
     this.featuresTrusted = check;
   }
 
-  attach(paneId: string, cols: number, rows: number, keepSize = false): void {
+  attach(paneId: string, cols: number, rows: number, keepSize = false, windowsFit = false): void {
     this.outputSeen.delete(paneId);
     this.inputReady.delete(paneId);
     this.changeLease(paneId);
-    this.attached.set(paneId, { cols, rows, keepSize, releaseSizeOwed: !keepSize });
-    this.send({ type: "attach", pane_id: paneId, cols, rows, flow_control: "ack", receipt_resume_id: receiptResumeId(), ...(keepSize ? { keep_size: true } : {}) });
+    this.attached.set(paneId, { cols, rows, keepSize, releaseSizeOwed: !keepSize, windowsFit });
+    this.send({ type: "attach", pane_id: paneId, cols, rows, flow_control: "ack", ...(windowsFit ? { windows_fit: true } : {}), receipt_resume_id: receiptResumeId(), ...(keepSize ? { keep_size: true } : {}) });
     if (this.conversationWanted.has(paneId) && this.features.has("conversation-watch")) {
-      this.send({ type: "conversation-watch", pane_id: paneId, enabled: true });
+      this.send({ type: "conversation-watch", pane_id: paneId, enabled: true, visible_cards: true });
     }
     if (this.stopped) {
       this.stopped = false;
@@ -817,7 +963,7 @@ export class HerdrSocket {
     if (enabled) this.conversationWanted.add(paneId);
     else this.conversationWanted.delete(paneId);
     if (this.attached.has(paneId) && this.features.has("conversation-watch")) {
-      this.send({ type: "conversation-watch", pane_id: paneId, enabled });
+      this.send({ type: "conversation-watch", pane_id: paneId, enabled, ...(enabled ? { visible_cards: true } : {}) });
     }
   }
 
@@ -874,6 +1020,26 @@ export class HerdrSocket {
     return this.featuresKnown;
   }
 
+  /** Device table G5: this PC opens to the account's sign-in (ACCOUNT_OPENS_ALL_CAPABILITY), as its trusted features say; never offline. */
+  accountOpensAll(): boolean {
+    return this.connected && this.features.has(ACCOUNT_OPENS_ALL_CAPABILITY);
+  }
+
+  /**
+   * This PC's last feature list lacked the account release (S32-1): an explicit withdrawal, which holds through a
+   * disconnect and a reconnect that has listed nothing yet, until a list offers it again. False before any list.
+   */
+  accountReleaseWithdrawn(): boolean {
+    return this.accountOpensAllSaid === false;
+  }
+
+  /** Device table T57: says what was seen, or answers one notice; only to a PC that offers it. True when sent. */
+  sendNotice(message: NoticeSeen | NoticeAnswer): boolean {
+    if (!this.accountOpensAll()) return false;
+    this.rawSend(message);
+    return true;
+  }
+
   hasTerminalHistory(): boolean {
     return this.terminalHistory;
   }
@@ -906,12 +1072,19 @@ export class HerdrSocket {
     const state = this.attached.get(paneId);
     // a pane this tab let go of (PaneTerminal's release) is sized by whoever holds it: the server
     // would apply the resize to their attach
-    if (!state) return;
+    if (!state || (state.fitOffered && this.mode !== "interact")) return;
     // skip only redundant resizes of OUR OWN geometry: a force resize re-asserts
     // it after another client resized the shared pty (see PaneTerminal refit)
     if (!force && !state.keepSize && state.cols === cols && state.rows === rows) return;
+    if (state.fitOffered && state.keepSize && this.mode === "interact") {
+      this.attach(paneId, cols, rows, false, true);
+      return;
+    }
     state.cols = cols;
     state.rows = rows;
+    // An ordinary PTY takes this resize; a kept Windows mirror ignores it.
+    // Remember the latter's claim until its capability frame arrives.
+    if (state.windowsFit && !state.fitOffered && state.keepSize) state.pendingKeptFit = true;
     state.keepSize = false;
     state.releaseSizeOwed = true;
     this.send({ type: "resize", pane_id: paneId, cols, rows });
@@ -927,8 +1100,10 @@ export class HerdrSocket {
   }
 
   /** Explicitly takes the pane's attach slot; never queued or replayed on reconnect. */
-  takeOver(paneId: string): boolean {
-    if (!this.canTakeOver() || !this.attached.has(paneId)) return false;
+  takeOver(paneId: string, grid?: { cols: number; rows: number }): boolean {
+    const state = this.attached.get(paneId);
+    if (!this.canTakeOver() || !state) return false;
+    if (grid && state.fitOffered && !state.keepSize) this.resize(paneId, grid.cols, grid.rows, true);
     this.rawSend({ type: "take-over", pane_id: paneId });
     return true;
   }
@@ -955,6 +1130,12 @@ export class HerdrSocket {
     return state !== undefined && !state.keepSize;
   }
 
+  offersWindowsFit(paneId: string): boolean { return this.attached.get(paneId)?.fitOffered === true; }
+  canRequestWindowsFit(paneId: string): boolean {
+    const state = this.attached.get(paneId);
+    return this.connected && this.mode === "interact" && state?.fitOffered === true && state.keepSize;
+  }
+
   /** Attached without sizing the pty: its grid is another device's, or the pane's own. */
   keepsSize(paneId: string): boolean {
     return this.attached.get(paneId)?.keepSize === true;
@@ -974,7 +1155,27 @@ export class HerdrSocket {
   }
 
   canInput(paneId: string): boolean {
-    return this.connected && !this.probing && this.mode === "interact" && this.inputReady.has(paneId);
+    return this.takesKey(paneId);
+  }
+
+  /**
+   * The one gate every key to a pane passes (canInput, sendInput, sendKeys). A key captured at `typedAt` (markTyped;
+   * now when absent) goes only over a link confirmed up before it was captured and not lost since: nothing typed while
+   * the link was down, or queued before it went down, reaches the pane by itself once it is back. It is held instead.
+   * "Down" is what this connection knows: a stall it has no sign of yet (the browser reports a network, the socket
+   * reads OPEN) is found only by the liveness probe: keys typed before the probe starts go as usual, and keys typed
+   * while it waits for its pong are held.
+   */
+  /** whether this connection's link has been up since `typedAt` (markTyped) without a loss: a key captured then may go */
+  linkedSince(typedAt: number): boolean {
+    this.noteNetwork();
+    return this.linkUpAt !== null && typedAt > this.linkUpAt;
+  }
+
+  private takesKey(paneId: string, typedAt?: number): boolean {
+    this.noteNetwork();
+    return this.linkUpAt !== null && (typedAt === undefined || typedAt > this.linkUpAt)
+      && this.connected && !this.probing && this.mode === "interact" && this.inputReady.has(paneId);
   }
 
   canQueueMessages(): boolean {
@@ -991,9 +1192,10 @@ export class HerdrSocket {
   }
 
   /** `stop`: the composer's Stop, a lone ESC the bridge keeps ahead of the next message. `automatic`: xterm's own reply, nobody typed it.
-   * `secret`: typed at a masked prompt. Neither is kept to be held when its connection ends unconfirmed */
-  sendInput(paneId: string, text: string, stop = false, automatic = false, secret = false): boolean {
-    if (!this.canInput(paneId)) { this.traceProbeRefusal(); return false; }
+   * `secret`: typed at a masked prompt. Neither is kept to be held when its connection ends unconfirmed.
+   * `typedAt`: when it was captured (markTyped), for typing that waited; see takesKey */
+  sendInput(paneId: string, text: string, stop = false, automatic = false, secret = false, typedAt?: number): boolean {
+    if (!this.takesKey(paneId, typedAt)) { this.traceProbeRefusal(); return false; }
     // a password's too: its input-result proves the pane took it, where a pong proves only that the bridge read it
     const id = !automatic && (!this.featuresKnown || this.features.has("input-receipt")) ? this.nextInput++ : undefined;
     try { this.rawSend({ type: "input", pane_id: paneId, text, ...(stop ? { stop: true } : {}), ...(automatic ? { automatic: true } : {}), ...(id !== undefined ? { id } : {}) }); } catch { return false; }
@@ -1075,7 +1277,7 @@ export class HerdrSocket {
    * `clearDraft`: an immediate send over the draft an input_draft refusal named (ClientMessage `clear_draft`)
    * `sendAnyway`: an immediate send after a refusal that showed the box (ClientMessage `send_anyway`)
    * `holdOnly`: a hold that must never go on its own (the composer's Alt+Enter): refused, not queued, where the bridge cannot hold */
-  submit(paneId: string, text: string, payload: string, typed = false, delivery: SubmitDelivery = "immediate", clearDraft?: string, sendAnyway = false, resendId?: string, generation?: number, agentOnly = false, holdOnly = false, capacityRetry = false): Promise<SubmitResult> | null {
+  submit(paneId: string, text: string, payload: string, typed = false, delivery: SubmitDelivery = "immediate", clearDraft?: string, sendAnyway = false, resendId?: string, generation?: number, agentOnly = false, holdOnly = false, commandKey?: string, onSent?: () => void, capacityRetry = false): Promise<SubmitResult> | null {
     const socket = this.socket;
     if (!this.connected || socket === null || this.mode === "observe") return null;
     if (resendId !== undefined && sendAnyway) return Promise.resolve({ ok: false, code: "invalid_delivery", message: "Use a held-copy resend id only for an immediate chat message" });
@@ -1102,17 +1304,19 @@ export class HerdrSocket {
       if (!this.features.has("submit")) {
         if (clearDraft !== undefined || sendAnyway) return { ok: false, code: "unsupported", message: "Update this PC to clear a terminal draft before sending. Nothing was sent." };
         this.rawSend({ type: "input", pane_id: paneId, text: `${payload}\r` });
+        onSent?.();
         return { ok: true, unconfirmed: true };
       }
       const id = this.nextSubmit++;
       return this.submitRequest({ type: "submit", id, pane_id: paneId, text, payload, ...(typed ? { typed: true } : {}), ...(delivery !== "immediate" ? { delivery } : {}),
         ...(capacityRetry ? { capacity_retry: true as const } : {}),
-        ...(clearDraft !== undefined ? { clear_draft: clearDraft } : {}), ...(sendAnyway ? { send_anyway: true as const } : {}), ...(resendId !== undefined ? { resend_id: resendId, resend_generation: generation ?? 0 } : {}), ...(agentOnly ? { agent_only: true as const } : {}) });
+        ...(commandKey !== undefined ? { command_key: commandKey } : {}),
+        ...(clearDraft !== undefined ? { clear_draft: clearDraft } : {}), ...(sendAnyway ? { send_anyway: true as const } : {}), ...(resendId !== undefined ? { resend_id: resendId, resend_generation: generation ?? 0 } : {}), ...(agentOnly ? { agent_only: true as const } : {}) }, onSent);
     })();
   }
 
   /** Explicitly steer, transfer to the native queue or discard one pending item. Never replayed. */
-  pendingAction(paneId: string, pendingId: string, action: "steer" | "discard" | "agent-queue", generation?: number, withdrawalOnly = false): Promise<SubmitResult> | null {
+  pendingAction(paneId: string, pendingId: string, action: "steer" | "discard" | "agent-queue", generation?: number, withdrawalOnly = false, onSent?: () => void): Promise<SubmitResult> | null {
     const socket = this.socket;
     if (!this.connected || socket === null || this.mode === "observe") return null;
     return (async (): Promise<SubmitResult> => {
@@ -1122,7 +1326,7 @@ export class HerdrSocket {
       if (action === "agent-queue" && !this.canQueuePendingMessages()) return { ok: false, code: "agent_queue_unsupported", message: "Update this PC to transfer pending messages to the agent's native queue. Nothing was sent." };
       if (!this.canQueueMessages()) return { ok: false, code: "pending_input_unsupported", message: "Update this PC to manage pending messages." };
       return this.submitRequest({ type: "pending-action", id: this.nextSubmit++, pane_id: paneId, pending_id: pendingId, action,
-        ...(generation !== undefined ? { resend_generation: generation } : {}), launch_ended: true, ...(withdrawalOnly ? { withdrawal_only: true as const } : {}) });
+        ...(generation !== undefined ? { resend_generation: generation } : {}), launch_ended: true, ...(withdrawalOnly ? { withdrawal_only: true as const } : {}) }, onSent);
     })();
   }
 
@@ -1156,7 +1360,7 @@ export class HerdrSocket {
   }
 
   /** Only an acknowledgement callback is retained, never a frame to resend. */
-  private submitRequest(message: Extract<ClientMessage, { type: "submit" | "pending-action" | "insert" }>): Promise<SubmitResult> {
+  private submitRequest(message: Extract<ClientMessage, { type: "submit" | "pending-action" | "insert" }>, onSent?: () => void): Promise<SubmitResult> {
     const id = message.id;
     this.requests.set(id, { type: message.type, paneId: message.pane_id, ...(message.type === "submit" ? { queued: message.delivery === "queue" || message.delivery === "hold" } : message.type === "pending-action" ? { pendingId: message.pending_id } : {}) });
     const result = new Promise<SubmitResult>((resolve) => {
@@ -1183,7 +1387,9 @@ export class HerdrSocket {
       this.submits.get(id)?.(NOT_TRANSMITTED);
       this.submits.delete(id);
       this.requests.delete(id);
+      return result;
     }
+    onSent?.();
     return result;
   }
 
@@ -1286,14 +1492,18 @@ export class HerdrSocket {
     this.trace.record("probe_input_blocked", {}, true);
   }
 
-  sendKeys(paneId: string, keys: string[]): boolean {
-    if (!this.canInput(paneId)) { this.traceProbeRefusal(); return false; }
+  /** `typedAt`: when the keys were captured (markTyped), for keys that waited; see takesKey */
+  sendKeys(paneId: string, keys: string[], typedAt?: number): boolean {
+    if (!this.takesKey(paneId, typedAt)) { this.traceProbeRefusal(); return false; }
     try { this.rawSend({ type: "keys", pane_id: paneId, keys }); return true; } catch { return false; }
   }
 
   close(): void {
     this.trace.close();
     this.disposed = true;
+    linkWatchers.delete(this);
+    this.routeWatch?.stop();
+    this.routeWatch = null;
     if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.clearConnectTimer();
@@ -1302,6 +1512,7 @@ export class HerdrSocket {
     this.endedEarly = new WeakSet();
     if (this.wakeListening) {
       window.removeEventListener("online", this.onWake);
+      window.removeEventListener("offline", this.onOffline);
       window.removeEventListener("pageshow", this.onWake);
       window.removeEventListener("pagehide", this.onLeave);
       if (typeof document !== "undefined") document.removeEventListener("visibilitychange", this.onWake);

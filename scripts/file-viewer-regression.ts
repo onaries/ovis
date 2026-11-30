@@ -4,7 +4,7 @@ import { Database } from "bun:sqlite";
 import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Locator, type Page } from "playwright-core";
+import { chromium, errors as playwrightErrors, type BrowserContext, type Locator, type Page } from "playwright-core";
 import { createServer } from "../server/index.ts";
 import { forgetPageMedia, PAGE_MEDIA_LIFETIME_MS, pageFileHooks, pageMediaResponse } from "../server/file-view.ts";
 import { herdrRpc, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
@@ -15,6 +15,21 @@ import { openSettingsPage } from "./settings-page.ts";
  * spot Settings comes to cover would open that row's sentence (SettingsControls' useRowSentence), which takes the next
  * Escape for itself, as it should, and a check that Escape closes Settings would wait on it.
  */
+/**
+ * The browser scripts of a lane share one herdr test session, so another script's agent that turns blocked raises
+ * an alert droplet on this script's pages too, at any moment and above an open dialog: it once took the click meant
+ * for the Files dialog's Changes tab (#4270). No check here is about droplets, so these pages draw none. A sheet
+ * the page adopts, not a style element: the app's own document only, and nothing its content policy reads.
+ */
+async function drawsNoDroplet(context: BrowserContext): Promise<void> {
+  await context.addInitScript(() => {
+    if (window.top !== window) return;
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(".droplet { visibility: hidden !important; }");
+    document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
+  });
+}
+
 async function openSettingsByKeys(page: Page): Promise<void> {
   await page.mouse.move(0, 0);
   await page.keyboard.press("ControlOrMeta+Shift+Comma");
@@ -52,6 +67,57 @@ const reloadFollowingEnd = async (page: Page): Promise<void> => {
 // presented, which is what data-pane-content acknowledges.
 const activateInTranscript = (page: Page, link: Locator): Promise<void> =>
   transcriptLink(page, link).dispatchEvent("click");
+
+async function activateWithPaneDiagnostic(page: Page, link: Locator, expectedPane: string): Promise<void> {
+  try {
+    await activateInTranscript(page, link);
+  } catch (error) {
+    if (!(error instanceof playwrightErrors.TimeoutError)) throw error;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const snapshot = await Promise.race([
+      page.evaluate((expectedPane) => {
+        const frame = document.querySelector(".pane-frame.is-current");
+        const currentPane = frame?.getAttribute("data-layout-pane") ?? null;
+        const chat = frame?.querySelector(".chat-view");
+        const sideNotesPanes = new Set<string | null>();
+        for (const element of document.querySelectorAll("body *")) {
+          if (element.textContent?.trim() === "side notes") {
+            sideNotesPanes.add(element.closest(".pane-frame")?.getAttribute("data-layout-pane") ?? null);
+          }
+        }
+        return {
+          currentPane,
+          matchesExpectedPane: currentPane === expectedPane,
+          hasChatView: chat !== undefined && chat !== null,
+          paneContent: chat?.getAttribute("data-pane-content") ?? frame?.querySelector(".chat-frame")?.getAttribute("data-pane-content") ?? null,
+          chatRows: chat?.querySelectorAll("[data-chat-row]").length ?? 0,
+          conversationSource: chat?.getAttribute("data-conversation-source") ?? chat?.querySelector("[data-conversation-source]")?.getAttribute("data-conversation-source") ?? null,
+          sideNotesFound: sideNotesPanes.size > 0,
+          sideNotesPanes: [...sideNotesPanes],
+        };
+      }, expectedPane).catch((cause: unknown) => ({ snapshotError: cause instanceof Error ? cause.message : String(cause) })),
+      // Page.evaluate has no timeout and may never return if the renderer is stuck.
+      new Promise<{ snapshotError: string }>((resolve) => {
+        timer = setTimeout(() => resolve({ snapshotError: "DOM snapshot timed out" }), 2_000);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    console.error(`Transcript link timeout: ${JSON.stringify({ expectedPane, url: page.url(), ...snapshot })}`);
+    throw error;
+  }
+}
+
+/**
+ * Isolation from the app's service worker, which answers every /assets/ file a page loads: on a loaded runner a page it
+ * controlled stayed on "Loading Ovis" because a module preload it was answering failed (net::ERR_ABORTED, cancelled by
+ * a cause the trace does not show) and the module graph never ran. No check here is about the worker
+ * (scripts/pwa-update-browser-qa.ts is), so these pages take the app's no-worker paths, as on a plain-http address
+ * (src/pwa.ts). Playwright's `serviceWorkers: "block"` is no substitute: its init script reads navigator.serviceWorker,
+ * which throws in the viewer's sandboxed frames, a page error.
+ */
+async function withoutWorker(context: BrowserContext): Promise<BrowserContext> {
+  await context.addInitScript(() => { delete (Navigator.prototype as { serviceWorker?: unknown }).serviceWorker; });
+  return context;
+}
 
 const root = mkdtempSync(join(tmpdir(), "ovis-file-back-"));
 const reportServer = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(
@@ -106,7 +172,9 @@ writeFileSync(sideTranscript, [
 db.query("INSERT INTO threads VALUES (?, ?, ?, 0, NULL, 1, 1, 'cli', ?)").run(sideThread, sideTranscript, side, "Where are the side notes?");
 db.close();
 const standIn = join(root, "codex");
-writeFileSync(standIn, "#!/bin/sh\nsleep 600\n");
+// it lives until its pane closes: a clock of its own (it slept 600 s) ran out under a loaded runner before the last
+// checks, herdr then reported a shell, and those pages opened the terminal instead of the chat they wait on
+writeFileSync(standIn, "#!/bin/sh\nwhile read -r line; do :; done\n");
 chmodSync(standIn, 0o755);
 copyFileSync(join(import.meta.dir, "fixtures", "file-preview.webm"), join(root, "preview.webm"));
 writeFileSync(join(root, "notes.txt"), "File preview history regression\n");
@@ -211,7 +279,8 @@ try {
   server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), codexHome, tailnetPcs: { readStatus: async () => null }, sshCandidates: { sshDir: join(root, "no-ssh"), readStatus: async () => null } });
   const origin = `http://127.0.0.1:${server.port}`;
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  const context = await withoutWorker(await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }));
+  await drawsNoDroplet(context);
   const page = await context.newPage();
   await page.addInitScript(() => {
     // the app's own document only: a sandboxed HTML page the viewer frames has no storage to seed
@@ -231,6 +300,12 @@ try {
   await page.goto(`${origin}/api/health`);
   await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
   await page.locator(".conn-live").waitFor();
+  assert.equal(await page.evaluate(() => {
+    const probe = document.body.appendChild(Object.assign(document.createElement("div"), { className: "droplet" }));
+    const visibility = getComputedStyle(probe).visibility;
+    probe.remove();
+    return visibility;
+  }), "hidden", "this script's pages draw no alert droplet");
   const videoLink = page.getByRole("button", { name: "demo video", exact: true });
   await videoLink.waitFor();
   await page.locator(".markdown-code").first().locator(".hl-keyword", { hasText: "const" }).waitFor();
@@ -451,8 +526,8 @@ try {
   await settingsOverPreview.getByRole("button", { name: "Add a connection", exact: true }).click();
   const connectDevice = page.getByRole("dialog", { name: "Add a connection", exact: true });
   await connectDevice.locator('.connect-tabs [data-tab="ssh"]').click();
-  await connectDevice.getByLabel("Or type an SSH address", { exact: true }).fill("qa@pc.invalid");
-  await connectDevice.locator(".connect-ssh-form").getByRole("button", { name: "Add", exact: true }).click();
+  await connectDevice.getByLabel("Add another PC from this one", { exact: true }).fill("qa@pc.invalid");
+  await connectDevice.locator(".connect-ssh-form").getByRole("button", { name: "Connect", exact: true }).click();
   const addPc = page.locator("dialog.machine-dialog");
   await addPc.waitFor();
   await settingsOverPreview.waitFor({ state: "hidden" });
@@ -880,11 +955,11 @@ try {
   const sideNotes = page.getByRole("button", { name: "side notes", exact: true });
   await rowOf(sidePane).click();
   await onPane(sidePane);
-  await activateInTranscript(page, sideNotes);
+  await activateWithPaneDiagnostic(page, sideNotes, sidePane);
   await panel.getByText("Side pane notes", { exact: true }).waitFor();
   await rowOf(pane).click();
   await onPane(pane);
-  await activateInTranscript(page, notesLink);
+  await activateWithPaneDiagnostic(page, notesLink, pane);
   await panel.getByText("File preview history regression", { exact: true }).waitFor();
   // the viewer showing the first pane's file is marked: a viewer the switch reused would keep that
   // file's loaded content, and show it for the side pane's file until it read its own
@@ -1259,7 +1334,8 @@ try {
 
   for (const width of [390, 1440]) {
     for (const theme of ["dark", "light"]) {
-      const context = await browser.newContext({ viewport: { width, height: 900 }, isMobile: width === 390, hasTouch: width === 390 });
+      const context = await withoutWorker(await browser.newContext({ viewport: { width, height: 900 }, isMobile: width === 390, hasTouch: width === 390 }));
+      await drawsNoDroplet(context);
       await context.addInitScript((theme) => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme })), theme);
       const page = await context.newPage();
       page.setDefaultTimeout(10_000);
@@ -1341,13 +1417,17 @@ try {
     }
   }
   for (const width of [1280, 601, 600, 390]) {
-    const readerContext = await browser.newContext({ viewport: { width, height: 800 } });
+    const readerContext = await withoutWorker(await browser.newContext({ viewport: { width, height: 800 } }));
+    await drawsNoDroplet(readerContext);
     try {
       const readerPage = await readerContext.newPage();
       await readerPage.goto(`${origin}/?read=${encodeURIComponent(join(root, "long.md"))}`);
       const readerBody = readerPage.locator(".file-reader-body");
       await readerBody.locator(".file-viewer-markdown p").first().waitFor();
-      await readerBody.locator(".file-viewer-markdown .markdown-h1").nth(longPreviewHeadings - 1).waitFor();
+      const readerPreview = readerBody.locator('.file-viewer-markdown[data-drawn="complete"]');
+      // A loaded runner can take longer to draw this large file; the signal ends the wait early (#4185).
+      await readerPreview.waitFor({ timeout: 30_000 });
+      assert.equal(await readerPreview.locator(".markdown-h1").count(), longPreviewHeadings);
       const geometry = await readerBody.evaluate((element) => ({ height: element.clientHeight, scrollHeight: element.scrollHeight, viewport: innerHeight }));
       assert.ok(geometry.height < geometry.viewport, `${width}px: standalone reader body is bounded by the viewport`);
       assert.ok(geometry.scrollHeight > geometry.height, `${width}px: long document has an internal scroll range`);
@@ -1393,7 +1473,8 @@ try {
   assert.ok(local?.snapshot);
   const remote: Machine = { ...local, id: "remote-fixture", name: "Remote fixture", snapshot: { ...local.snapshot, panes: [], workspaces: [], tabs: [], layouts: [], agents: [] } };
   for (const target of ["remote-fixture", "local", "missing-fixture"]) {
-    const ownerContext = await browser.newContext();
+    const ownerContext = await withoutWorker(await browser.newContext());
+    await drawsNoDroplet(ownerContext);
     const fileRequests: string[] = [];
     await ownerContext.addInitScript(({ stored, pane }) => {
       localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" }));
@@ -1489,7 +1570,10 @@ try {
   const long = page.getByRole("dialog", { name: "long.md", exact: true });
   await long.locator(".file-viewer-markdown .markdown-h1").first().waitFor();
   assert.match(await long.locator(".file-viewer-meta .file-viewer-notice").getAttribute("title") ?? "", /^Showing the first 256 KB of /);
-  await long.locator(".file-viewer-markdown .markdown-h1").nth(longPreviewHeadings - 1).waitFor();
+  const longPreview = long.locator('.file-viewer-markdown[data-drawn="complete"]');
+  // A loaded runner can take longer to draw this large file; the signal ends the wait early (#4185).
+  await longPreview.waitFor({ timeout: 30_000 });
+  assert.equal(await longPreview.locator(".markdown-h1").count(), longPreviewHeadings);
   // The preview can contain thousands of file-link buttons. Query its toolbar, not every
   // accessible name in the document: the check itself must not monopolize the page.
   const longHeader = long.locator(".file-viewer-header");
@@ -1931,8 +2015,13 @@ try {
   await browser?.close();
   reportServer.stop(true);
   server?.stop();
-  if (otherWorkspace) await workspaceClose(otherWorkspace);
-  if (sideWorkspace) await workspaceClose(sideWorkspace);
-  if (workspace) await workspaceClose(workspace);
+  // each one closes even when another's close fails: a stand-in ends only when its pane closes
+  const closed = await Promise.allSettled([otherWorkspace, sideWorkspace, workspace].flatMap((id) => id ? [workspaceClose(id)] : []));
   rmSync(root, { recursive: true, force: true });
+  const failed = closed.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
+  // not thrown: a throw here would replace the failure that brought the run to this cleanup
+  if (failed.length > 0) {
+    console.error(new AggregateError(failed, "workspace cleanup failed"));
+    process.exitCode = 1;
+  }
 }

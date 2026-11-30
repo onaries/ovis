@@ -12,7 +12,8 @@ import type { ConversationPage } from "./conversation-shared.ts";
 let home: string;
 let memory: ReturnType<typeof spyOn<typeof processProbe, "ompProcessMemory">>;
 beforeEach(async () => {
-  home = await mkdtemp(join(tmpdir(), "ovis-dsh-home-"));
+  // Keep the full inject socket path below Linux's 108-byte sun_path field.
+  home = await mkdtemp(join(tmpdir(), "dsh-"));
   await mkdir(join(home, "sessions"));
   memory = spyOn(processProbe, "ompProcessMemory").mockResolvedValue({ argv: [], environ: [`HOME=${home}`, `DSH_HOME=${home}`] });
   forgetDshProcesses();

@@ -64,6 +64,14 @@ validation approach from
 The MIT license text below applies. Ovis uses independent server IDs,
 bounded private storage and absent-only response defaults.
 
+## orca accessibility snapshot
+
+`app/electron/src/browserAxTree.ts` adapts the accessibility-tree walk (its role sets and the
+outline it makes) from [stablyai/orca](https://github.com/stablyai/orca),
+`src/main/browser/cdp/snapshots/snapshot-ax-tree-walk.ts`, at revision
+`0854480f88dbc495dc7c2b95dc35844916e4b296`, under MIT, Copyright (c) 2026 Lovecast Inc. The MIT
+license text below applies.
+
 ## Agent of Empires IME rewrite sequences
 
 The dictation hypotheses and SwiftKey word-commit sequences in
@@ -254,7 +262,7 @@ Copyright (c) 2026 T3 Tools Inc.
 - `src/lib/changeTree.ts`, `src/components/RepoChanges.tsx` <-
   `apps/web/src/components/diffs/diffFileTree.logic.ts`,
   `apps/web/src/components/diffs/DiffFileTree.tsx`
-- `src/lib/installedFonts.ts`, `src/components/SettingsDialog.tsx` <-
+- `src/lib/installedFonts.ts`, `src/components/SettingsAppearancePage.tsx` <-
   `apps/web/src/components/settings/FontFamilyPicker.tsx`, `apps/web/src/appearanceFonts.ts`
 - `src/lib/idleLease.ts`, `src/components/DiffWorkerPool.tsx` <-
   `apps/web/src/components/DiffWorkerPoolProvider.tsx`
@@ -269,7 +277,7 @@ Copyright (c) 2026 T3 Tools Inc.
   `apps/web/src/components/media/MediaActions.tsx`
 - `src/lib/markdownClipboard.ts`, `src/components/ChatTimeline.tsx` <-
   `apps/web/src/markdown-clipboard.ts`, `apps/web/src/components/chat/MessagesTimeline.tsx`
-- `src/lib/typography.ts`, `src/lib/settings.ts`, `src/components/SettingsDialog.tsx` <-
+- `src/lib/typography.ts`, `src/lib/settings.ts`, `src/components/SettingsAppearancePage.tsx` <-
   `apps/web/src/appearanceFonts.ts`,
   `apps/web/src/components/settings/SettingsPanels.tsx`
 - `src/components/Composer.tsx`, `src/components/Composer.css`, `src/lib/composerStrip.ts` <-
@@ -282,7 +290,7 @@ Copyright (c) 2026 T3 Tools Inc.
 - `src/lib/chatMinimap.ts`, `src/components/ChatMinimap.tsx` <-
   `apps/web/src/components/chat/MessagesTimeline.logic.ts`,
   `apps/web/src/components/chat/timelineMinimapItems.ts`
-- `src/lib/userMessageFold.ts`, `src/components/ChatView.tsx` <-
+- `src/lib/userMessageFold.ts`, `src/components/ChatTurn.tsx` <-
   `apps/web/src/components/chat/MessagesTimeline.logic.ts`,
   `apps/web/src/components/chat/MessagesTimeline.tsx`
 
@@ -1563,9 +1571,11 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ## libghostty-vt
 
-`src/lib/ghostty/ghostty-vt.wasm` is libghostty-vt from [Ghostty](https://github.com/ghostty-org/ghostty) at
-commit e95bed6, built for wasm32 by `scripts/ghostty-vt/build.sh` with the small change in
-`scripts/ghostty-vt/kitty-on-wasm.patch` (Kitty graphics on, file media off). It draws every terminal, under the
+`shared/ghostty/ghostty-vt.wasm` is libghostty-vt from [Ghostty](https://github.com/ghostty-org/ghostty) at
+commit e95bed6, built for wasm32 by `scripts/ghostty-vt/build.sh` with `kitty-on-wasm.patch`
+(Kitty graphics on, file media off), `screen-generation.patch` (a read-only screen generation
+for TUI selections) and `erase-ends-wrap.patch` (ends soft wraps on erases and line feeds as in xterm),
+all beside the build script. It draws every terminal, under the
 MIT License below. The module links two
 packages Ghostty's build brings in: [Wuffs](https://github.com/google/wuffs) 0.4.0-alpha.10, which decodes
 Kitty PNG pictures, under the MIT License (it is offered under MIT or Apache-2.0), and
@@ -1874,11 +1884,20 @@ OTHER DEALINGS IN THE FONT SOFTWARE.
 
 ## xterm.js
 
-The browser terminal includes xterm.js 6.0.0 with a local composition-ordering and reset patch.
+The browser terminal uses libghostty and includes code adapted from xterm.js, not the xterm.js package.
+
+`src/lib/terminalInput` adapts the browser input code from xterm.js 6.0.0, including Ovis's
+local keyboard, mouse, and composition patches. The MIT license below applies to that port.
 xterm.js 6 includes parts of Visual Studio Code's base library (`src/vs/base`), under the same
 MIT license.
 The queue/watermark approach follows joonhoekim's MIT-licensed proposal in
 https://github.com/xtermjs/xterm.js/pull/6090.
+`src/lib/ghostty/selection.ts` adapts xterm.js 6's selection rules (selected text, word and line
+selection, from `SelectionService` and `Buffer`) to read libghostty's rows.
+`src/lib/terminalSelection/` adapts xterm.js 6.0.0's `SelectionService`, `SelectionModel`,
+mouse coordinates, `Linkifier` and `LinkProviderService` for Ovis under the same MIT license.
+`src/lib/terminalSelection/webLinks.ts` adapts the Web Links addon 0.12.0.
+`src/components/PaneTerminal.css` adapts the input helper, composition and cursor styles from xterm.js.
 
 Copyright (c) 2017-2019, The xterm.js authors (https://github.com/xtermjs/xterm.js)
 Copyright (c) 2014-2016, SourceLair Private Company (https://www.sourcelair.com)
@@ -1902,6 +1921,57 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+## markdown-it
+
+The file viewer's Markdown Preview is read by [markdown-it](https://github.com/markdown-it/markdown-it)
+14.3.3, which `dist/` carries with the packages it imports. They are under the MIT license below,
+with these copyright notices:
+
+- `markdown-it` 14.3.3: `Copyright (c) 2014 Vitaly Puzrin, Alex Kocharin.`
+- `linkify-it` 5.0.2: `Copyright (c) 2015 Vitaly Puzrin.`
+- `mdurl` 2.1.0: `Copyright (c) 2015 Vitaly Puzrin, Alex Kocharin.` and
+  `Copyright Joyent, Inc. and other Node contributors. All rights reserved.`
+- `uc.micro` 2.1.0 and `punycode.js` 2.3.1: `Copyright Mathias Bynens <https://mathiasbynens.be/>`
+
+```
+Permission is hereby granted, free of charge, to any person
+obtaining a copy of this software and associated documentation
+files (the "Software"), to deal in the Software without
+restriction, including without limitation the rights to use,
+copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the
+Software is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice shall be
+included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES
+OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT
+HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY,
+WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
+FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
+OTHER DEALINGS IN THE SOFTWARE.
+```
+
+It also carries `entities` 4.5.0, under the BSD 2-Clause license:
+
+```
+Copyright (c) Felix Böhm
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+
+Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+
+Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
+
+THIS IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS,
+EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
 
 ## Mermaid
 

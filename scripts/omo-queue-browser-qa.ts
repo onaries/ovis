@@ -5,6 +5,8 @@ import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium, type Browser } from "playwright-core";
+import { appContext } from "./app-context.ts";
+import { chromePath } from "./chrome-path.ts";
 import { createServer } from "../server/index.ts";
 import { herdrRpc, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
 import { UsageService } from "../server/usage.ts";
@@ -60,9 +62,9 @@ try {
   await herdrRpc("pane.report_agent", { pane_id: pane, agent, state: "working", source: "manual" });
   server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), usage: new UsageService(undefined, []) });
   browser = process.env.CHROME_CDP ? await chromium.connectOverCDP(process.env.CHROME_CDP)
-    : await chromium.launch({ executablePath: process.env.CHROME_PATH ?? "/opt/google/chrome/chrome", headless: true, args: ["--no-sandbox"] });
+    : await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   for (const width of [1440, 390]) {
-    const context = await browser.newContext({ viewport: { width, height: 844 }, locale: "en-US", isMobile: width === 390, hasTouch: width === 390 });
+    const context = await appContext(browser, { viewport: { width, height: 844 }, locale: "en-US", isMobile: width === 390, hasTouch: width === 390 });
     try {
       await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", defaultView: "chat", alertsOn: false, autoSendQueued: false })));
       const page = await context.newPage();

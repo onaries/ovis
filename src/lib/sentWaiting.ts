@@ -1,5 +1,5 @@
 import type { Machine } from "../../shared/machines.ts";
-import type { ConversationTurn } from "../../shared/protocol.ts";
+import type { ConversationResponse, ConversationTurn } from "../../shared/protocol.ts";
 import { composerMessage } from "./compose.ts";
 import { skillRequestText } from "./skillMentions.ts";
 import { paneLifetimes } from "./paneLifetime.ts";
@@ -53,6 +53,12 @@ export function waitingSendsOutsideQueue(sends: readonly WaitingSend[], previews
   });
 }
 
+/**
+ * Pi records a tab as four spaces (server/pi-delivery.ts piRecordText). The other agents keep it, so
+ * only a Pi transcript is read this way: elsewhere "a\tb" and "a    b" stay two messages.
+ */
+const piSaid = (text: string): string => said(text.replace(/\t/gu, "    "));
+
 /** A command (`/cost`, a skill, `!` bash mode) comes back as a command, never as this user turn. */
 const becomesTurn = (text: string): boolean => !/^\s*[/!]/u.test(text);
 
@@ -89,14 +95,14 @@ function newerThanSend(send: WaitingSend, at: number, key: string, answeredAt: n
 }
 
 /** A user turn's words, as the terminal's copy of a send reads them. */
-const turnSaid = (parts: Turn["parts"]): string => said(skillRequestText(parts.filter((part) => part.kind === "text").map((part) => part.text).join(" "), parts));
+const turnSaid = (parts: Turn["parts"], words: (text: string) => string): string => words(skillRequestText(parts.filter((part) => part.kind === "text").map((part) => part.text).join(" "), parts));
 
-const keySaid = (key: string): string => turnSaid((JSON.parse(key.slice(0, key.lastIndexOf(":"))) as [Turn["ts"], Turn["parts"]])[1]);
+const keySaid = (key: string): string => turnSaid((JSON.parse(key.slice(0, key.lastIndexOf(":"))) as [Turn["ts"], Turn["parts"]])[1], piSaid);
 
-function turnMatches(send: WaitingSend, turn: Turn, key: string, answeredAt: number, last: boolean): boolean {
+function turnMatches(send: WaitingSend, turn: Turn, key: string, answeredAt: number, last: boolean, words: (text: string) => string): boolean {
   const at = turnTime(turn);
   if (turn.role !== "user" || !Number.isFinite(at) || !newerThanSend(send, at, key, answeredAt, last)) return false;
-  return turnSaid(turn.parts) === said(send.text);
+  return turnSaid(turn.parts, words) === words(send.text);
 }
 
 interface WaitingPane {
@@ -237,7 +243,8 @@ function storage(): Storage | null {
   try { return typeof sessionStorage === "undefined" ? null : sessionStorage; } catch { return null; }
 }
 function keptSend(key: string, send: WaitingSend, claimed: Iterable<string>) {
-  const words = said(send.text);
+  // Pi's wider reading, whatever the agent: after a reload it keeps more turns barred from the send, never fewer
+  const words = piSaid(send.text);
   const own = (turn: string) => keySaid(turn) === words;
   const after = send.after === null ? null : { ...send.after, keys: [...send.after.keys].filter(own) };
   return { key, text: send.text, at: send.at, herdr: send.herdr, after, claimed: [...claimed].filter(own) };
@@ -295,7 +302,7 @@ export function currentWaitingSends(key: string): readonly WaitingSend[] {
   return waiting.get(key)?.sends ?? empty;
 }
 
-export function settleWaitingSends(key: string, turns: readonly Turn[], now = Date.now(), loaded = turns.length > 0): void {
+export function settleWaitingSends(key: string, turns: readonly Turn[], now = Date.now(), loaded = turns.length > 0, source?: ConversationResponse["source"]): void {
   const candidates = userTurns(turns);
   if (loaded) {
     const times = turns.map(turnTime).filter(Number.isFinite);
@@ -313,8 +320,9 @@ export function settleWaitingSends(key: string, turns: readonly Turn[], now = Da
   if (loaded) queueMicrotask(() => markUnanswered(key));
   const settled = new Set<WaitingSend>();
   const order = [...pane.sends.filter((send) => send.unanswered !== true), ...pane.sends.filter((send) => send.unanswered === true)];
+  const words = source === "pi-transcript" ? piSaid : said;
   for (const send of order) {
-    const match = candidates.find((candidate) => !pane.claimed.has(candidate.key) && turnMatches(send, candidate.turn, candidate.key, candidate.answeredAt, candidate.last));
+    const match = candidates.find((candidate) => !pane.claimed.has(candidate.key) && turnMatches(send, candidate.turn, candidate.key, candidate.answeredAt, candidate.last, words));
     if (!match) continue;
     pane.claimed.add(match.key);
     settled.add(send);

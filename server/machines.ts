@@ -2,10 +2,11 @@ import { authenticatedWebSocket } from "./remote-websocket.ts";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer as tcpServer } from "node:net";
+import { bytesToHex } from "@noble/hashes/utils.js";
 import { hostname } from "node:os";
 import { basename, join, posix } from "node:path";
 import { version } from "../package.json";
-import { BRIDGE_PROTOCOL, LOCAL_MACHINE, OWN_UPDATE_OFFER, REMOTE_BUNDLE_VERSION, type BridgeIdentity, type HerdrIdentity, type RemoteOvis, type Machine, type MachineAction, type MachineEvent, type MachineSettings, type PcInstallJob, type PcInstallRequest, type PcUpdateAll, type PcUpdateOffer, type SetupAction, type SetupJob, type SetupProgress, type SetupRequest, type SshTarget } from "../shared/machines.ts";
+import { accountAddRelay, BRIDGE_PROTOCOL, LOCAL_MACHINE, OWN_UPDATE_OFFER, REMOTE_BUNDLE_VERSION, type AccountAddRelay, type AccountAddTarget, type BridgeIdentity, type HerdrIdentity, type RemoteOvis, type Machine, type MachineAction, type SetupErrorCode, type SetupStepCode, type MachineEvent, type MachineSettings, type PcInstallJob, type PcInstallRequest, type PcUpdateAll, type PcUpdateOffer, type SetupAction, type SetupJob, type SetupProgress, type SetupRequest, type SshTarget } from "../shared/machines.ts";
 import type { ServerMessage, SessionSnapshot, HerdrPane } from "../shared/protocol.ts";
 import type { PushService } from "./push.ts";
 import { alertStatus } from "../shared/notify-policy.ts";
@@ -19,15 +20,16 @@ import { HerdrProfileState, herdrMachineId } from "./herdr-profile-state.ts";
 import { type HerdrMachineProfile, samePort, sameSshSession } from "./herdr-profiles.ts";
 import { appBuild } from "./app-revision.ts";
 import { shellQuote, validateTarget } from "./machine-security.ts";
-import { parseFoundHerdrSessions, validHerdrSocket } from "./herdr-discovery.ts";
+import { parseFoundHerdrSessions, throwawayPath, validHerdrSocket } from "./herdr-discovery.ts";
 import { isCoreAdapterSocket } from "./herdr-core/pipe.ts";
 import { writePrivateState } from "./private-state.ts";
 import { holdsDocument, readStateDocument, setAsideDamaged } from "./state-document.ts";
+import { AgentChanges } from "./agent-changes.ts";
 import { detectHost, HERDR_INSTALL_CMD, installLockOwner, type RemoteHost } from "./remote-host.ts";
 import type { FoundHerdrSession, FoundOvis } from "../shared/machines.ts";
 import { DESKTOP_APP_UPDATES, REVISION, type UpdateStatus } from "../shared/update.ts";
 import { discard, readCappedJson, REMOTE_LIMITS } from "./remote-json.ts";
-import { SshConnection, sshClient } from "./ssh.ts";
+import { SshConnection, sshClient, type SshForward } from "./ssh.ts";
 import { WAITING_FOR_WINDOWS_LOGIN } from "./windows-herdr-start.ts";
 import { decodeOffer, SERVER_ID_PATTERN, isWssOrigin, type RelayOffer } from "../shared/relay-offer.ts";
 import { offerFromCode, TypedCodeError } from "../shared/relay-code-offer.ts";
@@ -38,20 +40,39 @@ import { appRelease, INSTALLER, installPlanFor, PcInstaller, registeredIn, sameP
 import { warmSshAddresses } from "./ssh-address.ts";
 import { readMoveOffer } from "./remote-move.ts";
 
-import type { RelaySocket } from "../shared/relay-channel.ts";
+import { TargetAccountPcError, type RelaySocket } from "../shared/relay-channel.ts";
+import { savedIdentityReader } from "./relay/identity.ts";
+import { MuxProtocolError } from "../shared/relay-mux.ts";
 import { newRouteProbes, openRelayPcTunnel, RelayPcKey, RelayPcOutdated, RelayPcRefused, relayPcLabel, removeRelayPcKey, vouchedSupport, type RelayPcTunnel, type RouteProbes, type VouchedSupport } from "./relay-pc.ts";
 import { importPublicKey } from "../shared/relay-e2ee.ts";
 import { deriveServerId } from "../shared/relay-server-proof.ts";
 import { validateOffer } from "../shared/relay-offer.ts";
 import type { HcMachine, MachineBridge } from "./herdr-core/machine-bridge.ts";
+import { AccountAddChannel, type AccountAddNamed } from "./account-add-channel.ts";
+import { addressBootId, addressOrigin, AddressPcError, AddressPcRefused, checkAddressTarget, loadAddressPcToken, openAddressPcForward, pairAddressPc, removeAddressPcToken, saveAddressPcToken, type AddressPcForward } from "./address-pc.ts";
 
 /** a PC keeps the six-digit code in its offer for 10 minutes at most (server/devices.ts) */
 const RELAY_FOUND_MS = 10 * 60_000;
 /** the account service keeps an admission for 10 minutes: a key made for another PC of the account waits no longer */
 const ACCOUNT_PC_MS = 10 * 60_000;
-const ACCOUNT_PC_ANSWER_MS = 10_000;
+const WEB_FORWARDS_PER_MACHINE = 8;
 
-export type AccountPcFailure = "invalid" | "added" | "self" | "outdated" | "offline" | "gone" | "busy" | "refused" | "declined" | "cancelled";
+export class MachineForwardError extends Error {
+  constructor(readonly code: "machine_not_found" | "forward_not_ssh" | "machine_offline" | "forward_busy" | "forward_cancelled" | "forward_failed", message: string) {
+    super(message);
+  }
+}
+
+interface WebForward { port: number; ssh: SshForward; retiring?: true }
+/** One opening shared by every request for the same bind and port: cancelled only once all of them left. */
+interface PendingWebForward { opening: Promise<number>; waiters: number; abort: AbortController }
+interface WebForwards {
+  open: Map<string, WebForward>;
+  pending: Map<string, PendingWebForward>;
+  tail: Promise<unknown>;
+}
+
+export type AccountPcFailure = "invalid" | "added" | "self" | "outdated" | "offline" | "gone" | "busy" | "refused" | "declined" | "unanswered" | "cancelled";
 
 /** A key this PC made for another PC of the account (startAccountPc), in memory only, and its comparison while one runs. */
 type HeldAccountPc = { offer: RelayOffer; key: RelayPcKey; id: string; name: string; at: number; running?: { comparison: AbortController; done: Promise<void> } };
@@ -63,11 +84,13 @@ export class AccountPcError extends Error {
 }
 
 type StoredMachine = { id: string; name: string; enabled: boolean; snapshot?: SessionSnapshot | null }
-  & ({ kind?: "ssh"; target: SshTarget; server_id?: string } | { kind: "relay"; relay: NonNullable<Machine["relay"]> });
+  & ({ kind?: "ssh"; target: SshTarget; server_id?: string } | { kind: "relay"; relay: NonNullable<Machine["relay"]> } | { kind: "address"; address: string });
 interface Runtime {
   machine: Machine;
   ssh?: SshConnection;
+  webForwards?: WebForwards;
   tunnel?: RelayPcTunnel;
+  forward?: AddressPcForward;
   routeProbes?: RouteProbes;
   hc?: { id: string; name: string; bridge?: MachineBridge };
   endpoint?: { url: string; token: string };
@@ -133,7 +156,48 @@ interface JobState {
   offeredRevision?: string;
   stageStartedAt: number;
   finished: Promise<void>;
+  /**
+   * An account add over SSH (docs/account.md, "Adding a PC over SSH"): the owner's recovery socket of the PC's own Ovis as
+   * its registration names it, then that socket forwarded over this job's connection and the PC it answered for. Only
+   * that connection, while its PC keeps the generation it had then, takes the add (accountTake). The channel is the
+   * forward's only user, and closes it after the take, on any error, and when the job fails or is cancelled.
+   */
+  accountAdd?: { remoteSocket?: string; channel?: AccountAddChannel; reached?: { channel: AccountAddChannel; ssh: SshConnection; generation: number; serverId: string } };
 }
+
+/** Why an account add over SSH could not finish (accountTake). */
+export class AccountAddError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(message);
+    this.name = "AccountAddError";
+  }
+}
+
+/** A PC's own word on itself for an account add, kept only when its ID is its key's and its relay is a wss origin. */
+export function accountAddTarget(value: unknown): AccountAddTarget | null {
+  if (value === null || typeof value !== "object") return null;
+  const { server_id, public_key, relay, label, account } = value as Record<string, unknown>;
+  if (typeof server_id !== "string" || !SERVER_ID_PATTERN.test(server_id) || typeof public_key !== "string" || typeof relay !== "string" || !isWssOrigin(relay)) return null;
+  if (typeof label !== "string" || label.length > 48 || (account !== null && (typeof account !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(account)))) return null;
+  let key: Uint8Array;
+  try { key = importPublicKey(public_key); } catch { return null; }
+  return deriveServerId(key) === server_id ? { server_id, public_key, relay, label, account } : null;
+}
+
+/**
+ * That PC's card for the account's signed list, as a take that names the list answers it over SSH, at the relay key and
+ * with the name the inspect read, and where that PC says it stands in the list (`waiting` until an entry adds it).
+ */
+export interface AccountAddCard { readonly key: string; readonly enc: string; readonly card: string; readonly endpoint: string; readonly label: string; readonly standing: string }
+
+/** What an Ovis from before lists answers a take that names one: its parser refuses the field. */
+const OLD_OVIS_REFUSAL = /^Unexpected field (?:list|adder)$/;
+
+export const ACCOUNT_ADD_LIST_OLD_OVIS = "That PC's Ovis is too old to join your account's signed list. Update Ovis there, then add it again.";
+export const ACCOUNT_ADD_BRIDGE_ONLY = "That PC runs only a bridge this app started, not Ovis of its own. Install Ovis on it, then add it to your account.";
+export const ACCOUNT_ADD_NO_OVIS = "Ovis is not running on that PC. Install it there, then add it to your account.";
+export const ACCOUNT_ADD_WINDOWS = "Adding a Windows PC to your account over SSH is not supported yet. Add it with the number on its Ovis page.";
+const ACCOUNT_ADD_OLD_OVIS = "That PC's Ovis is too old to be added over SSH. Update it there, then try again.";
 const DEFAULT_SETTINGS: MachineSettings = { auto_update_bridges: true };
 /** an update asked for one release while the PC offers another by now: nothing of it is installed */
 const CHANGED_OFFER = "That PC offers another release now than the one shown. Look at it again, then update.";
@@ -141,6 +205,10 @@ const INSTALL_FROM_CARD = "This PC needs Ovis installed again over SSH, which ch
 export const OWN_UPDATES_AT_ONCE = 4;
 const TERMINAL = new Set<SetupJob["phase"]>(["connected", "failed", "cancelled"]);
 const RELAY_PC_UPDATES = "A PC added through the relay runs its own Ovis, which updates itself: use Update on its card.";
+const ADDRESS_PC_UPDATES = "A PC added by its address runs its own Ovis, which updates itself: use Update on its card.";
+function savedOrigin(value: unknown): value is string {
+  try { return addressOrigin(value) === value; } catch { return false; }
+}
 const JOBS_FULL = "Finish or cancel the current connection jobs first";
 const SETUP_JOBS_AT_ONCE = 4;
 const DEFAULT_SESSION_ONLY = "Installing from here sets Ovis up for herdr's default session only, and this PC is added with a named session. Install it on that PC, or add it without a session.";
@@ -168,6 +236,11 @@ function pastThisApp(offer: { updatable: boolean; latest_version: string | null 
   if (!offer?.updatable) return null;
   return !offer.latest_version ? UNKNOWN_RELEASE : newerThanThisApp(offer.latest_version) ? NEWER_THAN_APP : null;
 }
+// A preview app (the Mac staging profile) runs its own Ovis in a home of its own, so the Ovis it finds on a PC over SSH
+// is always another, released one: it never connects to that one, updates it or takes it into the preview's account
+const PREVIEW_LEAVES_OWN_OVIS = "This PC runs its own Ovis, which this preview app leaves alone: it neither connects to that Ovis nor updates it. Use the released Ovis app for this PC.";
+const PREVIEW_INSTALLS_NOTHING = "A preview app installs and starts no Ovis on another PC: install it on that PC itself.";
+const PREVIEW_NO_ACCOUNT_ADD = "A preview app adds no PC to its account over SSH: it would take that PC's own Ovis into the preview's test account.";
 const NOT_CONNECT_APPROVED = "Connect this PC first: it was added from herdr, and connecting it here was not approved yet.";
 const NOT_BRIDGE_APPROVED = "Review the bridge update in this PC's dialog first: it was added from herdr without approving this app's bridge.";
 /**
@@ -186,8 +259,34 @@ export function olderOrderRead(cached: SessionSnapshot | null | undefined, incom
     && Number.isSafeInteger(cached.read_seq) && Number.isSafeInteger(incoming.read_seq) && incoming.read_seq! < cached.read_seq!;
 }
 
-export function actionStep(action: "approve" | "answer"): string {
-  return action === "approve" ? "Installing on this PC…" : "Connecting with SSH keys and ssh-agent…";
+export function actionStep(action: "approve" | "answer"): SetupStepCode {
+  return { code: action === "approve" ? "installing" : "connecting" };
+}
+
+/** A setup step's English, from its code: what SetupJob.step says for logs and older apps */
+export function setupStepWords(step: SetupStepCode): string {
+  const to = (target: string | null) => target ? ` to v${target}` : "";
+  switch (step.code) {
+    case "connecting": return "Connecting with SSH keys and ssh-agent…";
+    case "fingerprint": return "Verify the server fingerprint";
+    case "authentication": return "SSH authentication required";
+    case "checking": return "Checking the remote environment…";
+    case "review": return "Review the changes on this PC";
+    case "installing": return "Installing on this PC…";
+    case "install_bundle": return `Installing verified ${step.platform} bundle…`;
+    case "install_herdr": return "Installing herdr with its own installer…";
+    case "register_key": return "Registering the app SSH key…";
+    case "restart_bridge": return "Restarting the verified remote bridge…";
+    case "start_bridge": return "Starting the remote bridge…";
+    case "own_update_ask": return `Asking this PC's own Ovis to update itself${to(step.target)}…`;
+    case "own_update_running": return `This PC's own Ovis is updating itself${to(step.target)}: ${OWN_UPDATE_STEPS[step.stage] ?? step.stage}…`;
+    case "own_update_connect": return "Connecting to this PC's updated Ovis…";
+    case "headless": return "Starting without Windows sign-in…";
+    case "connected": return "Connected";
+    case "failed": return "Connection failed";
+    case "timed_out": return "Connection timed out";
+    case "cancelled": return "Cancelled";
+  }
 }
 
 /**
@@ -215,9 +314,9 @@ function bridgeUnreachable(descriptor: BridgeDescriptor, error: unknown): string
   return `This PC's Ovis does not answer at ${at} through SSH. If it runs with HOST set to another address, update it or set HOST=127.0.0.1 there, restart it, then add the PC again.`;
 }
 
-async function freePort(): Promise<number> {
+async function freePort(host = "127.0.0.1"): Promise<number> {
   const server = tcpServer();
-  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+  await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, host, resolve); });
   const port = (server.address() as { port: number }).port;
   await new Promise<void>((resolve) => server.close(() => resolve()));
   return port;
@@ -227,6 +326,12 @@ async function freePort(): Promise<number> {
 function newerBundle(version: unknown): boolean {
   return typeof version === "string" && /^\d+$/.test(version) && Number(version) > Number(REMOTE_BUNDLE_VERSION);
 }
+/** A PC's own Ovis offered as a choice: its loopback port and whether it is newer than this app tell apart two on one PC. */
+const foundOvis = (descriptor: BridgeDescriptor, bundleVersion: unknown): FoundOvis => ({
+  socket_path: descriptor.socket_path, runtime: "herdr-core",
+  ...(Number.isInteger(descriptor.port) && descriptor.port >= 1 && descriptor.port <= 65535 ? { port: descriptor.port } : {}),
+  ...(newerBundle(bundleVersion) ? { newer_than_app: true as const } : {}),
+});
 /**
  * ssh's refusals: the PC answered, and only a password or a new host key gets past them. The
  * remote denial reads "user@host: Permission denied (publickey,…)."; a local key file ssh cannot
@@ -267,7 +372,7 @@ const ownUpdateOffered = (offer: RemoteOvis): string => `${OWN_UPDATE_OFFER}${of
 const ownUpdateRefused = (offer: RemoteOvis): string => `${independentBridge(REMOTE_BUNDLE_VERSION)} It cannot be updated from here: ${offer.reason}`;
 
 export class MachineActionRequired extends Error {
-  constructor(message: string, readonly action: MachineAction, readonly newerServer = false, readonly foundHerdrSessions?: FoundHerdrSession[], readonly foundOvis?: FoundOvis[]) { super(message); }
+  constructor(message: string, readonly action: MachineAction, readonly newerServer = false, readonly foundHerdrSessions?: FoundHerdrSession[], readonly foundOvis?: FoundOvis[], readonly code?: SetupErrorCode) { super(message); }
 }
 
 
@@ -302,8 +407,9 @@ export function bridgeAgentNews(tell: () => void) {
 export class MachineManager {
   private machines = new Map<string, Runtime>();
   private jobs = new Map<string, JobState>();
-  private listeners = new Set<(event: MachineEvent) => void>();
+  private listeners = new Map<(event: MachineEvent) => void, "internal" | "roster">();
   private stopped = false;
+  private readonly bridgeWork = new Map<string, Promise<void>>();
   private localBusy = false;
   private localRefreshQueued = false;
   private localRevision = 0;
@@ -312,10 +418,12 @@ export class MachineManager {
   private localTimer: ReturnType<typeof setInterval>;
   private saveTimer?: ReturnType<typeof setTimeout>;
   private profileState: HerdrProfileState;
+  private readonly agentChanges: AgentChanges;
   private statePath: string;
   private written: string | undefined;
   private relayStatePath: string;
-  private relayWritten: string | undefined;
+  private addressStatePath: string;
+  private apartWritten: { relay?: string; address?: string } = {};
   private setAside: string[] = [];
   private sshDir: string;
   private local: Machine = { id: LOCAL_MACHINE, name: hostname(), kind: "local", enabled: true, state: "connecting", error: null, snapshot: null };
@@ -325,7 +433,9 @@ export class MachineManager {
   private discoveryTimer?: ReturnType<typeof setTimeout>;
   private discoveryStarted = false;
   private hcTimer?: ReturnType<typeof setTimeout>;
-  private hcStart?: (machine: Pick<HcMachine, "id" | "name">) => Promise<MachineBridge>;
+  private hcStart?: (machine: Pick<HcMachine, "id" | "name">, signal: AbortSignal) => Promise<MachineBridge>;
+  /** Aborts the bridges still starting: stop() would otherwise wait for their start deadline. */
+  private readonly stopping = new AbortController();
   private settingsPath: string;
   private preferences: MachineSettings = { ...DEFAULT_SETTINGS };
   private autoChain: Promise<void> = Promise.resolve();
@@ -363,13 +473,16 @@ export class MachineManager {
   private serverId?: () => string | undefined;
   private readonly tailnet: TailnetPcs;
   private readonly sshCandidateOptions: SshCandidatesOptions;
+  /** a preview app's server (OVIS_PREVIEW_PROFILE): it leaves every PC's own Ovis alone */
+  private readonly previewProfile: boolean;
 
   constructor(readonly stateDir: string, private push: PushService, private completions: CompletionTracker, private readLocal: () => Promise<SessionSnapshot> = () => this.completions.readSnapshot(sessionSnapshot, labelOmoPanes),
-    options: { restoreReplaced?: () => boolean; bootId?: string; localFinishEpoch?: () => string; now?: () => number; ownUpdate?: { pollMs?: number; startMs?: number; checkMs?: number; offerMs?: number }; moveOfferMs?: { idle: number; active: number }; relaySocket?: (url: string) => RelaySocket; relayDirectSocket?: (url: string) => RelaySocket; serverId?: () => string | undefined; tailnet?: TailnetPcsOptions; sshCandidates?: SshCandidatesOptions } = {}) {
+    options: { restoreReplaced?: () => boolean; installer?: string; bootId?: string; localFinishEpoch?: () => string; now?: () => number; ownUpdate?: { pollMs?: number; startMs?: number; checkMs?: number; offerMs?: number }; moveOfferMs?: { idle: number; active: number }; previewProfile?: boolean; relaySocket?: (url: string) => RelaySocket; relayDirectSocket?: (url: string) => RelaySocket; serverId?: () => string | undefined; tailnet?: TailnetPcsOptions; sshCandidates?: SshCandidatesOptions } = {}) {
     this.bootId = options.bootId;
     this.tailnet = new TailnetPcs(options.tailnet);
     this.sshCandidateOptions = options.sshCandidates ?? (options.tailnet?.readStatus === undefined ? {} : { readStatus: options.tailnet.readStatus });
     this.serverId = options.serverId;
+    this.previewProfile = options.previewProfile === true;
     this.relaySocket = options.relaySocket;
     this.relayDirectSocket = options.relayDirectSocket;
     this.localFinishEpoch = options.localFinishEpoch;
@@ -381,10 +494,12 @@ export class MachineManager {
     this.now = options.now ?? (() => performance.now());
     if (this.bootId) this.local.source_boot_id = this.bootId;
     this.profileState = new HerdrProfileState(stateDir);
+    this.agentChanges = new AgentChanges(stateDir);
     this.statePath = join(stateDir, "machines.json");
     this.relayStatePath = join(stateDir, "relay-pcs.json");
+    this.addressStatePath = join(stateDir, "address-pcs.json");
     this.sshDir = join(stateDir, "ssh");
-    this.installer = new PcInstaller({ sshDir: this.sshDir, connect: (request) => this.installConnect(request), onChange: (job) => this.showInstall(job), restore: () => options.restoreReplaced?.() === true });
+    this.installer = new PcInstaller({ sshDir: this.sshDir, connect: (request) => this.installConnect(request), onChange: (job) => this.showInstall(job), restore: () => options.restoreReplaced?.() === true, ...(options.installer ? { installer: options.installer } : {}) });
     this.settingsPath = join(stateDir, "machine-settings.json");
     try {
       const saved: unknown = JSON.parse(readFileSync(this.settingsPath, "utf8"));
@@ -399,8 +514,9 @@ export class MachineManager {
     // without saved PCs; JSON that is not a list of PCs still refuses to start, so nothing replaces it
     // PCs added through the relay live in a file of their own: a release from before them reads machines.json and
     // refuses one it does not know, so a rollback would not start (docs/development.md, rollback restores code)
-    for (const path of [this.statePath, this.relayStatePath]) {
+    for (const path of [this.statePath, this.relayStatePath, this.addressStatePath]) {
       const relayPcs = path === this.relayStatePath;
+      const addressPcs = path === this.addressStatePath;
       const read = readStateDocument(path);
       if (read.kind === "malformed") {
         const aside = setAsideDamaged(path);
@@ -418,7 +534,10 @@ export class MachineManager {
             if (item.kind !== "relay") throw new Error("Invalid machine registration");
             if (typeof item.relay?.server_id !== "string" || !SERVER_ID_PATTERN.test(item.relay.server_id) || typeof item.relay.relay !== "string" || !isWssOrigin(item.relay.relay)) throw new Error("Invalid machine registration");
             machine = { ...common, kind: "relay", relay: { server_id: item.relay.server_id, relay: item.relay.relay } };
-          } else if (item.kind === "relay") throw new Error("Invalid machine registration");
+          } else if (addressPcs) {
+            if (item.kind !== "address" || !savedOrigin(item.address)) throw new Error("Invalid machine registration");
+            machine = { ...common, kind: "address", address: item.address };
+          } else if (item.kind === "relay" || item.kind === "address") throw new Error("Invalid machine registration");
           else machine = { ...common, kind: "ssh", target: validateTarget(item.target), ...(typeof item.server_id === "string" && SERVER_ID_PATTERN.test(item.server_id) ? { server_id: item.server_id } : {}) };
           const runtime = this.runtime(machine);
           this.machines.set(item.id, runtime);
@@ -473,7 +592,7 @@ export class MachineManager {
             runtime.machine.enabled = false; this.disconnect(runtime);
             for (const [jobId, job] of this.jobs) if (job.public.machine_id === id) this.cancelJob(jobId);
             this.dropUpdate(runtime);
-            this.machines.delete(id);
+            this.machines.delete(id); this.agentChanges.forget(id);
             this.emit();
           }
           this.removeKey(id);
@@ -513,7 +632,7 @@ export class MachineManager {
       runtime.machine.enabled = false; this.disconnect(runtime);
       for (const [jobId, job] of this.jobs) if (job.public.machine_id === id) this.cancelJob(jobId);
       this.dropUpdate(runtime);
-      this.machines.delete(id);
+      this.machines.delete(id); this.agentChanges.forget(id);
       changed = true;
     }
     if (changed) this.emit();
@@ -522,7 +641,7 @@ export class MachineManager {
     this.profileState.flush();
     if (errors.length) throw new AggregateError(errors, "Some saved machine keys could not be removed; cleanup will retry");
   }
-  watchHcMachines(read: () => Promise<HcMachine[]>, start: (machine: Pick<HcMachine, "id" | "name">) => Promise<MachineBridge>, intervalMs = 5000): void {
+  watchHcMachines(read: () => Promise<HcMachine[]>, start: (machine: Pick<HcMachine, "id" | "name">, signal: AbortSignal) => Promise<MachineBridge>, intervalMs = 5000): void {
     if (this.hcStart || this.stopped) return;
     this.hcStart = start;
     let failures = 0, previousError: string | undefined;
@@ -571,7 +690,7 @@ export class MachineManager {
     for (const [id, runtime] of this.machines) {
       if (runtime.machine.kind !== "hc" || wanted.has(id)) continue;
       runtime.machine.enabled = false; this.disconnect(runtime);
-      this.machines.delete(id);
+      this.machines.delete(id); this.agentChanges.forget(id);
       changed = true;
     }
     if (changed) this.emit();
@@ -599,7 +718,14 @@ export class MachineManager {
       runtime.machine.runtime = runtime.machine.state === "connected" && runtime.machine.herdr ? runtime.machine.herdr.runtime ?? "herdr" : undefined;
       if (runtime.machine.kind !== "hc") runtime.machine.ovis_update = this.updateOffer(runtime);
     }
-    return [own ? { ...this.local, server_id: own } : this.local, ...[...this.machines.values()].map((r) => r.machine)];
+    const machines = [own ? { ...this.local, server_id: own } : this.local, ...[...this.machines.values()].map((r) => r.machine)];
+    // Serving a roster never observes changes: it can be a cached snapshot or a read between a
+    // status frame and its counter. Only accepted live snapshots and status frames date changes.
+    return machines.map((machine) => {
+      if (!machine.snapshot) return machine;
+      const snapshot = this.agentChanges.snapshot(machine.id, machine.snapshot, false);
+      return snapshot === machine.snapshot ? machine : { ...machine, snapshot };
+    });
   }
   private updateOffer(runtime: Runtime): PcUpdateOffer | null {
     const machine = runtime.machine;
@@ -622,7 +748,7 @@ export class MachineManager {
       return { how: "install", current_version: own.version, latest_version: fix.mode === "replace" ? release.slice(1) : own.latest_version, updatable: !unapproved, reason: unapproved,
         ...(fix.mode === "restart" ? { revision: runtime.remoteRevision ?? null } : {}),
         steps: fix.mode === "replace"
-          ? [`Stop the Ovis server started by hand on that PC (process ${fix.pid}); its settings and data stay.`, `Install Ovis ${release} there with its official installer (install.sh at ${release}, as ${INSTALLER} gives it), as a herdr plugin that updates itself; an Ovis already installed there is started and updated instead.`, "As when it is run by hand, the installer adds what is missing for this account only (herdr, Bun 1.4 or newer, which may add itself to the shell's startup file), and serves Ovis to the tailnet when Tailscale runs there.", "Start it and connect to it. herdr and its sessions keep running."]
+          ? [`Stop the Ovis server started by hand on that PC (process ${fix.pid}); its settings and data stay.`, `Install Ovis ${release} there with its official installer (install.sh at ${release}, as ${INSTALLER} gives it), as a herdr plugin that updates itself; an Ovis already installed there is started and updated instead.`, "As when it is run by hand, the installer adds what is missing for this account only (herdr, Bun 1.4 or newer, which may add itself to the shell's startup file), and serves Ovis to the tailnet when Tailscale runs there. Where herdr is not running, it starts it and has a user service start it again (ovis-herdr on Linux, only where this account's lingering is on or it can turn it on without a password; a LaunchAgent on a Mac).", "Start it and connect to it. herdr and its sessions keep running."]
           : [`Restart that PC's Ovis (process ${fix.pid}) through its own launcher (its herdr plugin or user service), so it runs the supervisor that installs updates.`, `Then have it install its update${own.latest_version ? ` v${own.latest_version}` : ""}. herdr and its sessions keep running.`] };
     }
     if (machine.kind === "ssh" && own) {
@@ -639,7 +765,7 @@ export class MachineManager {
   }
   private watchOwnOffer(runtime: Runtime, generation: number): void {
     const target = runtime.machine.target;
-    const own = runtime.machine.kind === "relay" || runtime.machine.kind === "ssh" && !!target && !!runtime.ownOvisAt && sameSshSession(runtime.ownOvisAt, target);
+    const own = runtime.machine.kind === "relay" || runtime.machine.kind === "address" || runtime.machine.kind === "ssh" && !!target && !!runtime.ownOvisAt && sameSshSession(runtime.ownOvisAt, target);
     if (!own) return;
     const read = async () => {
       const endpoint = runtime.endpoint;
@@ -669,14 +795,25 @@ export class MachineManager {
     }
     return this.machines.get(pc)?.finishes.ended(epoch) ?? false;
   }
-  subscribe(listener: (event: MachineEvent) => void): () => void {
-    this.listeners.add(listener);
+  get rosterWatched(): boolean {
+    for (const kind of this.listeners.values()) if (kind === "roster") return true;
+    return false;
+  }
+
+  subscribe(listener: (event: MachineEvent) => void, { internal = false } = {}): () => void {
+    this.listeners.set(listener, internal ? "internal" : "roster");
     listener({ type: "machines", machines: this.list() });
     return () => this.listeners.delete(listener);
   }
   private emit(event?: MachineEvent): void {
     if (this.stopped) return;
-    for (const listener of this.listeners) listener(event ?? { type: "machines", machines: this.list() });
+    if (event?.type === "machine-message" && event.message.type === "pane-status") {
+      const changedAt = this.agentChanges.status(event.machine_id, event.message.pane_id, event.message.agent_status);
+      // a remote PC's own Ovis may name a time of its clock: only this server's is told
+      const { changed_at: _theirs, ...message } = event.message;
+      if (changedAt !== undefined || _theirs !== undefined) event = { ...event, message: changedAt === undefined ? message : { ...message, changed_at: changedAt } };
+    }
+    for (const listener of this.listeners.keys()) listener(event ?? { type: "machines", machines: this.list() });
   }
   localMessage(message: ServerMessage): void {
     if (message.type === "pane-status" && this.localFinishes.stale(message.finish_epoch)) return;
@@ -684,12 +821,12 @@ export class MachineManager {
       this.localRevision++;
       if (this.localBusy) this.localRefreshQueued = true;
     }
-    this.emit({ type: "machine-message", machine_id: LOCAL_MACHINE, message });
     if (message.type === "pane-exited") this.heardAgents.forget(message.pane_id);
     if (message.type === "pane-status" && this.local.snapshot) {
       this.local.snapshot = snapshotAfterStatus(this.local.snapshot, message);
       this.localFinishes.hold(message.finish_epoch, this.bootId);
     }
+    this.emit({ type: "machine-message", machine_id: LOCAL_MACHINE, message });
     if (message.type === "session-changed" || message.type === "pane-exited") void this.refreshLocal();
   }
   /**
@@ -718,7 +855,7 @@ export class MachineManager {
           if (revision !== this.localRevision) { this.localRefreshQueued = true; continue; }
           this.localDiagnostics.recovered(LOCAL_MACHINE, { operation: "snapshot", elapsed_ms: performance.now() - started });
           if (!olderOrderRead(this.local.snapshot, snapshot) && !this.localFinishes.stale(snapshot.finish_epoch)) {
-            this.local.snapshot = snapshot;
+            this.local.snapshot = this.agentChanges.snapshot(LOCAL_MACHINE, snapshot, true);
             this.localFinishes.settle(snapshot);
           }
           this.local.state = "connected"; this.local.error = null;
@@ -746,29 +883,32 @@ export class MachineManager {
    * The registrations cannot be recomputed, so they are written durably (writePrivateState): a
    * crash after a plain rename can leave the file its old length in NULs. Every refresh of a remote
    * PC saves soon, mostly with the same snapshot, so only a document that differs from the one on
-   * disk pays for the write and its fsync. `relayLast` is for the save that adds a relay PC
-   * (addRelay): relay-pcs.json, its registration, goes last instead, so a save that fails before it
-   * leaves the PC off disk, as it leaves no key (#2833).
+   * disk pays for the write and its fsync. `last` is for the save that adds a relay or address PC
+   * (addRelay, addAddress): that kind's own file, its registration, goes last instead, so a save that
+   * fails before it leaves the PC off disk, as it leaves no key or token (#2833).
    */
-  private persist(relayLast = false): void {
-    if (!relayLast) this.persistRelayPcs();
+  private persist(last?: "relay" | "address"): void {
+    for (const kind of ["relay", "address"] as const) if (kind !== last) this.persistApart(kind);
     const owned = [...this.machines.values()].filter(({ machine }) => !machine.herdr_profile_id && machine.kind !== "hc").map(({ machine }) => machine);
-    const data: StoredMachine[] = owned.filter((m) => m.kind !== "relay").map((m) => ({ id: m.id, name: m.name, target: m.target!, ...(m.server_id ? { server_id: m.server_id } : {}), enabled: m.enabled, snapshot: m.snapshot }));
+    const data: StoredMachine[] = owned.filter((m) => m.kind !== "relay" && m.kind !== "address").map((m) => ({ id: m.id, name: m.name, target: m.target!, ...(m.server_id ? { server_id: m.server_id } : {}), enabled: m.enabled, snapshot: m.snapshot }));
     const text = JSON.stringify(data);
     // the PCs' registrations are written last: a save that fails before them leaves them as they were on disk, so a
     // PC moved to another address (setup) is saved there only when nothing else of its save can still fail (#2075)
     for (const { machine } of this.machines.values()) if (machine.herdr_profile_id) this.profileState.saveSnapshot(machine.herdr_profile_id, machine.snapshot);
     this.profileState.flush();
     if (text !== this.written || !holdsDocument(this.statePath, text)) { writePrivateState(this.statePath, data); this.written = text; }
-    if (relayLast) this.persistRelayPcs();
+    if (last) this.persistApart(last);
   }
-  private persistRelayPcs(): void {
-    const relayPcs: StoredMachine[] = [...this.machines.values()].map(({ machine }) => machine).filter((m) => !m.herdr_profile_id && m.kind === "relay")
-      .map((m) => ({ id: m.id, name: m.name, kind: "relay", relay: m.relay!, enabled: m.enabled, snapshot: m.snapshot }));
-    const relayText = JSON.stringify(relayPcs);
-    if (relayText !== this.relayWritten || !holdsDocument(this.relayStatePath, relayText)) {
-      if (relayPcs.length > 0 || this.relayWritten !== undefined || existsSync(this.relayStatePath)) writePrivateState(this.relayStatePath, relayPcs);
-      this.relayWritten = relayText;
+  /** relay-pcs.json and address-pcs.json: PCs a release from before them would refuse in machines.json */
+  private persistApart(kind: "relay" | "address"): void {
+    const path = kind === "relay" ? this.relayStatePath : this.addressStatePath;
+    const pcs: StoredMachine[] = [...this.machines.values()].map(({ machine }) => machine).filter((m) => !m.herdr_profile_id && m.kind === kind)
+      .map((m) => m.kind === "relay" ? { id: m.id, name: m.name, kind: "relay", relay: m.relay!, enabled: m.enabled, snapshot: m.snapshot }
+        : { id: m.id, name: m.name, kind: "address", address: m.address!, enabled: m.enabled, snapshot: m.snapshot });
+    const text = JSON.stringify(pcs);
+    if (text !== this.apartWritten[kind] || !holdsDocument(path, text)) {
+      if (pcs.length > 0 || this.apartWritten[kind] !== undefined || existsSync(path)) writePrivateState(path, pcs);
+      this.apartWritten[kind] = text;
     }
   }
   job(id: string): SetupJob | undefined { return this.jobs.get(id)?.public; }
@@ -793,6 +933,7 @@ export class MachineManager {
     const runtime = this.machines.get(id);
     if (!runtime) throw new Error("PC not found");
     if (runtime.machine.kind === "relay") throw new Error(RELAY_PC_UPDATES);
+    if (runtime.machine.kind === "address") throw new Error(ADDRESS_PC_UPDATES);
     if (runtime.machine.kind === "hc") throw new Error(HC_MACHINE_MANAGED);
     // its own Ovis updating itself: a bridge update would disconnect it and take over its progress
     if (runtime.ownJob) throw new PcUpdateRefused("This PC is already updating.");
@@ -821,6 +962,7 @@ export class MachineManager {
   }
   install(request: PcInstallRequest, shown?: string): PcInstallJob {
     if (this.stopped) throw new Error("Server stopping");
+    if (this.previewProfile) throw new PcUpdateRefused(PREVIEW_INSTALLS_NOTHING);
     const name = "name" in request ? request.name : undefined;
     if (name !== undefined && (typeof name !== "string" || name.length > 100)) throw new Error("PC name must be at most 100 characters");
     if (request.machine_id !== undefined) {
@@ -1058,7 +1200,12 @@ export class MachineManager {
     if (waiting && !request.update_remote && sameSshSession(target, waiting.public.target) && target.identity_file === waiting.public.target.identity_file) return waiting.public;
     if ([...this.jobs.values()].filter((j) => !["connected", "failed", "cancelled"].includes(j.public.phase)).length >= SETUP_JOBS_AT_ONCE) throw (request.update_remote ? new PcUpdateRefused(JOBS_FULL) : new Error(JOBS_FULL));
     if (request.machine_id && !existing) throw new Error("PC not found");
+    const accountAdd = request.account_add === true;
+    if (accountAdd && (request.update_remote || options.auto || options.fromInstall || options.keysOnly)) throw new Error("An account add is its own setup, asked in its dialog");
+    if (accountAdd && (target.herdr_socket || target.start_new_herdr)) throw new Error("An account add connects to that PC's own Ovis, not to a herdr session");
+    if (accountAdd && this.previewProfile) throw new Error(PREVIEW_NO_ACCOUNT_ADD);
     if (existing?.machine.kind === "relay") throw new Error(RELAY_PC_UPDATES);
+    if (existing?.machine.kind === "address") throw new Error(ADDRESS_PC_UPDATES);
     if (existing?.machine.kind === "hc") throw new Error(HC_MACHINE_MANAGED);
     if (existing && [...this.jobs.values()].some((j) => j.public.machine_id === existing.machine.id && !["connected", "failed", "cancelled"].includes(j.public.phase))) throw new Error("A connection job for this PC is already running");
     if ([...this.jobs.values()].some((job) => (!TERMINAL.has(job.public.phase) || job.closing) && samePc(job.public.target, target))) throw new Error("This app is already connecting to this PC; wait for that to finish, or cancel it.");
@@ -1077,9 +1224,10 @@ export class MachineManager {
     const switchingSession = !!existing && moving && target.destination === existing.machine.target!.destination && samePort(target.port, existing.machine.target!.port);
     if (switchingSession) { clearTimeout(existing.retry); existing.retry = undefined; }
     const resumeRetry = existing?.machine.state === "reconnecting";
-    const job: JobState = { update: request.update_remote === true, auto, public: { id, machine_id: machineId, target, phase: "connecting", step: "Connecting with SSH keys and ssh-agent…", challenge: null, installations: [], error: null, ssh_output: null, progress: null }, abort: new AbortController(), timer: setTimeout(() => this.cancelJob(id, true), 600_000), stageStartedAt: Date.now(), finished: Promise.resolve() };
+    const job: JobState = { update: request.update_remote === true, auto, public: { id, machine_id: machineId, target, phase: "connecting", step: setupStepWords({ code: "connecting" }), step_code: { code: "connecting" }, challenge: null, installations: [], error: null, ssh_output: null, progress: null }, abort: new AbortController(), timer: setTimeout(() => this.cancelJob(id, true), 600_000), stageStartedAt: Date.now(), finished: Promise.resolve() };
     if (options.expectedRevision) job.expectedRevision = options.expectedRevision;
     if (options.fromInstall) job.fromInstall = true;
+    if (accountAdd) job.accountAdd = {};
     if (job.update && existing) { job.runtime = existing; existing.machine.update_error = null; }
     if (job.update && existing && !auto) existing.updateCancelled = false;
     job.timer.unref();
@@ -1089,7 +1237,9 @@ export class MachineManager {
     this.disconnect(runtime);
     runtime.triedAt = this.now();
     if (moving) runtime.move = {};
-    const ssh = new SshConnection(target, this.sshDir, join(this.sshDir, machineId));
+    // an account add vouches with the user's own keys alone: never a password, nor this app's reconnect key
+    const ssh = new SshConnection(target, this.sshDir, accountAdd ? undefined : join(this.sshDir, machineId));
+    ssh.publicKeyOnly = accountAdd;
     job.ssh = ssh;
     runtime.ssh = ssh;
     runtime.abort = job.abort;
@@ -1103,12 +1253,14 @@ export class MachineManager {
         await ssh.start(auto || options.keysOnly ? undefined : (prompt, host) => {
           job.public.phase = "authentication";
           job.public.challenge = { id: randomUUID(), kind: host ? "host_key" : "secret", prompt };
-          job.public.step = host ? "Verify the server fingerprint" : "SSH authentication required";
+          this.step(job, { code: host ? "fingerprint" : "authentication" });
           return this.wait(job);
         });
         reached = true;
-        this.stage(job, "checking", "Checking the remote environment…");
+        this.stage(job, "checking", { code: "checking" });
         await this.prepare(runtime, job);
+        if (job.abort.signal.aborted || runtime.generation !== generation || this.stopped) throw new Error("Setup cancelled");
+        if (job.accountAdd) job.public.account_add = await this.inspectForAccount(job, ssh, generation);
         if (job.abort.signal.aborted || runtime.generation !== generation || this.stopped) throw new Error("Setup cancelled");
         runtime.machine.enabled = true;
         if (!switchingSession) this.machines.set(machineId, runtime);
@@ -1148,9 +1300,10 @@ export class MachineManager {
         }
         if (switchingSession) this.disconnect(existing!);
         if (move) { clearInterval(runtime.offerTimer); this.watchOwnOffer(runtime, runtime.generation); }
-        this.stage(job, "connected", "Connected");
+        this.stage(job, "connected", { code: "connected" });
         this.emit();
       } catch (e) {
+        await job.accountAdd?.channel?.close();
         const ownsRuntime = runtime.generation === generation;
         if (ownsRuntime && !this.stopped && !job.abort.signal.aborted && job.public.phase !== "cancelled") {
           this.remoteDiagnostics.failed(machineId, e instanceof MachineActionRequired ? "action_required" : "connection_lost", { operation: "bridge", machine_id: machineId });
@@ -1169,8 +1322,9 @@ export class MachineManager {
           }
           else if (ownsRuntime && runtime.machine.action_required === "windows_login") { runtime.machine.action_required = null; runtime.machine.error = null; this.emit(); }
         } else {
-          job.public.phase = "failed"; job.public.step = "Connection failed";
+          job.public.phase = "failed"; this.step(job, { code: "failed" });
           job.public.error = error;
+          job.public.error_code = e instanceof MachineActionRequired ? e.code ?? null : null;
           if (moving) { if (!switchingSession && ownsRuntime && runtime.machine.enabled && !this.stopped) { runtime.machine.error = null; runtime.machine.action_required = null; this.retryLater(runtime); } }
           else if (ownsRuntime && existing && runtime.machine.enabled && !this.stopped && e instanceof MachineActionRequired && e.action === "windows_login") { runtime.machine.error = error; runtime.machine.action_required = e.action; this.retryLater(runtime); }
           else if (ownsRuntime && existing && runtime.machine.enabled && !this.stopped && !(e instanceof MachineActionRequired) && (unreachable || resumeRetry || runtime.machine.action_required === "windows_login")) { runtime.machine.error = error; runtime.machine.action_required = null; this.retryLater(runtime); }
@@ -1189,9 +1343,118 @@ export class MachineManager {
     })();
     return job.public;
   }
-  private stage(job: JobState, phase: SetupJob["phase"], step: string): void {
+  /**
+   * Reads, over this job's connection, what the PC's own Ovis says of itself for an account add (its owner's recovery
+   * socket, forwarded into this connection's private folder): its public relay fields, checked here, and its account.
+   */
+  private async inspectForAccount(job: JobState, ssh: SshConnection, generation: number): Promise<AccountAddTarget> {
+    const remote = job.accountAdd?.remoteSocket;
+    if (remote === undefined) throw new MachineActionRequired(ACCOUNT_ADD_OLD_OVIS, "setup");
+    const channel = job.accountAdd!.channel = await AccountAddChannel.open(ssh, remote);
+    const answer = await channel.inspect() as Record<string, unknown> | null;
+    if (answer !== null && typeof answer === "object" && typeof answer.error === "string") throw new MachineActionRequired(answer.error, "setup");
+    const fields = accountAddTarget(answer);
+    if (fields === null) throw new MachineActionRequired("That PC's Ovis answered with something this app cannot use. Update Ovis there, then try again.", "setup");
+    job.accountAdd!.reached = { channel, ssh, generation, serverId: fields.server_id };
+    return fields;
+  }
+  /**
+   * The take of an account add (POST /api/account/ssh-add): tells the PC that job reached the account to join, `account`,
+   * which the caller derives from this PC's own binding. Only while the job's connection stands, its PC has not
+   * reconnected since, and the PC it answered for is `serverId`. The PC takes the admission on its own proof, turns its
+   * relay on and answers with it (`relay`: null where its Ovis did not say). `named`: the account keeps a signed list,
+   * which the take names with the key whose entry adds that PC (server/account/ssh-add-list.ts): until that entry is in
+   * the list, the PC answers `waiting` with its card for the list, at the relay key the inspect read (`endpoint`), and
+   * the same take may go again on the same forward. An Ovis there from before this refuses the list with no code of its
+   * own: `that_pc_old`.
+   */
+  async accountTake(jobId: string, serverId: string, account: string): Promise<{ account: string; relay: AccountAddRelay | null; unanswered?: true }>;
+  async accountTake(jobId: string, serverId: string, account: string, named: AccountAddNamed): Promise<{ account: string; relay: AccountAddRelay | null; unanswered?: true; listJoined?: true } | { waiting: AccountAddCard }>;
+  async accountTake(jobId: string, serverId: string, account: string, named?: AccountAddNamed): Promise<{ account: string; relay: AccountAddRelay | null; unanswered?: true; listJoined?: true } | { waiting: AccountAddCard }> {
+    const job = this.jobs.get(jobId);
+    const reached = job?.accountAdd?.reached;
+    if (!job || !reached || job.public.phase !== "connected") throw new AccountAddError("job_not_found", "No add over SSH of that PC is waiting here. Connect to it again.");
+    if (reached.serverId !== serverId) throw new AccountAddError("identity_changed", "That PC is not the one this add reached. Connect to it again.");
+    const runtime = this.machines.get(job.public.machine_id);
+    if (!runtime || runtime.ssh !== reached.ssh || runtime.generation !== reached.generation || !reached.channel.open) {
+      await reached.channel.close();
+      throw new AccountAddError("disconnected", "The SSH connection to that PC ended. Connect to it again.");
+    }
+    // one take per inspect: the channel closes the forward once it answers, whatever it answers, but a `waiting`
+    let answer: Record<string, unknown> | null;
+    try { answer = await reached.channel.take(account, serverId, named) as Record<string, unknown> | null; }
+    catch {
+      // For a take that names a list, a second look is no answer: that PC being in the account (one press before the
+      // list, say) says nothing of whether it follows the list. The caller says where the add stopped
+      if (named !== undefined) throw new AccountAddError("take_lost", "That PC's answer to the take was lost. Connect again to check.");
+      // the take may have gone out and its answer been lost (the forward or the connection dropped while that PC waited
+      // for its relay): it may be bound, so this PC asks it once more which account it is in, and never says "not added"
+      // on a take that got no answer
+      const seen = await this.inspectAgain(job, reached);
+      if (seen === account) return { account, relay: null, unanswered: true };
+      if (seen === undefined) throw new AccountAddError("take_unanswered", "It may have been added. Connect again to check.");
+      throw new AccountAddError("refused", "That PC did not take the account");
+    }
+    if (answer !== null && typeof answer === "object" && typeof answer.error === "string") {
+      // an Ovis from before lists refuses the take's list as a field it does not know, with no code of its own. Any
+      // other error with no code (a log it cannot read, a failure of its own) is no sign of its age: it could not answer
+      if (named !== undefined && typeof answer.code !== "string") {
+        if (OLD_OVIS_REFUSAL.test(answer.error)) throw new AccountAddError("that_pc_old", ACCOUNT_ADD_LIST_OLD_OVIS);
+        console.warn(`[account] the PC an add over SSH reached could not answer its take: ${answer.error.slice(0, 200)}`);
+        throw new AccountAddError("that_pc_error", "That PC could not answer. Try again.");
+      }
+      throw new AccountAddError(typeof answer.code === "string" ? answer.code : "refused", answer.error);
+    }
+    if (named !== undefined && answer !== null && typeof answer === "object" && answer.state === "waiting") {
+      const { key, enc, card, standing } = answer;
+      if (typeof key !== "string" || typeof enc !== "string" || typeof card !== "string" || typeof standing !== "string" || key.length > 256 || enc.length > 256 || card.length > 256 || standing.length > 32) {
+        await reached.channel.close();
+        throw new AccountAddError("refused", "That PC answered with a card this app cannot use");
+      }
+      // the relay key is the one this PC read at the inspect, checked there against that PC's ID: never one the take names
+      const target = job.public.account_add;
+      if (target === undefined) { await reached.channel.close(); throw new AccountAddError("job_not_found", "No add over SSH of that PC is waiting here. Connect to it again."); }
+      return { waiting: { key, enc, card, endpoint: bytesToHex(importPublicKey(target.public_key)), label: target.label, standing } };
+    }
+    if (answer === null || typeof answer !== "object" || answer.account !== account) throw new AccountAddError("account_mismatch", "That PC answered for another account");
+    // a take that named the list: that PC joined it by this take, not one that followed it already
+    return { account, relay: accountAddRelay(answer.relay), ...(named !== undefined && answer.list_joined === true ? { listJoined: true as const } : {}) };
+  }
+
+  /** The relay key, 64 hex, of the PC an account add's job reached, as its inspect read it over that job's connection; null for a job that reached none. */
+  accountAddEndpoint(jobId: string): string | null {
+    const job = this.jobs.get(jobId);
+    const target = job?.accountAdd?.reached === undefined ? undefined : job.public.account_add;
+    return target === undefined ? null : bytesToHex(importPublicKey(target.public_key));
+  }
+
+  /** Closes the forward of an account add that ends here, before its take was answered for good (an add by the list that this PC gave up). */
+  async accountAddEnd(jobId: string): Promise<void> {
+    await this.jobs.get(jobId)?.accountAdd?.reached?.channel.close();
+  }
+  /**
+   * The account the PC a take got no answer from says it is in, asked once on a forward of its own over the same
+   * connection: undefined when it cannot be asked or does not answer for the PC the add reached.
+   */
+  private async inspectAgain(job: JobState, reached: { ssh: SshConnection; serverId: string }): Promise<string | null | undefined> {
+    const remote = job.accountAdd?.remoteSocket;
+    if (remote === undefined || !reached.ssh.connected()) return undefined;
+    let channel: AccountAddChannel | undefined;
+    try {
+      channel = await AccountAddChannel.open(reached.ssh, remote);
+      const fields = accountAddTarget(await channel.inspect());
+      return fields !== null && fields.server_id === reached.serverId ? fields.account : undefined;
+    } catch { return undefined; }
+    finally { await channel?.close(); }
+  }
+  /** a step by its code (its English beside it), or by words with no code: a PC's own notice */
+  private step(job: JobState, step: SetupStepCode | string): void {
+    job.public.step = typeof step === "string" ? step : setupStepWords(step);
+    job.public.step_code = typeof step === "string" ? null : step;
+  }
+  private stage(job: JobState, phase: SetupJob["phase"], step: SetupStepCode | string): void {
     if (job.abort.signal.aborted) throw new Error("Setup cancelled");
-    job.public.phase = phase; job.public.step = step; job.public.challenge = null; job.public.ssh_output = null;
+    job.public.phase = phase; this.step(job, step); job.public.challenge = null; job.public.ssh_output = null;
     if (phase === "installing") clearTimeout(job.timer);
     job.public.progress = null;
     this.showUpdate(job);
@@ -1219,7 +1482,7 @@ export class MachineManager {
     if (action.action === "start_headless") {
       if (job.abort.signal.aborted || job.public.phase !== "starting" || (job.public.action_required !== "windows_login" && job.public.action_required !== "windows_start_failed")) throw new Error("This PC is not waiting for Windows sign-in");
       job.public.action_required = null;
-      job.public.step = "Starting without Windows sign-in…";
+      this.step(job, { code: "headless" });
       job.headlessStart = true;
       return;
     }
@@ -1234,7 +1497,7 @@ export class MachineManager {
     const pending = job.pending;
     job.pending = undefined; job.public.challenge = null;
     job.public.phase = action.action === "approve" ? "installing" : "connecting";
-    job.public.step = actionStep(action.action);
+    this.step(job, actionStep(action.action));
     pending.resolve(action.action === "answer" ? action.answer : "approved");
   }
   /** `asked`: the person cancelled it here (its Cancel, or the PC's cancel of its update): only then is that PC asked to stop its own update */
@@ -1243,10 +1506,11 @@ export class MachineManager {
     const job = this.jobs.get(id);
     if (!job || ["connected", "failed", "cancelled"].includes(job.public.phase)) return;
     job.timedOut = timedOut;
-    job.public.phase = timedOut ? "failed" : "cancelled"; job.public.step = timedOut ? "Connection timed out" : "Cancelled"; job.public.challenge = null; job.public.ssh_output = null;
+    job.public.phase = timedOut ? "failed" : "cancelled"; this.step(job, { code: timedOut ? "timed_out" : "cancelled" }); job.public.challenge = null; job.public.ssh_output = null;
     if (timedOut) job.public.error = "Connection timed out";
     job.public.action_required = null; job.headlessStart = false;
     job.abort.abort(); job.pending?.reject(new Error("Setup cancelled")); job.pending = undefined;
+    void job.accountAdd?.channel?.close();
     clearTimeout(job.timer);
     if (ownCancel) { job.closing = true; job.cancelling = ownCancel().then((words) => { job.public.error = words; this.emit(); }).finally(() => { job.ssh?.close(); job.closing = false; }); }
     else job.ssh?.close();
@@ -1272,6 +1536,8 @@ export class MachineManager {
       if (runtime.generation === generation && !moving) runtime.machine.remote_ovis = left;
     };
     const { host, inspection } = await detectHost(ssh, session, target.herdr_socket);
+    // the owner's socket an account add needs is POSIX only (server/account/recovery.ts); a Windows PC adds itself by its number
+    if (job?.accountAdd && host.kind !== "posix") throw new MachineActionRequired(ACCOUNT_ADD_WINDOWS, "setup");
     if (job) job.defaultSocket = !session && !!target.herdr_socket && inspection.expectedSocket === inspection.defaultSocket;
     // the account's herdr sessions by the confined rule (server/herdr-discovery.ts), for when no Ovis there lists them
     // listedHere: that PC could list them: only this app's runtime there applies the rule (without one, none are listed)
@@ -1300,8 +1566,9 @@ export class MachineManager {
     if (job && host.kind === "windows") job.public.windows_startup = moving || !this.machines.has(runtime.machine.id);
     const { platform } = inspection;
     let expectedSocket = inspection.expectedSocket;
+    if (target.own_ovis && this.previewProfile) throw new MachineActionRequired(PREVIEW_LEAVES_OWN_OVIS, "setup");
     if (target.own_ovis && host.kind !== "posix") throw new MachineActionRequired("Choosing this PC's Ovis server over SSH requires Linux or macOS", "setup");
-    const candidates = inspection.descriptors.filter((d) => d?.managed_remote === false && typeof d.socket_path === "string" && d.socket_path !== expectedSocket);
+    const candidates = this.previewProfile ? [] : inspection.descriptors.filter((d) => d?.managed_remote === false && typeof d.socket_path === "string" && d.socket_path !== expectedSocket);
     // what already serves the expected socket (a live bridge registered for it, or herdr answering there) is connected as
     // before: a saved PC that reconnects to it is never stopped by a choice nobody asked for.
     const servedAlready = async (): Promise<false | "bridge" | "herdr" | "socket"> => {
@@ -1315,7 +1582,8 @@ export class MachineManager {
     // Unasked, it is offered only in a setup the user started: a reconnect (or an update that asks nobody) of a PC saved
     // without an Ovis chosen connects as before, whatever runs beside it (its herdr may answer with no bridge in front yet)
     const asked = !!job && !job.auto;
-    const adding = asked && !job.fromInstall && !this.machines.has(runtime.machine.id);
+    // an account add looks for that PC's own Ovis whether or not the PC was added here before
+    const adding = asked && !job.fromInstall && (job.accountAdd !== undefined || !this.machines.has(runtime.machine.id));
     if (host.kind === "posix" && !target.herdr_socket && !target.start_new_herdr && (target.own_ovis || asked && candidates.length > 0 && (adding || !await servedAlready()))) {
       const found: FoundOvis[] = [];
       const sessions = new Map<string, FoundHerdrSession>();
@@ -1335,11 +1603,11 @@ export class MachineManager {
           const proved = await this.verify(ssh, candidate, candidate.socket_path, true, true);
           if (runtime.generation !== generation || this.stopped || job?.abort.signal.aborted) throw new Error("Setup cancelled");
           if (proved.identity.pid !== candidate.pid || proved.identity.managed_remote !== false || proved.identity.herdr.runtime !== "herdr-core") continue;
-          found.push({ socket_path: candidate.socket_path, runtime: "herdr-core" });
+          found.push(foundOvis(candidate, proved.identity.bundle_version));
           answered = true;
           const listed = proved.identity.found_herdr_sessions;
           if (listed === undefined) unlisted = true;
-          else { if (listed.length) for (const row of parseFoundHerdrSessions(listed)) sessions.set(row.socket_path, row); named = true; }
+          else { if (listed.length) for (const row of parseFoundHerdrSessions(listed, inspection.home)) sessions.set(row.socket_path, row); named = true; }
         } catch (error) {
           if (runtime.generation !== generation || this.stopped || job?.abort.signal.aborted) throw error;
           // A stale or inaccessible registration grants no connection and no permission to start anything. A live one of
@@ -1347,7 +1615,7 @@ export class MachineManager {
           // is neither dropped nor replaced by a new herdr. Only one proven not owned or not live is dropped (above).
           // Unasked, its runtime is told by its socket: a TUI herdr's ends in /herdr.sock, the core adapter's never does.
           // Only the core adapter's own name (isCoreAdapterSocket) is one: any other could never be connected to
-          if (owned && !validHerdrSocket(candidate.socket_path) && isCoreAdapterSocket(candidate.socket_path)) { found.push({ socket_path: candidate.socket_path, runtime: "herdr-core" }); unlisted = true; }
+          if (owned && !validHerdrSocket(candidate.socket_path) && isCoreAdapterSocket(candidate.socket_path)) { found.push(foundOvis(candidate, candidate.bundle_version)); unlisted = true; }
         }
       }
       if (runtime.generation !== generation || this.stopped || job?.abort.signal.aborted) throw new Error("Setup cancelled");
@@ -1358,6 +1626,11 @@ export class MachineManager {
       if (target.own_ovis) {
         if (!found.length) throw await coreUnavailable();
         if (!answered) throw !job || job.auto ? new Error(OWN_OVIS_UNANSWERED) : await offer(OWN_OVIS_UNANSWERED);
+        expectedSocket = target.own_ovis;
+      } else if (adding && answered && found.length === 1 && !session) {
+        // A PC added beside its one answering Ovis connects to it, whatever else runs there, with nothing to choose: a herdr
+        // session instead is named under the dialog's advanced settings
+        target.own_ovis = found[0]!.socket_path;
         expectedSocket = target.own_ovis;
       } else if (found.length) {
         const choice = answered ? "Choose this PC's Ovis server or a running herdr session." : OWN_OVIS_UNANSWERED;
@@ -1370,7 +1643,11 @@ export class MachineManager {
           // the default session's socket is saved as herdr to start (job.defaultSocket), so the named one's row would save
           // the PC with that socket, and after that PC restarts its bridge would say the session no longer runs instead of
           // starting it by its name
-          if (!session && answered && !listedHere) sessions.set(expectedSocket, { socket_path: expectedSocket, label: "Default session" });
+          if (!session && answered && !listedHere) {
+            // the default session is asked about too, though a throwaway one is not listed
+            if (!throwawayPath(expectedSocket, inspection.home)) sessions.set(expectedSocket, { socket_path: expectedSocket, label: "Default session" });
+            throw await offer(choice);
+          }
         }
         if (sessions.has(expectedSocket)) throw await offer(choice);
       }
@@ -1401,6 +1678,14 @@ export class MachineManager {
       descriptor = undefined;
     }
     if (target.own_ovis && !descriptor) throw await ownOvisGone();
+    if (this.previewProfile && descriptor && !descriptor.managed_remote) throw new MachineActionRequired(PREVIEW_LEAVES_OWN_OVIS, "setup");
+    // an account add lands only on that PC's own Ovis: never on a bridge this app runs there, nor one it would install
+    // or start in its place (nothing below installs or starts anything for it)
+    if (job?.accountAdd && descriptor?.managed_remote !== false) {
+      throw descriptor !== undefined || inspection.descriptors.some((d) => d.managed_remote === true)
+        ? new MachineActionRequired(ACCOUNT_ADD_BRIDGE_ONLY, "setup")
+        : new MachineActionRequired(ACCOUNT_ADD_NO_OVIS, "install_ovis");
+    }
     // The PC's own Ovis is away (#2047): the PC waits for it, as for a PC that cannot be reached, and nothing of this
     // app's is installed or started in its place, by a reconnect or by an update that asks nobody. Only a setup the
     // user reviews in its dialog may start this app's bridge there.
@@ -1443,7 +1728,7 @@ export class MachineManager {
         if (!moving) { runtime.machine.remote_ovis = offer; runtime.remoteRevision = offeredRevision; runtime.installFix = installPlanFor(fix, host.kind, descriptor.pid, target, descriptor.token, descriptor.socket_path); }
         if (job) { job.public.remote_ovis = offer; job.offeredRevision = offeredRevision; }
         if (!offer.updatable) throw offer.reason === OWN_CHECK_RUNNING ? new Error(OWN_CHECK_RUNNING) : new MachineActionRequired(ownUpdateRefused(offer), "setup");
-        if (!update) throw new MachineActionRequired(ownUpdateOffered(offer), "update_bridge");
+        if (!update) throw new MachineActionRequired(ownUpdateOffered(offer), "update_bridge", false, undefined, undefined, { code: "own_ovis_older", version: offer.version, target: offer.latest_version });
         ownUpdate = offer;
         update = false;
         if (job) job.own = true;
@@ -1457,20 +1742,21 @@ export class MachineManager {
     if (!descriptor && !hasBundle) installs.push(host.bundleDescription);
     if (!descriptor && !herdrPath) installs.push(host.installHerdr ? `herdr 0.9.3 through its own installer (${HERDR_INSTALL_CMD})` : "Bundled herdr 0.9.3 (existing installations are preserved)");
     if (!descriptor && job) installs.push("Start the loopback bridge and, only if absent, the herdr daemon");
-    if (ssh.usedSecret) installs.push("Register a dedicated SSH public key for automatic reconnection");
+    // an account add enrolls no key of this app's on that PC
+    if (ssh.usedSecret && !job?.accountAdd) installs.push("Register a dedicated SSH public key for automatic reconnection");
     if (installs.length) {
       if (!job) throw new MachineActionRequired("Remote setup needs approval. Use Reconnect / setup on this PC.", "setup");
       job.public.installations = installs;
       // an automatic bridge update was approved by the app update (or the tap that started it)
       if (!job.auto) {
-        this.stage(job, "approval", "Review the changes on this PC");
+        this.stage(job, "approval", { code: "review" });
         await this.wait(job);
       }
       job.installationApproved = update || !descriptor;
-      if (update || !descriptor && !hasBundle) { this.stage(job, "installing", `Installing verified ${platform} bundle…`); await host.installBundle(ssh, platform, job.abort.signal, { cacheDir: join(this.stateDir, "bundles"), owner: installLockOwner(this.stateDir, target), onProgress: (stage, done, total) => this.progress(job, stage, done, total) }); }
-      if (!descriptor && !herdrPath && host.installHerdr) { this.stage(job, "installing", "Installing herdr with its own installer…"); herdrPath = await host.installHerdr(ssh); }
-      if (ssh.usedSecret) {
-        this.stage(job, "installing", "Registering the app SSH key…");
+      if (update || !descriptor && !hasBundle) { this.stage(job, "installing", { code: "install_bundle", platform }); await host.installBundle(ssh, platform, job.abort.signal, { cacheDir: join(this.stateDir, "bundles"), owner: installLockOwner(this.stateDir, target), onProgress: (stage, done, total) => this.progress(job, stage, done, total) }); }
+      if (!descriptor && !herdrPath && host.installHerdr) { this.stage(job, "installing", { code: "install_herdr" }); herdrPath = await host.installHerdr(ssh); }
+      if (ssh.usedSecret && !job.accountAdd) {
+        this.stage(job, "installing", { code: "register_key" });
         const path = join(this.sshDir, runtime.machine.id);
         if (!existsSync(path)) {
           // Generate privately until the job still owns this destination. A cancelled job
@@ -1506,7 +1792,7 @@ export class MachineManager {
       if (verified.identity.managed_remote !== true || verified.identity.pid !== descriptor.pid) throw new Error("Bridge process verification failed; no process was stopped");
       if (newerBundle(verified.identity.bundle_version)) throw new MachineActionRequired(newerBridge(verified.identity.bundle_version), "bridge_conflict");
       if (job.abort.signal.aborted || runtime.generation !== generation || this.stopped) throw new Error("Setup cancelled");
-      this.stage(job, "starting", "Restarting the verified remote bridge…");
+      this.stage(job, "starting", { code: "restart_bridge" });
       this.progress(job, "restart", 0, null);
       await host.stop(ssh, descriptor.pid);
       const deadline = Date.now() + 10_000;
@@ -1521,7 +1807,7 @@ export class MachineManager {
     if (!descriptor && !this.mayManageBridge(runtime) && !job) throw new MachineActionRequired("The saved herdr machine needs a web bridge. Set it up here; the SSH address and session are already filled in.", "setup");
     if (!descriptor) {
       if (job?.abort.signal.aborted || runtime.generation !== generation || this.stopped) throw new Error("Setup cancelled");
-      if (job) this.stage(job, "starting", "Starting the remote bridge…");
+      if (job) this.stage(job, "starting", { code: "start_bridge" });
       let notice: string | null = null;
       let waitingForLogin = false;
       do {
@@ -1536,10 +1822,13 @@ export class MachineManager {
         for (let i = 0; i < pollLimit; i++) {
           if (job?.abort.signal.aborted || runtime.generation !== generation || this.stopped) throw new Error("Setup cancelled");
           descriptor = (await host.descriptors(ssh)).find((d) => d.socket_path === expectedSocket && d.pid !== stalePid);
+          // a PC's own Ovis that registered there meanwhile is not the bridge started here: a preview leaves it alone
+          if (descriptor && this.previewProfile && !descriptor.managed_remote) throw new MachineActionRequired(PREVIEW_LEAVES_OWN_OVIS, "setup");
           if (descriptor) break;
           const found = await host.foundSessions?.(ssh, inspection);
           if (found?.gone) throw new MachineActionRequired("The herdr session chosen for this PC is no longer running. Start it on that PC and reconnect, or choose again.", "choose_herdr", false, found.sessions);
-          if (found?.sessions.length) throw new MachineActionRequired("A herdr session is already running on this PC. Choose it, or start a new one.", "choose_herdr", false, found.sessions);
+          // a startup the PC stopped for sessions found there: those it may offer (none, past the test sessions) or a new herdr
+          if (found) throw new MachineActionRequired("A herdr session is already running on this PC. Choose it, or start a new one.", "choose_herdr", false, found.sessions);
           if (!headless) notice = await host.startupNotice?.(ssh, session) ?? null;
           if (notice) break;
           await Bun.sleep(250);
@@ -1598,6 +1887,11 @@ export class MachineManager {
     if (verified.identity.pid !== descriptor.pid) throw new Error("Bridge process verification failed; ownership was not changed");
     if (runtime.generation !== generation || this.stopped || job?.abort.signal.aborted) throw new Error("Setup cancelled");
     learnServer(verified.identity, true);
+    if (job?.accountAdd) {
+      // proved over its own credential just now: the process registered there is that PC's own Ovis, not a bridge
+      if (verified.identity.managed_remote !== false || descriptor.managed_remote !== false) throw new MachineActionRequired(ACCOUNT_ADD_BRIDGE_ONLY, "setup");
+      job.accountAdd.remoteSocket = descriptor.recover_socket;
+    }
     runtime.endpoint = verified.endpoint;
     if (moving) runtime.move!.herdr = verified.identity.herdr; else runtime.machine.herdr = verified.identity.herdr;
     if (job) job.public.runtime = verified.identity.herdr.runtime ?? "herdr";
@@ -1663,6 +1957,94 @@ export class MachineManager {
     const port = await freePort();
     await ssh.forward(port, descriptor.port);
     return { url: `http://127.0.0.1:${port}`, token: descriptor.token };
+  }
+  /** A browser's local TCP forward is separate from the bridge and belongs to this SSH connection. */
+  async forwardWebPort(id: string, remotePort: number, bind: string, ovisPort: number, signal: AbortSignal): Promise<number> {
+    const cancelled = () => new MachineForwardError("forward_cancelled", "Opening this SSH port forward was cancelled");
+    if (signal.aborted) throw cancelled();
+    const runtime = this.machines.get(id);
+    if (id === LOCAL_MACHINE || (runtime && runtime.machine.kind !== "ssh")) throw new MachineForwardError("forward_not_ssh", "This PC is not connected over SSH");
+    if (!runtime) throw new MachineForwardError("machine_not_found", "PC not found");
+    const ssh = runtime.ssh;
+    const offline = () => new MachineForwardError("machine_offline", "Connect this PC over SSH first");
+    if (!ssh?.connected() || runtime.machine.state !== "connected") throw offline();
+    const forwards: WebForwards = runtime.webForwards ??= { open: new Map(), pending: new Map(), tail: Promise.resolve() };
+    const key = `${bind}:${remotePort}`;
+    // Each request waits on its own signal; an aborted one alone is told so.
+    const wait = async (entry: PendingWebForward): Promise<number> => {
+      entry.waiters++;
+      const left = Promise.withResolvers<never>();
+      left.promise.catch(() => undefined);
+      const leave = () => {
+        if (--entry.waiters === 0) entry.abort.abort();
+        left.reject(cancelled());
+      };
+      signal.addEventListener("abort", leave, { once: true });
+      try { return await Promise.race([entry.opening, left.promise]); }
+      finally { signal.removeEventListener("abort", leave); }
+    };
+    const pending = forwards.pending.get(key);
+    if (pending) return wait(pending);
+    const reuse = () => {
+      const existing = forwards.open.get(key);
+      if (existing?.retiring) return undefined;
+      if (existing?.ssh.listening()) return existing.port;
+      forwards.open.delete(key);
+    };
+    const existing = reuse();
+    if (existing !== undefined) return existing;
+    if (forwards.pending.size >= WEB_FORWARDS_PER_MACHINE) throw new MachineForwardError("forward_busy", "Too many ports are being opened for this PC");
+
+    const current = () => runtime.ssh === ssh && runtime.webForwards === forwards && runtime.machine.state === "connected" && ssh.connected();
+    const shared = new AbortController();
+    const check = () => {
+      if (shared.signal.aborted) throw cancelled();
+      if (!current()) throw offline();
+    };
+    const retire = async (key: string, forward: WebForward) => {
+      // A failed cancellation may already have closed the listener. Keep counting it
+      // against the cap, but do not return it as a working forward.
+      forward.retiring = true;
+      await forward.ssh.close();
+      forwards.open.delete(key);
+    };
+    const opening = forwards.tail.then(async () => {
+      try {
+        check();
+        const cached = reuse();
+        if (cached !== undefined) return cached;
+        const port = await freePort(bind === "[::1]" ? "::1" : bind);
+        // If Ovis listens only on another interface, freePort may still pick its port number.
+        if (port === ovisPort) throw new Error("That port is in use by Ovis");
+        check();
+        const same = forwards.open.get(key);
+        if (same?.retiring) await retire(key, same);
+        else if (forwards.open.size >= WEB_FORWARDS_PER_MACHINE) {
+          const oldest = forwards.open.entries().next().value;
+          if (oldest) await retire(...oldest);
+        }
+        check();
+        const tunnel = await ssh.forward(port, remotePort, true, bind);
+        if (!current() || !tunnel.listening()) {
+          await tunnel.close();
+          throw new Error("The port forward is no longer listening");
+        }
+        const opened = { port, ssh: tunnel };
+        forwards.open.set(key, opened);
+        if (shared.signal.aborted) {
+          await retire(key, opened);
+          throw cancelled();
+        }
+        return port;
+      } catch {
+        check();
+        throw new MachineForwardError("forward_failed", "Ovis could not open this SSH port forward");
+      }
+    }).finally(() => forwards.pending.delete(key));
+    const entry: PendingWebForward = { opening, waiters: 0, abort: shared };
+    forwards.pending.set(key, entry);
+    forwards.tail = opening.catch(() => undefined);
+    return wait(entry);
   }
   private pause(signal?: AbortSignal): Promise<void> {
     return new Promise((resolve) => {
@@ -1745,8 +2127,7 @@ export class MachineManager {
     return answer(status, null);
   }
   private async runOwnUpdate(job: JobState, ssh: SshConnection, host: RemoteHost, descriptor: BridgeDescriptor, expectedSocket: string, offer: RemoteOvis): Promise<BridgeDescriptor> {
-    const to = offer.latest_version ? ` to v${offer.latest_version}` : "";
-    this.stage(job, "installing", `Asking this PC's own Ovis to update itself${to}…`);
+    this.stage(job, "installing", { code: "own_update_ask", target: offer.latest_version });
     const endpoint = await this.tunnel(ssh, descriptor);
     const updates = (install?: string) => fetch(`${endpoint.url}/api/updates${install ? "/install" : ""}`, {
       ...(install ? { method: "POST", body: JSON.stringify({ expected_revision: install }) } : {}),
@@ -1807,7 +2188,7 @@ export class MachineManager {
       if (next && await host.alive(ssh, next.pid)) {
         if (next.bundle_version !== REMOTE_BUNDLE_VERSION && !newerBundle(next.bundle_version)) throw new MachineActionRequired(`This PC's Ovis updated itself, but its version still differs from this app's (v${remoteWords(next.bundle_version)}; this app requires v${REMOTE_BUNDLE_VERSION}). Update it on that PC (Settings → Updates), then reconnect; it was left running.`, "setup");
         job.ownCancel = undefined;
-        this.stage(job, "starting", "Connecting to this PC's updated Ovis…");
+        this.stage(job, "starting", { code: "own_update_connect" });
         return next;
       }
       let status: Partial<UpdateStatus> | null = null;
@@ -1815,9 +2196,8 @@ export class MachineManager {
       if (ownInstallRunning(status)) started = true;
       if (status?.phase === "error" && (started || remoteWords(status.error) !== earlierError)) throw new Error(`That PC's Ovis could not update itself: ${remoteWords(status.error) ?? "no reason given"} Check its Settings → Updates there, then reconnect.`);
       if (status && ownInstallRunning(status)) {
-        const step = OWN_UPDATE_STEPS[status.step ?? ""] ?? status.phase;
-        const text = `This PC's own Ovis is updating itself${to}: ${step}…`;
-        if (job.public.step !== text) { job.public.step = text; this.showUpdate(job); }
+        const running: SetupStepCode = { code: "own_update_running", target: offer.latest_version, stage: status.step && Object.hasOwn(OWN_UPDATE_STEPS, status.step) ? status.step : status.phase ?? "" };
+        if (job.public.step !== setupStepWords(running)) { this.step(job, running); this.showUpdate(job); }
       }
       if (!started && status && Date.now() >= startBy) throw new Error(`This PC's Ovis did not start its update within ${Math.max(1, Math.round(this.ownUpdateStartMs / 1000))} seconds of being asked. Check its Settings → Updates there, then reconnect.`);
       await this.pause(job.abort.signal);
@@ -1872,7 +2252,7 @@ export class MachineManager {
     const endpoint = runtime.endpoint;
     const generation = runtime.generation;
     try {
-      if ((runtime.tunnel || runtime.hc) && !runtime.machine.herdr) {
+      if ((runtime.tunnel || runtime.forward || runtime.hc) && !runtime.machine.herdr) {
         await this.readRelayHerdr(runtime, endpoint, generation);
         if (generation !== runtime.generation || this.stopped) return;
       }
@@ -1906,13 +2286,13 @@ export class MachineManager {
     await this.refresh(runtime);
     if (generation !== runtime.generation || this.stopped) throw new Error("Connection cancelled");
     runtime.machine.state = "connected"; runtime.machine.action_required = null; runtime.machine.found_herdr_sessions = undefined; runtime.machine.found_ovis = undefined; runtime.machine.remote_ovis = null; runtime.remoteRevision = undefined; runtime.installFix = undefined; runtime.attempts = 0; runtime.updateCancelled = false;
-    if (runtime.tunnel) runtime.machine.route = runtime.tunnel.route;
+    if (runtime.tunnel) { runtime.machine.route = runtime.tunnel.route; viewOnlyFrom(runtime.machine, runtime.tunnel); }
     this.openObserver(runtime, generation);
     this.watchOwnOffer(runtime, generation);
     if (runtime.ssh) runtime.ssh.onExit = () => this.lost(runtime, generation, new Error("SSH connection ended"));
     runtime.poll = setInterval(() => void this.refresh(runtime).catch((e) => this.lost(runtime, generation, e)), 5000);
     runtime.poll.unref();
-    if (runtime.ssh || runtime.tunnel) this.watchMove(runtime, generation);
+    if (runtime.ssh || runtime.tunnel || runtime.forward) this.watchMove(runtime, generation);
   }
   private watchMove(runtime: Runtime, generation: number): void {
     const watch = runtime.moveWatch ??= { reading: false, again: false };
@@ -1952,7 +2332,17 @@ export class MachineManager {
       try { message = JSON.parse(String(event.data)); } catch { return; }
       if (message.type === "pane-status" && runtime.finishes.stale(message.finish_epoch)) return;
       if (["snapshot", "pane-status", "pane-exited"].includes(message.type)) runtime.snapshotRevision++;
-      if (message.type === "snapshot" && this.admitRemote(runtime, message.snapshot)) { runtime.machine.snapshot = message.snapshot; runtime.finishes.hold(message.snapshot.finish_epoch, message.snapshot.order_epoch); this.push.seed(forAlerts(message.snapshot.panes), runtime.machine.id, runtime.machine.name, pcServerId(runtime.machine)); this.emit(); }
+      if (message.type === "snapshot") {
+        const snapshot = message.snapshot;
+        const admitted = this.admitRemote(runtime, snapshot);
+        message = { ...message, snapshot: this.agentChanges.snapshot(runtime.machine.id, snapshot, admitted) };
+        if (admitted) {
+          runtime.machine.snapshot = snapshot;
+          runtime.finishes.hold(snapshot.finish_epoch, snapshot.order_epoch);
+          this.push.seed(forAlerts(snapshot.panes), runtime.machine.id, runtime.machine.name, pcServerId(runtime.machine));
+          this.emit();
+        }
+      }
       if (message.type === "pane-status") {
         if (runtime.machine.snapshot) { runtime.machine.snapshot = snapshotAfterStatus(runtime.machine.snapshot, message); runtime.finishes.hold(message.finish_epoch, runtime.acceptedEpoch); }
         if (runtime.candidate) runtime.candidate = snapshotAfterStatus(runtime.candidate, message);
@@ -1962,7 +2352,7 @@ export class MachineManager {
       this.emit({ type: "machine-message", machine_id: runtime.machine.id, message });
       if (["pane-status", "pane-exited", "session-changed"].includes(message.type)) void this.refresh(runtime).catch((e) => this.lost(runtime, generation, e));
     };
-    ws.onclose = () => this.lost(runtime, generation, new Error(runtime.tunnel ? "Relay connection to this PC was lost" : runtime.hc ? "This machine's server connection was lost" : "SSH bridge connection interrupted"));
+    ws.onclose = () => this.lost(runtime, generation, new Error(runtime.tunnel ? "Relay connection to this PC was lost" : runtime.forward ? "Connection to this PC was lost" : runtime.hc ? "This machine's server connection was lost" : "SSH bridge connection interrupted"));
     ws.onerror = () => ws.close();
   }
   private tunnelOptions(runtime: Runtime, generation: number): Parameters<typeof openRelayPcTunnel>[2] {
@@ -1986,7 +2376,7 @@ export class MachineManager {
     this.disconnect(runtime);
     runtime.machine.error = error instanceof Error ? error.message : String(error);
     // the other PC turned this one away for good (revoked it, say): trying again could only fail the same way
-    if (error instanceof RelayPcRefused) {
+    if (error instanceof RelayPcRefused || error instanceof AddressPcRefused) {
       runtime.machine.state = "error"; runtime.machine.action_required = null;
       this.emit();
       return;
@@ -2026,12 +2416,18 @@ export class MachineManager {
     const generation = runtime.generation;
     if (runtime.hc) {
       const hc = runtime.hc;
+      const current = () => generation === runtime.generation && !this.stopped && runtime.hc === hc;
       try {
         delete runtime.machine.herdr;
-        const bridge = await this.hcStart!(hc);
-        if (generation !== runtime.generation || this.stopped || runtime.hc !== hc) { bridge.stop(); return; }
-        hc.bridge = bridge; runtime.endpoint = bridge.endpoint;
-        void bridge.exited.then(() => this.lost(runtime, generation, new Error("This machine's server stopped")));
+        const prior = this.bridgeWork.get(hc.id) ?? Promise.resolve();
+        await this.trackBridgeWork(hc.id, prior.catch(() => undefined).then(async () => {
+          if (!current()) return;
+          const bridge = await this.hcStart!(hc, this.stopping.signal);
+          if (!current()) { await bridge.stop(); return; }
+          hc.bridge = bridge; runtime.endpoint = bridge.endpoint;
+          void bridge.exited.then(() => this.lost(runtime, generation, new Error("This machine's server stopped")));
+        }));
+        if (!current()) return;
         await this.observe(runtime); this.emit();
       } catch (e) { this.lost(runtime, generation, e); }
       return;
@@ -2055,6 +2451,17 @@ export class MachineManager {
       } catch (e) { this.lost(runtime, generation, e); }
       return;
     }
+    if (runtime.machine.kind === "address") {
+      try {
+        delete runtime.machine.herdr;
+        await checkAddressTarget(runtime.machine.address!);
+        if (generation !== runtime.generation || this.stopped) return;
+        runtime.forward = openAddressPcForward(runtime.machine.address!, loadAddressPcToken(this.addressTokenPath(runtime.machine.id)), (error) => this.lost(runtime, generation, error));
+        runtime.endpoint = runtime.forward.endpoint;
+        await this.observe(runtime); this.emit();
+      } catch (e) { this.lost(runtime, generation, e); }
+      return;
+    }
     runtime.ssh = new SshConnection(runtime.machine.target!, this.sshDir, join(this.sshDir, runtime.machine.id));
     try {
       await runtime.ssh.start(); await this.prepare(runtime);
@@ -2074,7 +2481,15 @@ export class MachineManager {
     }).catch((e) => { console.error("Automatic bridge update failed:", e instanceof Error ? e.message : String(e)); })
       .finally(() => { this.autoQueued.delete(id); });
   }
+  private trackBridgeWork(id: string, work: Promise<void>): Promise<void> {
+    const tracked = work.finally(() => {
+      if (this.bridgeWork.get(id) === tracked) this.bridgeWork.delete(id);
+    });
+    this.bridgeWork.set(id, tracked);
+    return tracked;
+  }
   private disconnect(runtime: Runtime): void {
+    if (!this.stopped && runtime.observer) this.agentChanges.disconnected(runtime.machine.id);
     runtime.generation++;
     runtime.refreshQueued = false;
     clearTimeout(runtime.retry); runtime.retry = undefined; clearInterval(runtime.poll);
@@ -2083,8 +2498,19 @@ export class MachineManager {
     runtime.observer?.close(); runtime.observer = undefined;
     for (const close of runtime.terminals) close(); runtime.terminals.clear();
     runtime.ssh?.close(); runtime.ssh = undefined; runtime.endpoint = undefined;
+    const webForwards = runtime.webForwards;
+    runtime.webForwards = undefined;
+    if (webForwards) {
+      for (const { ssh } of webForwards.open.values()) void ssh.close().catch(() => {});
+      webForwards.open.clear();
+    }
     runtime.tunnel?.close(); runtime.tunnel = undefined; delete runtime.machine.route;
-    if (runtime.hc?.bridge) { runtime.hc.bridge.stop(); runtime.hc.bridge = undefined; }
+    runtime.forward?.close(); runtime.forward = undefined;
+    if (runtime.hc?.bridge) {
+      const drain = runtime.hc.bridge.stop().catch((error) => console.warn("Could not stop the machine bridge:", error));
+      void this.trackBridgeWork(runtime.hc.id, drain);
+      runtime.hc.bridge = undefined;
+    }
     runtime.verification?.abort.abort(); runtime.verification = undefined;
     runtime.acceptedEpoch = undefined; runtime.candidate = undefined; runtime.candidateRun = undefined; delete runtime.machine.source_boot_id;
     runtime.move = undefined;
@@ -2132,10 +2558,12 @@ export class MachineManager {
   }
   private publish(runtime: Runtime, snapshot: SessionSnapshot, settled = false, server?: string): void {
     if (runtime.move) { runtime.move.snapshot = snapshot; runtime.move.snapshotServer = settled ? snapshot.order_epoch : server; return; }
+    this.agentChanges.snapshot(runtime.machine.id, snapshot, true);
     runtime.machine.snapshot = snapshot;
     if (settled) runtime.finishes.settle(snapshot); else runtime.finishes.hold(snapshot.finish_epoch, server);
     this.saveSoon();
-    this.push.seed(forAlerts(snapshot.panes), runtime.machine.id, runtime.machine.name, pcServerId(runtime.machine));
+    // A refresh that did not race the observer can recover status changes it missed while disconnected.
+    this.push.seed(forAlerts(snapshot.panes), runtime.machine.id, runtime.machine.name, pcServerId(runtime.machine), { reconcileDeferrals: settled });
   }
   private proved(runtime: Runtime, boot: string): void {
     runtime.machine.source_boot_id = boot;
@@ -2207,21 +2635,62 @@ export class MachineManager {
     this.dropUpdate(runtime);
     // the key goes first: a registration saved without the PC must not leave its credential behind
     if (runtime.machine.kind === "relay") removeRelayPcKey(this.relayKeyPath(id));
-    this.machines.delete(id); this.persist();
+    if (runtime.machine.kind === "address") removeAddressPcToken(this.addressTokenPath(id));
+    this.machines.delete(id); this.agentChanges.forget(id); this.persist();
     for (const suffix of ["", ".pub"]) try { unlinkSync(join(this.sshDir, id + suffix)); } catch {}
     this.emit();
   }
   private relayKeyPath(id: string): string { return join(this.stateDir, "relay-pcs", `${id}.json`); }
+  private addressTokenPath(id: string): string { return join(this.stateDir, "address-pcs", `${id}.json`); }
+  /**
+   * Add a connection → Direct, an https address: pairs with that PC's own Ovis with the six-digit code it shows, as a
+   * device that drives it (server/address-pc.ts), and adds it once that pairing is saved here.
+   */
+  async addAddress(address: unknown, code: unknown, name?: unknown): Promise<Machine> {
+    if (this.stopped) throw new Error("Server stopping");
+    const origin = addressOrigin(address);
+    if (typeof code !== "string" || !/^\d{6}$/.test(code.trim())) throw new AddressPcError("code");
+    if (name !== undefined && (typeof name !== "string" || !name.trim() || name.length > 100)) throw new Error("Enter a PC name (1–100 characters)");
+    const added = (): boolean => [...this.machines.values()].some(({ machine }) => machine.address === origin);
+    if (added()) throw new AddressPcError("added");
+    await checkAddressTarget(origin);
+    // a code this PC shows, typed with this PC's own address, would pair it with itself
+    if (this.bootId && await addressBootId(origin) === this.bootId) throw new AddressPcError("self");
+    const deviceToken = await pairAddressPc(origin, code.trim(), relayPcLabel());
+    if (this.stopped || added()) throw new Error(this.stopped ? "Server stopping" : `That PC is already added. It now also lists ${relayPcLabel()} once more under Phone & devices: revoke that one there.`);
+    const id = randomUUID();
+    const tokenPath = this.addressTokenPath(id);
+    const runtime = this.runtime({
+      id, name: typeof name === "string" ? name.trim() : new URL(origin).hostname, kind: "address", address: origin,
+      enabled: true, state: "connecting", error: null, snapshot: null,
+    });
+    const generation = runtime.generation;
+    // the PC is added only once its registration is on disk: a save that fails leaves no PC, connection or token behind
+    try {
+      runtime.forward = openAddressPcForward(origin, deviceToken, (error) => this.lost(runtime, generation, error));
+      runtime.endpoint = runtime.forward.endpoint;
+      this.machines.set(id, runtime);
+      saveAddressPcToken(tokenPath, deviceToken); this.persist("address");
+    } catch (error) {
+      this.machines.delete(id);
+      runtime.machine.enabled = false; this.disconnect(runtime);
+      removeAddressPcToken(tokenPath);
+      throw new Error(`This PC could not be saved (${error instanceof Error ? error.message : String(error)}). That PC already lists it under Phone & devices as ${relayPcLabel()}: revoke it there.`, { cause: error });
+    }
+    this.emit();
+    try { await this.observe(runtime); this.emit(); } catch (e) { this.lost(runtime, generation, e); }
+    return runtime.machine;
+  }
   /**
    * Settings → Remote PCs, with the code another PC shows (its Settings → Phone & devices → Show a code to type):
    * finds that PC as a phone does (shared/relay-code-offer.ts) and holds its offer here, the one-time code in it
    * included, while the person compares the ID with the one that PC shows; addRelay with `found` then pairs with
    * it.
    */
-  async relayFoundByCode(code: unknown, signal?: AbortSignal): Promise<{ ticket: string; server_id: string; name: string | null }> {
+  async relayFoundByCode(code: unknown, signal?: AbortSignal, relay?: string): Promise<{ ticket: string; server_id: string; name: string | null }> {
     if (this.stopped) throw new Error("Server stopping");
     if (typeof code !== "string" || code.length > 64) throw new TypedCodeError("not-a-code");
-    const offer = await offerFromCode(code, { ...(this.relaySocket ? { connect: this.relaySocket } : {}), ...(signal ? { signal } : {}) });
+    const offer = await offerFromCode(code, { ...(this.relaySocket ? { connect: this.relaySocket } : {}), ...(signal ? { signal } : {}), ...(relay ? { relay } : {}) });
     if (this.stopped) throw new Error("Server stopping");
     const now = this.now();
     for (const [ticket, held] of this.foundByCode) if (now - held.at > RELAY_FOUND_MS) this.foundByCode.delete(ticket);
@@ -2240,7 +2709,7 @@ export class MachineManager {
   }
 
   listTailnet() {
-    return this.tailnet.list(this.relayServerIds());
+    return this.tailnet.list();
   }
 
   /**
@@ -2252,7 +2721,7 @@ export class MachineManager {
     const name = this.tailnet.foundAt(url);
     if (name === null) throw new TailnetPcError("not_found", "That PC is not among those found on Tailscale. Look again.");
     const asked = await this.tailnet.code(url as string, this.relayServerIds());
-    const found = await this.relayFoundByCode(asked.code);
+    const found = await this.relayFoundByCode(asked.code, undefined, asked.relay);
     if (found.server_id !== asked.server_id) {
       this.foundByCode.delete(found.ticket);
       throw new TailnetPcError("mismatch", "The relay found a different PC than the one asked. Nothing was added.");
@@ -2280,8 +2749,9 @@ export class MachineManager {
     if (this.stopped) throw new Error("Server stopping");
     if (!Array.isArray(pcs) || pcs.length > 32) throw new AccountPcError("invalid", "Expected the account's PCs");
     const offers = pcs.map((pc) => this.accountPcOffer(pc).offer);
+    // as long as a device waits for a PC (PC_ANSWER_MS): a busy PC answers late, and a PC that does not answer is not known to be off
     return Promise.all(offers.map(async (offer) => ({ server_id: offer.server_id,
-      state: await vouchedSupport(offer, { ...(this.relaySocket ? { socket: this.relaySocket } : {}), pcAnswerMs: ACCOUNT_PC_ANSWER_MS }) })));
+      state: await vouchedSupport(offer, this.relaySocket ? { socket: this.relaySocket } : {}) })));
   }
 
   /**
@@ -2297,6 +2767,7 @@ export class MachineManager {
     const support = await vouchedSupport(offer, this.relaySocket ? { socket: this.relaySocket } : {});
     if (support === "outdated") throw new AccountPcError("outdated", "Update Ovis on that PC first.");
     if (support === "offline") throw new AccountPcError("offline", "That PC is not on the relay now.");
+    if (support === "unreachable") throw new AccountPcError("offline", "That PC could not be reached just now. Try again.");
     if (this.stopped) throw new Error("Server stopping");
     const now = this.now();
     for (const [serverId, held] of this.accountPcs) if (now - held.at > ACCOUNT_PC_MS && !held.running) this.accountPcs.delete(serverId);
@@ -2322,12 +2793,11 @@ export class MachineManager {
   private readonly pairing = new Set<string>();
 
   /**
-   * Add a connection → Ovis relay → Add, once the page posted its admission: compares digits with that PC through
-   * the relay, as another PC of the account vouched for (PAIR_INTENT_VOUCHED), `onDigits` told them for the page to
-   * show, and adds it as addRelay does once a member of the account approved it there. `signal` ends the comparison,
+   * After the page posts its admission, prove this server’s identity over the pinned relay channel.
+   * Tell the page when a member can allow this join; add the PC only after the member allows it. `signal` ends the comparison,
    * and nothing is written: no key, no PC (the key stays in memory for the next Add of that PC).
    */
-  async pairAccountPc(ticket: unknown, onDigits: (digits: string) => void, signal: AbortSignal): Promise<Machine> {
+  async pairAccountPc(ticket: unknown, onWaiting: () => void, signal: AbortSignal): Promise<Machine> {
     if (this.stopped) throw new Error("Server stopping");
     const held = typeof ticket === "string" ? this.accountPcTickets.get(ticket) : undefined;
     if (held !== undefined) this.accountPcTickets.delete(ticket as string);
@@ -2356,17 +2826,15 @@ export class MachineManager {
     held.running = { comparison, done: new Promise<void>((resolve) => { ended = resolve; }) };
     this.pairing.add(id);
     try {
+      const identity = savedIdentityReader(this.stateDir)();
+      if (!identity) throw new RelayPcRefused("This PC has no server identity");
       tunnel = await openRelayPcTunnel(offer, key, { ...this.tunnelOptions(runtime, runtime.generation), pairing: {
-        compare: async (digits) => { shown = true; onDigits(digits); }, signal: comparison.signal,
+        identity, waiting: () => { shown = true; onWaiting(); }, signal: comparison.signal,
       } });
     } catch (error) {
       removeRelayPcKey(keyPath);
       if (key.paired && this.accountPcs.get(serverId) === held) this.accountPcs.delete(serverId);
-      if (comparison.signal.aborted) throw new AccountPcError("cancelled", "Cancelled. Nothing was added.", { cause: error });
-      if (error instanceof RelayPcOutdated) throw new AccountPcError("outdated", error.message, { cause: error });
-      if (shown) throw new AccountPcError("declined", "That PC was not approved. Nothing was added.", { cause: error });
-      if (error instanceof RelayPcRefused) throw new AccountPcError("refused", "That PC did not take the request. Check that it is in your account, then try again.", { cause: error });
-      throw new AccountPcError("offline", `That PC could not be reached through the relay: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+      throw accountPcFailure(error, { shown, aborted: comparison.signal.aborted });
     } finally {
       this.pairing.delete(id);
       signal.removeEventListener("abort", cancel);
@@ -2407,6 +2875,7 @@ export class MachineManager {
     try { tunnel = await openRelayPcTunnel(offer, key, this.tunnelOptions(runtime, generation)); }
     catch (error) {
       removeRelayPcKey(keyPath);
+      if (error instanceof TargetAccountPcError) throw error;
       throw new Error(error instanceof RelayPcRefused ? error.message : `That PC could not be reached through the relay: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
     return this.adoptRelayPc(runtime, tunnel, keyPath);
@@ -2424,7 +2893,7 @@ export class MachineManager {
     runtime.tunnel = tunnel; runtime.endpoint = tunnel.endpoint;
     this.machines.set(id, runtime);
     // the PC is added only once its registration is on disk: a save that fails leaves no PC, connection or key behind
-    try { this.persist(true); } catch (error) {
+    try { this.persist("relay"); } catch (error) {
       this.machines.delete(id);
       runtime.machine.enabled = false; this.disconnect(runtime);
       removeRelayPcKey(keyPath);
@@ -2434,21 +2903,25 @@ export class MachineManager {
     try { await this.observe(runtime); this.emit(); } catch (e) { this.lost(runtime, generation, e); }
     return runtime.machine;
   }
-  stop(): void {
-    this.stopped = true; clearTimeout(this.discoveryTimer); clearTimeout(this.hcTimer); clearInterval(this.localTimer); clearTimeout(this.saveTimer);
+  async stop(): Promise<void> {
+    this.stopped = true; this.agentChanges.flush(); clearTimeout(this.discoveryTimer); clearTimeout(this.hcTimer); clearInterval(this.localTimer); clearTimeout(this.saveTimer);
     for (const id of this.jobs.keys()) this.cancelJob(id);
     this.installer.stop();
     for (const runtime of this.machines.values()) { runtime.ownJob?.abort.abort(); this.disconnect(runtime); }
     this.listeners.clear();
+    this.stopping.abort();
+    await Promise.allSettled(this.bridgeWork.values());
   }
 }
 
 export function paneAfterStatus(p: HerdrPane, message: Extract<ServerMessage, { type: "pane-status" }>): HerdrPane {
-  const { background_tasks: before, background_wait: _waited, plan: planBefore, context: contextBefore, finish_id: _finish, ...pane } = p;
+  const { background_tasks: before, background_wait: _waited, plan: planBefore, context: contextBefore, finish_id: _finish, copilot_processing: processing, ...pane } = p;
   const tasks = message.background_tasks === undefined ? before : message.background_tasks > 0 ? message.background_tasks : undefined;
   const plan = message.plan === undefined ? planBefore : message.plan ?? undefined;
   const context = message.context === undefined ? contextBefore : message.context ?? undefined;
-  return { ...pane, agent_status: message.agent_status, ...(message.finish_id === undefined ? {} : { finish_id: message.finish_id }), ...(tasks === undefined ? {} : { background_tasks: tasks }), ...(message.background_wait ? { background_wait: true } : {}), ...(plan === undefined ? {} : { plan }), ...(context === undefined ? {} : { context }) };
+  const started = message.agent_status === "working" && p.agent_status !== "working";
+  const sample = started && processing === false ? undefined : processing;
+  return { ...pane, agent_status: message.agent_status, ...(sample === undefined ? {} : { copilot_processing: sample }), ...(message.finish_id === undefined ? {} : { finish_id: message.finish_id }), ...(tasks === undefined ? {} : { background_tasks: tasks }), ...(message.background_wait ? { background_wait: true } : {}), ...(plan === undefined ? {} : { plan }), ...(context === undefined ? {} : { context }) };
 }
 
 function snapshotAfterStatus(snapshot: SessionSnapshot, message: Extract<ServerMessage, { type: "pane-status" }>): SessionSnapshot {
@@ -2458,6 +2931,31 @@ function snapshotAfterStatus(snapshot: SessionSnapshot, message: Extract<ServerM
     const { finish_id: _finish, ...rest } = pane;
     return rest;
   }) };
+}
+
+/**
+ * Why adding another PC of the account failed (pairAccountPc). Once the request was shown there, the PC closing it at its
+ * deadline (`timeout`, server/relay/session.ts) is nobody answering, kept apart from a member's Deny: a page remembers a
+ * Deny, never an unanswered request.
+ */
+export function accountPcFailure(error: unknown, { shown, aborted }: { shown: boolean; aborted: boolean }): AccountPcError {
+  if (aborted) return new AccountPcError("cancelled", "Cancelled. Nothing was added.", { cause: error });
+  if (error instanceof RelayPcOutdated) return new AccountPcError("outdated", error.message, { cause: error });
+  if (shown) {
+    for (let at: unknown = error; at instanceof Error; at = at.cause) {
+      if (at instanceof MuxProtocolError && at.code === "timeout") return new AccountPcError("unanswered", "Nobody approved that PC in time. Nothing was added.", { cause: error });
+    }
+    return new AccountPcError("declined", "That PC was not approved. Nothing was added.", { cause: error });
+  }
+  // most often a PC of the account that no device of the account was paired at: nobody there may approve another PC
+  // (server/relay/session.ts accountJoin), however often it is asked
+  if (error instanceof RelayPcRefused) return new AccountPcError("refused", "That PC did not take the request. Only a device of your account that is paired with that PC can let another PC in there.", { cause: error });
+  return new AccountPcError("offline", `That PC could not be reached through the relay: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+}
+
+/** A PC that admitted this one only to watch says so, so no device here is offered writes that PC refuses. */
+function viewOnlyFrom(machine: Machine, tunnel: RelayPcTunnel): void {
+  if (tunnel.role === "watch") machine.view_only = true; else delete machine.view_only;
 }
 
 function pcServerId(machine: Machine): string | undefined {

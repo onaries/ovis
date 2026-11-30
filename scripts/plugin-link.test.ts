@@ -4,14 +4,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { FakeAccountService } from "../shared/account-service-fake.ts";
+import { accountOsOfPlatform } from "../shared/account-asker.ts";
+import { generateKeyPair, importPublicKey } from "../shared/relay-e2ee.ts";
+import { deriveServerId } from "../shared/relay-server-proof.ts";
 import { encodeOffer } from "../shared/relay-offer.ts";
+import { DEFAULT_ACCOUNT_SERVICE } from "../shared/web-policy.ts";
 import { loadRelayIdentity } from "../server/relay/identity.ts";
 import { updateStateDir } from "../server/update-state.ts";
 import { mergeEnvLayers } from "../server/legacy-env.ts";
-import { approveWaiting, link, linkSettings, type WaitingDevice } from "./plugin-link.ts";
+import { approveJoins, approveWaiting, link, linkSettings, type JoinOutcome, type OwnJoin, type WaitingDevice } from "./plugin-link.ts";
 import { COMMAND_ALIASES } from "./plugin-runtime.ts";
 
 const ORIGIN = "http://127.0.0.1:7317";
+const CLOSING = "The sign-in was only for this and ends with it; nothing of it is kept on this PC.\nCheck: ovis status      Undo: ovis logout\n";
+const FIRST_JOIN_HINT = "If your phone asks for six digits when you open old-desktop, run ovis approve on this PC and type them.\n";
+/** How `ovis add` ends at a terminal once this PC is added, with Enter typed at its first question */
+const ADDED_HERE = "Added. Open old-desktop from My PCs on your phone. If the phone shows six digits, type them here (Enter to finish without): ";
+const FINISHED = `${ADDED_HERE}Finished without letting a device in. ${FIRST_JOIN_HINT}${CLOSING}`;
 const SERVICE = "https://account.test";
 const RELAY = "wss://relay.test";
 
@@ -134,7 +143,8 @@ describe("ovis link, on the PC itself", () => {
       if (path === "/api/relay" && request.method === "GET") return Response.json({ phase: "online", blocked: null });
       if (path === "/api/relay/code") {
         const code = codes[minted++]!;
-        return Response.json({ code, expires_at: new Date(time.now() + 600_000).toISOString(), server_id: pc.server_id });
+        // the second as a PC on its own relay answers, naming the app that looks its codes up there
+        return Response.json({ code, expires_at: new Date(time.now() + 600_000).toISOString(), server_id: pc.server_id, ...minted === 2 ? { app: "https://app.example.test" } : {} });
       }
       if (path === "/api/relay/offer") {
         // the page asks for the offer after the code, never beside it: the code starts a new pairing
@@ -151,6 +161,8 @@ describe("ovis link, on the PC itself", () => {
     const text = out.join("");
     expect(text).toContain("ABCD-EFGH-JK");
     expect(text).toContain("MNPQ-RSTV-WX");
+    expect(text).toContain("On the other device, open app.ovis.sh, choose Pair with a code");
+    expect(text).toContain("On the other device, open app.example.test, choose Pair with a code");
     expect(text).toContain(pc.server_id.match(/.{4}/g)!.join(" "));
     expectQrCode(text);
     expect(time.waits).toEqual([600_000]);
@@ -236,7 +248,9 @@ describe("ovis link, on the PC itself", () => {
     const out: string[] = [];
     expect(await link(["--code"], { origin: ORIGIN, headers: {}, fetch: local.fetch, out: (text) => out.push(text), signal: stop.signal, lines: answers(), accountService: SERVICE })).toBe(0);
     const text = out.join("");
-    expect(text).toContain("No code to type");
+    // the reason the PC gave, without the route it was asked on
+    expect(text).toContain("No code to type this time (internal error (x)).");
+    expect(text).not.toContain("/api/relay/code");
     expectQrCode(text);
     expect(text).toContain(pc.server_id.match(/.{4}/g)!.join(" "));
     expect(cancelled).toBe(1);
@@ -277,7 +291,7 @@ describe("ovis link, on the PC itself", () => {
     }
   });
 
-  async function linkToAccount(options: { args?: string[]; prepare?: (service: FakeAccountService) => void; approve: (service: FakeAccountService, code: string) => void; enforcing?: boolean }) {
+  async function linkToAccount(options: { args?: string[]; prepare?: (service: FakeAccountService) => void; approve: (service: FakeAccountService, code: string) => void; enforcing?: boolean; service?: string; openBrowser?: (url: string) => boolean }) {
     const pc = identity();
     const time = clock();
     const service = new FakeAccountService(time.now);
@@ -307,7 +321,8 @@ describe("ovis link, on the PC itself", () => {
     const keys = keyboard();
     const code = await link([...options.args ?? [], "--approve"], {
       origin: ORIGIN, headers: {}, fetch: local.fetch, now: time.now, wait: time.wait, signal: new AbortController().signal,
-      accountService: SERVICE, serviceFetch: (input, init) => service.fetch(new Request(input, init)), lines: keys.lines, terminal: true, discard: keys.discard,
+      accountService: options.service ?? SERVICE, serviceFetch: (input, init) => service.fetch(new Request(input, init)), lines: keys.lines, terminal: true, discard: keys.discard,
+      ...options.openBrowser === undefined ? {} : { openBrowser: options.openBrowser },
       out: (text) => {
         out.push(text);
         const shown = /code:? ([A-Z0-9-]{4,16})\b/.exec(text);
@@ -388,6 +403,41 @@ describe("ovis link, on the PC itself", () => {
     expect(polls()).toBe(901);
   });
 
+  it("keeps waiting when run again after it stopped, though the earlier run's listing is not this sign-in's to renew", async () => {
+    const pc = identity();
+    const time = clock();
+    const service = new FakeAccountService(time.now);
+    let account: string | null = null;
+    let polls = 0;
+    // the look from which this PC is in the account: none in the first run
+    let joinsAt = Number.POSITIVE_INFINITY;
+    const local = localPc(async (request, path) => {
+      if (path === "/api/account/status") return Response.json({ account, unlinked: [], removals: [], adds: [], blocked: [] });
+      if (path === "/api/relay" && request.method === "GET") return Response.json({ phase: "online", blocked: null });
+      if (path === "/api/relay/link") return Response.json({ url: encodeOffer({ v: 1, server_id: pc.server_id, server_public_key: pc.public_key, relay: RELAY, name: "old-desktop" }, "https://app.ovis.sh") });
+      if (path === "/api/relay/pairings") { if (++polls >= joinsAt) account = "acct_1"; return Response.json({ pairings: [] }); }
+      return undefined;
+    });
+    const run = async () => {
+      const out: string[] = [];
+      const code = await link(["--approve"], {
+        origin: ORIGIN, headers: {}, fetch: local.fetch, now: time.now, wait: time.wait, signal: new AbortController().signal, lines: silent(), terminal: true, accountService: SERVICE,
+        serviceFetch: (input, init) => service.fetch(new Request(input, init)),
+        out: (text) => { out.push(text); const shown = /code:? ([A-Z0-9-]{4,16})\b/.exec(text); if (shown) service.approveDevice(shown[1]!, "acct_1"); },
+      });
+      return { code, text: out.join("") };
+    };
+    const first = await run();
+    expect([first.code, first.text.endsWith("Stopped waiting after 30 minutes. Run this again to keep waiting.\n")]).toEqual([1, true]);
+    // the listing the first run renewed last is more than nine minutes old: due for renewal, by another sign-in
+    joinsAt = polls + 3;
+    const { code, text } = await run();
+    expect(text).not.toContain("Could not link this PC");
+    expect(text).toContain("This PC stays listed, but an earlier run listed it, so your other devices may no longer show it as new.\n");
+    expect(code).toBe(0);
+    expect(service.pcs("acct_1").map((entry) => entry.server_id)).toEqual([pc.server_id]);
+  });
+
   it("never asks for a window that would outlive its 30 minutes, nor shows this PC as new past it: neither in the last ten", async () => {
     const { code, linkAt, writes, pc } = await waiting(() => ({ account: null }));
     expect(code).toBe(1);
@@ -447,7 +497,7 @@ describe("ovis link, on the PC itself", () => {
     const paths = calls.map((call) => call.path);
     const lost = paths.indexOf("/api/relay/pairings", paths.lastIndexOf("/api/relay/link") - 6);
     expect(paths.slice(lost, lost + 7)).toEqual(["/api/relay/pairings", ...Array(5).fill("/api/relay/link"), "/api/relay/pairings"]);
-    expect(out.at(-1)).toBe("This PC is in your account (acct_1): every device of your account can use it.\n");
+    expect(out.at(-1)).toBe("This PC is in your account (acct_1): every device of your account can use it.\n" + CLOSING);
   });
 
   it("stops when the server goes away too late in the run to ask for its window again", async () => {
@@ -461,7 +511,7 @@ describe("ovis link, on the PC itself", () => {
     let failed = 0;
     const { code, out, linkAt } = await waiting((_polls, elapsed) => ({ account: elapsed >= 25 * 60_000 ? "acct_1" : null }), (elapsed) => elapsed >= 25 * 60_000 && failed++ === 0);
     expect(code).toBe(0);
-    expect(out.at(-1)).toBe("This PC is in your account (acct_1): every device of your account can use it.\n");
+    expect(out.at(-1)).toBe("This PC is in your account (acct_1): every device of your account can use it.\n" + CLOSING);
     expect(out.join("")).not.toContain("too close to this run's 30 minutes");
     expect(Math.max(...linkAt)).toBe(20 * 60_000);
   });
@@ -477,7 +527,7 @@ describe("ovis link, on the PC itself", () => {
     expect(code).toBe(0);
     expect(polls()).toBe(8);
     expect(out.filter((text) => text.includes("Bringing in"))).toEqual(["Added. Bringing in your account's other devices…\n"]);
-    expect(out.at(-1)).toBe("This PC is in your account (acct_1): every device of your account can use it.\n");
+    expect(out.at(-1)).toBe("This PC is in your account (acct_1): every device of your account can use it.\n" + CLOSING);
   });
 
   it("stops after 30 minutes when the account's other devices never come in, without saying it is done", async () => {
@@ -536,6 +586,46 @@ describe("ovis link, on the PC itself", () => {
     expect(service.pcs("acct_1")).toHaveLength(1);
   });
 
+  it("opens the link page with its code filled in where this PC's desktop has a browser, and says which code to check", async () => {
+    const opened: string[] = [];
+    const { code, text } = await linkToAccount({
+      prepare: (service) => service.offerLinkPage(["github", "google"]),
+      approve: (service, shown) => service.approveOnLinkPage(shown, "acct_1", "google"),
+      openBrowser: (url) => { opened.push(url); return true; },
+    });
+    expect(code).toBe(0);
+    expect(opened).toHaveLength(1);
+    const page = new URL(opened[0]!);
+    expect(`${page.origin}${page.pathname}`).toBe(`${SERVICE}/link`);
+    expect(text).toContain(`  ${opened[0]}`);
+    // the code to type stays on the screen for a sign-in on another device; the QR code is the headless screen's
+    expect(text).not.toContain("Or scan this");
+  });
+
+  it("without a browser, shows the address and the code to type, with the QR code of the filled-in page", async () => {
+    const { code, text } = await linkToAccount({
+      prepare: (service) => service.offerLinkPage(["github", "google"]),
+      approve: (service, shown) => service.approveOnLinkPage(shown, "acct_1", "google"),
+      openBrowser: () => false,
+    });
+    expect(code).toBe(0);
+    expect(text).toContain(`1. On any device, open: ${SERVICE}/link`);
+    expectQrCode(text);
+  });
+
+  it("names the sign-ins of the link page only at the real account service: a test copy may ask for another", async () => {
+    for (const [service, named] of [[SERVICE, false], [DEFAULT_ACCOUNT_SERVICE, true]] as const) {
+      const { code, text } = await linkToAccount({
+        service,
+        prepare: (fake) => fake.offerLinkPage(["github", "google"]),
+        approve: (fake, shown) => fake.approveOnLinkPage(shown, "acct_1", "google"),
+      });
+      expect(code).toBe(0);
+      expect(text).toContain(`${service}/link`);
+      expect([text.includes("GitHub"), text.includes("Google")]).toEqual([named, named]);
+    }
+  });
+
   it("uses GitHub's device page when the link page refuses with 429", async () => {
     const { code, text } = await linkToAccount({
       prepare: (service) => {
@@ -570,6 +660,108 @@ describe("ovis link, on the PC itself", () => {
     });
     expect(code).toBe(0);
     expect(text).toContain("https://www.google.com/device");
+  });
+
+  it("with --account naming another account than the one this PC is in, fails and names the way out, never switching it", async () => {
+    const account = "acct_0123456789abcdef";
+    const local = localPc((_request, path) => path === "/api/account/status" ? Response.json({ account, unlinked: [], removals: [], adds: [], blocked: [] }) : undefined);
+    const run = async (args: string[]) => {
+      const out: string[] = [];
+      const code = await link(args, { origin: ORIGIN, headers: {}, fetch: local.fetch, out: (text) => out.push(text), signal: new AbortController().signal, lines: answers(), accountService: SERVICE, terminal: false, isTty: false });
+      return { code, text: out.join("") };
+    };
+    for (const other of ["acct_2", "acct_0123456789abcdeX", "acct_0123456789ab_"]) {
+      const refused = await run(["--account", other]);
+      expect([other, refused.code]).toEqual([other, 1]);
+      // the short form, as ovis status shows it, never the whole id
+      expect(refused.text).toBe("This PC is in another Ovis account (acct_0123456). Run ovis logout to take it out of that one first, then run ovis add again.\n");
+    }
+    // the account it is in, by all of its id or its start as ovis status shows it: done, as before
+    for (const same of [account, account.slice(0, 12)]) expect(await run(["--account", same])).toEqual({ code: 0, text: "This PC is already in an Ovis account (acct_0123456).\n" });
+    expect(local.calls.map((call) => call.path).every((path) => path === "/api/account/status")).toBe(true);
+  });
+
+  describe("on a PC in its account that the account's move left with no key of its own in the list", () => {
+    const LIST = "a".repeat(64);
+    const until = "2026-11-06T12:10:00Z";
+    /**
+     * `after`: what the PC's status says once its add said added: `keyed` (its key is in), `kept` (it still says it
+     * needs keys; it never does once its key is in), `left` (it left its account meanwhile: no account, no list)
+     */
+    const run = async (states: readonly Record<string, unknown>[], start: Response = Response.json({ state: "waiting", run: "r1", account: "acct_1", list: LIST, until }), after: "keyed" | "kept" | "left" = "keyed") => {
+      const time = clock();
+      const calls: { call: string; body: unknown }[] = [];
+      const left = [...states];
+      let keyed = false;
+      const local = localPc(async (request, path) => {
+        if (path === "/api/account/status" && keyed && after === "left") return Response.json({ account: null, enrolling: false, unlinked: [], removals: [], adds: [], blocked: [] });
+        if (path === "/api/account/status") return Response.json({ account: "acct_1", enrolling: false, unlinked: [], removals: [], adds: [], blocked: [], list: { pinned_list: LIST, standing: "in", reason: keyed ? null : "no key of its own", ...(keyed ? {} : { needs_keys: true }) } });
+        if (path === "/api/relay/link/close") return Response.json({ ok: true });
+        if (!path.startsWith("/api/account/list/add")) return undefined;
+        calls.push({ call: `${request.method} ${path}`, body: request.method === "GET" ? new URL(request.url).search : await request.json() });
+        if (request.method === "POST" && path === "/api/account/list/add") return start;
+        if (path === "/api/account/list/add/cancel") return Response.json({ state: "ended", run: "r1", account: "acct_1", why: "cancelled" });
+        const next = left.shift() ?? { state: "waiting", run: "r1", account: "acct_1", list: LIST, until };
+        if (next.state === "added" && after !== "kept") keyed = true;
+        return Response.json(next);
+      });
+      const out: string[] = [];
+      const code = await link([], { origin: ORIGIN, headers: {}, fetch: local.fetch, now: time.now, wait: async (ms, signal) => { time.pass(ms); await time.wait(ms, signal); },
+        signal: new AbortController().signal, accountService: SERVICE, lines: answers(), terminal: false, isTty: false, out: (text) => out.push(text),
+        serviceFetch: async () => { throw new Error("a PC in its account signs in to nothing for its keys"); } });
+      return { code, text: out.join(""), calls };
+    };
+
+    it("goes on to the add by the account's list, and is done once the device whose number was confirmed gave it its keys", async () => {
+      const { code, text, calls } = await run([
+        { state: "number", run: "r1", account: "acct_1", list: LIST, digits: "123456", until },
+        { state: "confirmed", run: "r1", account: "acct_1", list: LIST, until },
+        { state: "added", run: "r1", account: "acct_1", list: LIST },
+      ]);
+      expect(code).toBe(0);
+      expect(text).toContain("This PC is in your Ovis account (acct_1) and follows its signed list, but holds no key of its own in it yet: it came in as your account moved, so it lets your account's devices in and lets nobody new in itself.\n");
+      expect(text).toContain("This PC shows 123 456. If the device that adds it shows the same number, run ovis add --confirm 123456 on this PC within 2 minutes");
+      expect(text).toContain("Done: this PC holds its own keys in your account's list now, so a device that asks to join can be approved here too (ovis approve).\n");
+      expect(text).not.toContain("already in an Ovis account");
+      expect(calls[0]).toEqual({ call: "POST /api/account/list/add", body: { account: "acct_1" } });
+      expect(calls.slice(1).every((call) => call.call === "GET /api/account/list/add" && call.body === "?run=r1")).toBe(true);
+    });
+
+    it("says it still has no key of its own when nobody compared a number in time, and takes nothing off the account", async () => {
+      const { code, text, calls } = await run([]);
+      expect(code).toBe(1);
+      expect(text).toContain("No device of your account compared a number with this PC within 10 minutes, so it still holds no key of its own in your account's list. Run ovis add again");
+      expect(text).not.toMatch(/Added|taken off|Done/);
+      expect(calls.at(-1)?.call).toBe("POST /api/account/list/add/cancel");
+    });
+
+    it("says Done only once this PC no longer says it needs keys, whatever its add answered", async () => {
+      const { code, text } = await run([
+        { state: "number", run: "r1", account: "acct_1", list: LIST, digits: "123456", until },
+        { state: "confirmed", run: "r1", account: "acct_1", list: LIST, until },
+        { state: "added", run: "r1", account: "acct_1", list: LIST },
+      ], undefined, "kept");
+      expect(code).toBe(1);
+      expect(text).not.toContain("Done:");
+      expect(text).toContain("this PC still holds no key of its own in your account's list");
+    });
+
+    it("never says Done for a PC that left its account meanwhile: its status names no account and no list", async () => {
+      const { code, text } = await run([
+        { state: "number", run: "r1", account: "acct_1", list: LIST, digits: "123456", until },
+        { state: "confirmed", run: "r1", account: "acct_1", list: LIST, until },
+        { state: "added", run: "r1", account: "acct_1", list: LIST },
+      ], undefined, "left");
+      expect(code).toBe(1);
+      expect(text).not.toContain("Done:");
+      expect(text).toContain("This PC is no longer in Ovis account acct_1, so it holds no key of its own in that account's list.");
+    });
+
+    it("says why where this PC takes no keys by the list, and that it is still in its account", async () => {
+      const { code, text } = await run([], Response.json({ error: { code: "account_mismatch", message: "This PC was set up for another account. Sign in to that one, or add this PC again." } }, { status: 409 }));
+      expect(code).toBe(1);
+      expect(text).toContain("Could not give this PC its keys: This PC was set up for another account. Sign in to that one, or add this PC again. This PC is still in your account, and holds no key of its own in its list yet. Run ovis add again to finish.\n");
+    });
   });
 
   it("does not sign in when this PC is already in an account, or when the account service is off", async () => {
@@ -656,7 +848,7 @@ describe("ovis link, on the PC itself", () => {
    * `said` hears every line, to `type` a line at that very moment or to `answer` after the next wait (two seconds: the
    * time a person takes to compare the digits), and `decide` may fail the call that carries an answer.
    */
-  async function prompting(options: { pending: (polls: number, decisions: { id: string; decision: string }[]) => string[]; said: (text: string, type: (line: string) => void, answer: (line: string) => void) => void; terminal?: boolean; decide?: (attempt: number) => void; joined?: (decisions: { id: string; decision: string }[]) => boolean; refuse?: (waits: number) => boolean; called?: (path: string, type: (line: string) => void, polls: number) => void; lines?: AsyncIterator<string>; request?: (id: string) => { label?: string; digits?: string }; discard?: (() => boolean) | null; keys?: ReturnType<typeof keyboard> }) {
+  async function prompting(options: { pending: (polls: number, decisions: { id: string; decision: string }[]) => string[]; said: (text: string, type: (line: string) => void, answer: (line: string) => void) => void; terminal?: boolean; decide?: (attempt: number) => void; joined?: (decisions: { id: string; decision: string }[]) => boolean; refuse?: (waits: number) => boolean; called?: (path: string, type: (line: string) => void, polls: number) => void; lines?: AsyncIterator<string>; request?: (id: string) => { label?: string; digits?: string; local_only?: true }; discard?: (() => boolean) | null; keys?: ReturnType<typeof keyboard> }) {
     const pc = identity();
     const time = clock();
     const service = new FakeAccountService(time.now);
@@ -842,6 +1034,31 @@ describe("ovis link, on the PC itself", () => {
       expect(out).not.toContain(NOT_AN_ANSWER);
     }
   }, 30_000);
+
+  it("asks about a device that adds this PC from its own add screen as that device shows it: the number is typed there, or compared", async () => {
+    // the device that adds this PC (AddPcSheet, "Add this PC") shows an input for this PC's number, not digits of its own
+    const ADDING = "Phone p1 wants to add this PC to your account. Type 111 222 on that device, or check that it shows the same number, then type 222 here to approve, or press Enter to decline: ";
+    const { code, out, decisions } = await prompting({
+      pending: (_polls, decisions) => decisions.length > 0 ? [] : ["p1"],
+      request: () => ({ local_only: true }),
+      said: (said, _type, answer) => { if (said.includes("Phone p1 wants")) answer("222"); },
+      joined: (decisions) => decisions.length > 0,
+    });
+    expect(code).toBe(0);
+    expect(out.filter((said) => said.includes("Enter to decline"))).toEqual([ADDING]);
+    expect(decisions).toEqual([{ id: "p1", decision: "approve" }]);
+  });
+
+  it("asks for all six digits of such a device as of any other, when another request ends in the same three", async () => {
+    const shown: string[] = [];
+    await prompting({
+      pending: (_polls, decisions) => decisions.length > 0 ? [] : ["p1", "p2"],
+      request: (id) => ({ digits: id === "p1" ? "111456" : "222456", local_only: true }),
+      said: (said, _type, answer) => { if (said.includes("Enter to decline")) { shown.push(said); answer(""); } },
+      joined: (decisions) => decisions.length > 1,
+    });
+    expect(shown[0]).toBe("Phone p1 wants to add this PC to your account. Type 111 456 on that device, or check that it shows the same number. Another request's digits end in 456 too, so type all six (111456) here to approve, or press Enter to decline: ");
+  });
 
   it("approves with the digits as an input method types them: full-width digits and its wide space are the same digits", async () => {
     for (const line of ["２２２", "１１１２２２", "１１１　２２２", "１１１ ２２２", "2２2", "　222　"]) {
@@ -1522,6 +1739,840 @@ describe("ovis link, on the PC itself", () => {
     expect(out.join("")).not.toContain("dropped out of your account's list");
   });
 
+  /**
+   * `ovis add` at a PC that takes the account's one-press admission (POST /api/account/one-press). It binds as
+   * server/account/one-press.ts does once the account service holds an admission of its listing by the account named.
+   * A device of the account presses Add on this PC's card (`pressAfter`: right after that ask was answered), which is its
+   * own fresh sign-in admitting the PC (src/components/UnconfirmedPcNotices.tsx). `stopAt`: Ctrl+C as that ask comes.
+   */
+  async function pressing(options: {
+    pressAfter?: number; stopAt?: number;
+    args?: string[]; terminal?: boolean; isTty?: boolean; settings?: Record<string, string | undefined>;
+    /** what the person types at "Is this your account?" (yes by default); false: nothing */
+    confirm?: string | false;
+    /** Ctrl+C once this PC is in an account: as the ask that bound it answers, or as the relay is waited for after it */
+    stopWhenBound?: "take" | "relay";
+    /** Ctrl+C as this PC is named for its listing's account, before the wait set up anything */
+    stopWhenNamed?: boolean;
+    /** a device of the account chooses No on the card right after that ask: its own fresh sign-in removes the listing */
+    noAfter?: number;
+    answer?: (asks: number, state: { account: string | null }) => Response | undefined;
+    prepare?: (service: FakeAccountService, pc: ReturnType<typeof identity>, time: ReturnType<typeof clock>) => Promise<void> | void;
+    relay?: () => string;
+    /** the joins waiting on this PC's own window at its Nth read (GET /api/relay/joins); none by default */
+    joins?: (reads: number) => OwnJoin[] | Response;
+    /** this PC's answer to the Nth six digits typed for a join (POST /api/relay/join); it lets the device in by default */
+    join?: (typed: { id: string; digits: string }, count: number) => Response | undefined;
+    /** this PC's devices at its Nth read (GET /api/devices); not answered by default */
+    devices?: (reads: number) => unknown[];
+    /**
+     * each text the command writes once this PC is added; `answer` types a line `after` ms (2 s by default: once it
+     * could be read). By default Enter is typed at the first question
+     */
+    watch?: (said: string, answer: (line: string, after?: number) => void, stop: () => void) => void;
+    /** this PC's answers on its add by the account's signed list (/api/account/list/add…); no such route by default */
+    list?: (call: { readonly action: "start" | "state" | "confirm" | "cancel"; readonly body: Record<string, unknown>; readonly count: number }) => Response | undefined;
+    /** each text the command writes, before this PC is added too; `type` types a line `after` ms later (2 s by default) */
+    said?: (text: string, type: (line: string, after?: number) => void) => void;
+    /** this PC's answer to a reset of its relay identity (POST /api/relay/reset-identity); no such route by default */
+    reset?: () => Response;
+    /** Ctrl+C once the command said the number was confirmed */
+    stopAfterConfirm?: boolean;
+  } = {}) {
+    const pc = identity();
+    const time = clock();
+    const service = new FakeAccountService(time.now);
+    service.opensAll = true;
+      await options.prepare?.(service, pc, time);
+    const stop = new AbortController();
+    const state = { account: null as string | null };
+    const askedAt: number[] = [];
+    const pressed: unknown[] = [];
+    const named: unknown[] = [];
+    const typed: { id: string; digits: string }[] = [];
+    let joinReads = 0;
+    let deviceReads = 0;
+    let resets = 0;
+    const resetBodies: unknown[] = [];
+    const listCalls: { action: string; body: Record<string, unknown> }[] = [];
+    let added = false;
+    let signedOutBeforeAdded: boolean | undefined;
+    let token = "";
+    const pressAdd = async (): Promise<void> => {
+      const own = service.issueToken("acct_1");
+      const admitted = await service.fetch(new Request(`${SERVICE}/v1/pcs/${pc.server_id}/admit`, { method: "POST", headers: { authorization: `Bearer ${own}`, "content-type": "application/json" }, body: "{}" }));
+      expect(admitted.ok).toBe(true);
+    };
+    const refuse = (code: string, message: string, status: number) => Response.json({ error: { code, message } }, { status });
+    const local = localPc(async (request, path) => {
+      if (path === "/api/account/status") return Response.json({ account: state.account, enrolling: false, unlinked: [], removals: [], adds: [], blocked: [] });
+      if (path === "/api/relay" && request.method === "GET") {
+        if (options.stopWhenBound === "relay" && state.account !== null) stop.abort();
+        return Response.json({ phase: options.relay?.() ?? (state.account === null ? "connecting" : "online"), blocked: null });
+      }
+      if (path === "/api/account/relay-account") {
+        named.push((await request.json() as { account?: unknown }).account);
+        if (options.stopWhenNamed === true) stop.abort();
+        return new Response(null, { status: 204 });
+      }
+      if (path === "/api/relay/link") return Response.json({ url: encodeOffer({ v: 1, server_id: pc.server_id, server_public_key: pc.public_key, relay: RELAY, name: "old-desktop" }, "https://app.ovis.sh") });
+      if (path === "/api/relay/link/close") return Response.json({ ok: true });
+      if (path === "/api/relay/joins") {
+        const listed = options.joins?.(++joinReads) ?? [];
+        return listed instanceof Response ? listed : Response.json({ joins: listed });
+      }
+      if (path === "/api/relay/join") {
+        const body = await request.json() as { id: string; digits: string };
+        typed.push(body);
+        return options.join?.(body, typed.length) ?? Response.json({ ok: true });
+      }
+      if (path === "/api/devices" && options.devices !== undefined) return Response.json({ devices: options.devices(++deviceReads) });
+      if (path.startsWith("/api/account/list/add") && options.list !== undefined) {
+        const action = request.method === "GET" ? "state" : path.endsWith("/confirm") ? "confirm" : path.endsWith("/cancel") ? "cancel" : "start";
+        // a poll names its run in the query, every other call in its body
+        const body = request.method === "GET" ? Object.fromEntries(new URL(request.url).searchParams) : await request.json() as Record<string, unknown>;
+        listCalls.push({ action, body });
+        const answer = options.list({ action, body, count: listCalls.filter((call) => call.action === action).length });
+        if (answer !== undefined && answer.ok && (await answer.clone().json() as { state?: string }).state === "added") state.account = "acct_1";
+        return answer;
+      }
+      if (path === "/api/relay/reset-identity" && options.reset !== undefined) { resets++; resetBodies.push(await request.json()); return options.reset(); }
+      // which PC this is, as its health says it
+      if (path === "/api/health" && options.reset !== undefined) return Response.json({ ok: true, web_ui: { server_id: pc.server_id } });
+      if (path === "/api/account/one-press") {
+        const body = await request.json() as { account?: unknown };
+        if (typeof body.account !== "string") return refuse("invalid_account", "Name the account", 400);
+        askedAt.push(time.now());
+        pressed.push(body.account);
+        const asks = askedAt.length;
+        if (asks === options.stopAt) { stop.abort(); return refuse("no_admission", "The account service did not admit this PC in one press", 404); }
+        const answer = options.answer?.(asks, state) ?? (() => {
+          if (state.account !== null) return refuse("in_account", "This PC is already in an account", 409);
+          const listed = service.pcs(body.account as string).find((entry) => entry.server_id === pc.server_id);
+          if (listed?.admitted_at == null) return refuse("no_admission", "The account service did not admit this PC in one press", 404);
+          state.account = body.account as string;
+          return Response.json({ account: state.account });
+        })();
+        if (asks === options.pressAfter) await pressAdd();
+        if (options.stopWhenBound === "take" && state.account !== null) stop.abort();
+        if (asks === options.noAfter) {
+          const removed = await service.fetch(new Request(`${SERVICE}/v1/pcs/${pc.server_id}`, { method: "DELETE", headers: { authorization: `Bearer ${service.issueToken("acct_1")}` } }));
+          expect(removed.status).toBe(204);
+        }
+        return answer;
+      }
+      return undefined;
+    });
+    const out: string[] = [];
+    const keys = keyboard();
+    const code = await link(options.args ?? [], {
+      origin: ORIGIN, headers: {}, fetch: local.fetch, now: time.now, wait: time.wait, signal: stop.signal,
+      accountService: SERVICE, lines: keys.lines, discard: keys.discard, terminal: options.terminal ?? true, isTty: options.isTty ?? true,
+      ...linkSettings(options.settings ?? {}),
+      serviceFetch: async (input, init) => {
+        const request = new Request(input, init);
+        const answer = await service.fetch(request);
+        if (new URL(request.url).pathname === "/v1/token" && answer.ok) token = (await answer.clone().json() as { access_token: string }).access_token;
+        if (new URL(request.url).pathname === "/v1/signout") signedOutBeforeAdded ??= !added;
+        return answer;
+      },
+      out: (text) => {
+        out.push(text);
+        const shown = /code:? ([A-Z0-9-]{4,16})\b/.exec(text);
+        if (shown) service.approveDevice(shown[1]!, "acct_1");
+        // typed once the question could be read
+        if (text.includes("Is this your account? Type yes") && options.confirm !== false) { time.pass(2_000); keys.type(options.confirm ?? "yes"); }
+        options.said?.(text, (line, after = 2_000) => { setTimeout(() => { time.pass(after); keys.type(line); }, 0); });
+        if (options.stopAfterConfirm === true && text.includes("Confirmed. Press Add")) setTimeout(() => stop.abort(), 0);
+        if (text.startsWith("Added")) added = true;
+        if (added) {
+          const answer = (line: string, after = 2_000): void => { setTimeout(() => { time.pass(after); keys.type(line); }, 0); };
+          if (options.watch !== undefined) options.watch(text, answer, () => stop.abort());
+          else if (text.endsWith("type them here (Enter to finish without): ")) answer("");
+        }
+      },
+    });
+    const listed = () => service.pcs("acct_1").filter((entry) => entry.server_id === pc.server_id);
+    // the sign-in ends with the run, whatever ended it
+    const signedOut = (await service.fetch(new Request(`${SERVICE}/v1/session`, { headers: { authorization: `Bearer ${token}` } }))).status === 401;
+    return { code, text: out.join(""), askedAt, pressed, named, typed, service, pc, listed, signedOut, signedOutBeforeAdded, listCalls, resets: () => resets, resetBodies, paths: local.calls.map((call) => `${call.method} ${call.path}`) };
+  }
+
+  // the id first, with where to compare it; the PCs as what that account lists, which a decoy account can copy
+  const ASKED = [
+    "     Ovis account acct_1 (signed in with GitHub).",
+    "     Compare this ID with Settings → Manage account → Account ID in your",
+    "     Ovis app, or with ovis status on a PC you already use.",
+    "     That account lists no PCs yet.",
+    "     Is this your account? Type yes to add this PC to it: ",
+  ].join("\n");
+  // the step that says what to press comes once this PC said how its account adds it (POST /api/account/list/add)
+  const LISTED_AND_NAMED = "     This PC is listed in your account as old-desktop.\n     Asking your account how it adds this PC…\n\n2/2  Press Add on a device of your account\n     Open Ovis on your phone or another PC and press Add for old-desktop.\n";
+  const NO_TERMINAL = "Not run in a terminal, so nobody here can confirm the account that signs in. Run ovis add --account <your account id> (ovis status on a PC already in your account shows the id, and so does Manage account in Settings), or run ovis add in a terminal.\n";
+
+  it("without --qr, asks whether the account is yours, waits for Add on a device of that account, takes its admission here, and comes online", async () => {
+    const run = await pressing({ pressAfter: 2 });
+    expect(run.code).toBe(0);
+    // the account is named and confirmed before anything is listed in it
+    expect(run.text).toContain(ASKED);
+    expect(run.text).toContain(`${LISTED_AND_NAMED}     Waiting… (up to 10:00, Ctrl+C to stop)\n`);
+    expect(run.text.endsWith(FINISHED)).toBe(true);
+    // asked every six seconds, each time for the account that signed in, until the admission was there
+    expect(run.pressed).toEqual(["acct_1", "acct_1", "acct_1"]);
+    expect(run.askedAt.map((at) => at - run.askedAt[0]!)).toEqual([0, 6_000, 12_000]);
+    // nothing that lets its holder in is made or shown, and the window for digits approved here is closed
+    expect(run.paths.filter((path) => ["POST /api/relay/offer", "POST /api/relay/code", "GET /api/relay/pairings"].includes(path))).toEqual([]);
+    expect(run.paths).toContain("POST /api/relay/link/close");
+    expect(run.text).not.toContain("QR code");
+    // listed, named for its relay pass, and named again once added, which asks for the pass the account now gives
+    expect(run.named).toEqual(["acct_1", "acct_1"]);
+    expect(run.paths.lastIndexOf("POST /api/account/relay-account")).toBeGreaterThan(run.paths.lastIndexOf("POST /api/account/one-press"));
+    expect(run.listed().map((entry) => entry.listed_by_device)).toEqual([false]);
+    expect(run.signedOut).toBe(true);
+  });
+
+  describe("an account that keeps a signed list (POST /api/account/list/add)", () => {
+    const RUN = "0123456789abcdef";
+    const state = (body: Record<string, unknown>) => Response.json({ run: RUN, account: "acct_1", list: "ab".repeat(32), until: "2026-11-06T12:10:00.000Z", ...body });
+    const wrongNumber = () => Response.json({ error: { code: "wrong_number", message: "That is not the number this PC shows now" } }, { status: 409 });
+    const NUMBER = "This PC shows 482 913. Does the device that adds it show the same number? Type yes if it does, or press Enter if it does not: ";
+    /** this PC's add as its states go: waiting, the number until it is answered, confirmed, then added once Add was pressed */
+    const adding = (options: { added?: boolean; onConfirm?: (digits: unknown) => Record<string, unknown> | Response } = {}) => {
+      let confirmed = false;
+      let cancelled = false;
+      return ({ action, body, count }: { action: string; body: Record<string, unknown>; count: number }): Response => {
+        if (action === "start") return state({ state: "waiting" });
+        if (action === "cancel") { cancelled = true; return Response.json({ state: "ended", run: RUN, account: "acct_1", why: "cancelled" }); }
+        if (action === "confirm") {
+          const answer = options.onConfirm?.(body.digits) ?? { state: "confirmed" };
+          if (answer instanceof Response) return answer;
+          confirmed = answer.state === "confirmed";
+          return state(answer);
+        }
+        if (cancelled) return Response.json({ state: "ended", run: RUN, account: "acct_1", why: "cancelled" });
+        if (confirmed) return count >= 4 && options.added !== false ? Response.json({ state: "added", run: RUN, account: "acct_1", list: "ab".repeat(32) }) : state({ state: "confirmed" });
+        return state({ state: "number", digits: "482913" });
+      };
+    };
+
+    it("shows the number this PC and the adding device share, takes a typed yes for that number, and is added once Add is pressed", async () => {
+      const run = await pressing({ list: adding(), said: (text, type) => { if (text.endsWith(NUMBER)) type("yes"); } });
+      expect(run.code).toBe(0);
+      expect(run.text).toContain("Your account keeps a signed list of its devices: the device that adds this PC shows a number, and this PC shows it here. They must be the same before you press Add.\n");
+      expect(run.text).toContain(`${NUMBER}Confirmed. Press Add for old-desktop on that device now.\n`);
+      expect(run.text).toContain("Added. ");
+      // the yes carries the number it was typed under, and nothing asks for the account service's own admission
+      expect(run.listCalls.filter((call) => call.action === "confirm").map((call) => call.body)).toEqual([{ digits: "482913", run: RUN }]);
+      expect(run.listCalls[0]).toEqual({ action: "start", body: { account: "acct_1" } });
+      // every poll names the run this command started
+      expect(run.listCalls.filter((call) => call.action === "state").every((call) => call.body.run === RUN)).toBe(true);
+      expect(run.pressed).toEqual([]);
+      expect(run.named).toEqual(["acct_1", "acct_1"]);
+      expect(run.signedOut).toBe(true);
+    });
+
+    it("takes Enter at the number as a no: the add ends, and the PC is taken off the account's list", async () => {
+      const run = await pressing({ list: adding(), said: (text, type) => { if (text.endsWith(NUMBER)) type(""); } });
+      expect(run.code).toBe(1);
+      expect(run.listCalls.map((call) => call.action)).toContain("cancel");
+      expect(run.listCalls.map((call) => call.action)).not.toContain("confirm");
+      expect(run.text).toContain("Could not add this PC: the numbers were not the same, so nothing was added.");
+      expect(run.text).toContain("This PC was taken off your account's list; it is in no account.");
+      expect(run.listed()).toEqual([]);
+    });
+
+    it("takes nothing but yes or Enter, and no line typed before the number showed", async () => {
+      let typedAhead = false;
+      const lines = ["482913", "yes"];
+      const run = await pressing({ list: adding(), said: (text, type) => {
+        // typed before the number is there: the terminal's input is emptied as it shows
+        if (text.includes("Your account keeps a signed list") && !typedAhead) { typedAhead = true; type("yes", 0); }
+        if (text.endsWith(NUMBER)) type(lines.shift() ?? "yes");
+      } });
+      expect(run.code).toBe(0);
+      expect(run.text).toContain("That line answered nothing: type yes if that device shows the same number, or press Enter by itself if it does not. Answer again.\n");
+      expect(run.listCalls.filter((call) => call.action === "confirm")).toHaveLength(1);
+    });
+    it("says so when the number it was typed under is no longer the one this PC shows", async () => {
+      let asked = 0;
+      const run = await pressing({ list: adding({ onConfirm: () => ++asked === 1 ? wrongNumber() : { state: "confirmed" } }),
+        said: (text, type) => { if (text.endsWith(NUMBER)) type("yes"); } });
+      expect(run.code).toBe(0);
+      expect(run.text).toContain("That number is no longer the one this PC shows, so nothing was confirmed.\n");
+      expect(run.listCalls.filter((call) => call.action === "confirm")).toHaveLength(2);
+    });
+
+    it("where nobody can type, prints the number with the command that confirms it, and confirms nothing itself", async () => {
+      let reads = 0;
+      const run = await pressing({ args: ["--account", "acct_1"], terminal: false, isTty: false,
+        list: ({ action }) => action === "start" ? state({ state: "waiting" }) : ++reads < 3 ? state({ state: "number", digits: "482913" }) : ++reads < 6 ? state({ state: "confirmed" }) : Response.json({ state: "added", run: RUN, account: "acct_1", list: "ab".repeat(32) }) });
+      expect(run.code).toBe(0);
+      expect(run.text.split("This PC shows 482 913. If the device that adds it shows the same number, run ovis add --confirm 482913 on this PC within 2 minutes, then press Add on that device.").length).toBe(2);
+      expect(run.text).toContain("An agent adds a PC in one step with an invite: ovis join.");
+      expect(run.listCalls.map((call) => call.action)).not.toContain("confirm");
+    });
+
+    it("names the list's step, and never the one-press step, once this PC said the account keeps a list", async () => {
+      const run = await pressing({ list: adding(), said: (text, type) => { if (text.endsWith(NUMBER)) type("yes"); } });
+      expect(run.code).toBe(0);
+      expect(run.text).toContain([
+        "     This PC is listed in your account as old-desktop.",
+        "     Asking your account how it adds this PC…",
+        "",
+        "2/2  Compare a number with a device of your account",
+        "     Open Ovis on your phone or another PC and choose Add for old-desktop.",
+        "     Your account keeps a signed list of its devices: the device that adds this PC shows a number, and this PC shows it here. They must be the same before you press Add.",
+        "     Waiting… (up to 10:00, Ctrl+C to stop)",
+        "",
+      ].join("\n"));
+      expect(run.text).not.toContain("Press Add on a device of your account");
+      expect(run.text.split("Your account keeps a signed list").length).toBe(2);
+    });
+
+    it("waits while the account service does not say whether the account keeps a list, and binds nothing on its word meanwhile", async () => {
+      const run = await pressing({ pressAfter: 1, list: ({ action, count }) => action === "start" && count < 3 ? Response.json({ error: { code: "account_unavailable", message: "away" } }, { status: 503 }) : state({ state: "no_list" }) });
+      expect(run.code).toBe(0);
+      expect(run.text).toContain("The account service did not answer this PC just now. Still waiting…\n");
+      // what to press is said once this PC knows it, and once
+      expect(run.text.indexOf("2/2  Press Add on a device of your account")).toBeGreaterThan(run.text.indexOf("Still waiting…"));
+      expect(run.text.split("2/2  Press Add on a device of your account").length).toBe(2);
+      expect(run.text).not.toContain("Compare a number");
+      // only once the PC said the account keeps no list is the admission asked for
+      expect(run.paths.indexOf("POST /api/account/one-press", 2)).toBeGreaterThan(run.paths.lastIndexOf("POST /api/account/list/add"));
+      expect(run.listCalls.map((call) => call.action)).toEqual(["start", "start", "start"]);
+    });
+
+    it("gives its add up when it stops: a yes confirmed before joins nothing once the command is gone", async () => {
+      // the number is confirmed, and the command is stopped while it waits for Add on the device
+      const run = await pressing({ list: adding({ added: false }), said: (text, type) => { if (text.endsWith(NUMBER)) type("yes"); },
+        watch: () => undefined, stopAfterConfirm: true });
+      expect(run.code).toBe(1);
+      expect(run.listCalls.at(-1)).toEqual({ action: "cancel", body: { run: RUN } });
+    });
+
+    it("gives its add up also when its terminal fails after the number was confirmed", async () => {
+      const actions: string[] = [];
+      const answers = adding({ added: false });
+      let failed = false;
+      const ended = await pressing({ list: (call) => { actions.push(call.action); return answers(call); }, watch: () => undefined,
+        said: (text, type) => {
+          if (text.endsWith(NUMBER)) type("yes");
+          // the terminal the command writes to goes away as it says the number was confirmed
+          if (!failed && text.includes("Confirmed. Press Add")) { failed = true; throw new Error("The terminal is gone"); }
+        } }).then((run) => run.code, (error: unknown) => error);
+      expect(failed).toBe(true);
+      // the command ends, whichever way it reports that
+      expect(ended).not.toBe(0);
+      expect(actions.at(-1)).toBe("cancel");
+    });
+
+    it("reports nothing of an add that took its place on this PC", async () => {
+      const run = await pressing({ list: ({ action }) => action === "start" ? state({ state: "waiting" }) : Response.json({ state: "replaced" }) });
+      expect(run.code).toBe(1);
+      expect(run.text).toContain("Could not add this PC: another add was started on this PC meanwhile, which took this one's place.");
+      expect(run.text).not.toContain("Added");
+    });
+
+    it("ends with what this PC said when its add ended otherwise", async () => {
+      const run = await pressing({ list: ({ action }) => action === "start" ? state({ state: "waiting" }) : Response.json({ state: "ended", run: RUN, account: "acct_1", why: "attempts" }) });
+      expect(run.code).toBe(1);
+      expect(run.text).toContain("Could not add this PC: this PC showed three numbers in this run and none was confirmed.");
+    });
+
+    describe("ovis add --confirm <number>", () => {
+      const confirming = async (args: string[], answer?: (digits: unknown) => Response) => {
+        const sent: unknown[] = [];
+        const local = localPc(async (request, path) => {
+          if (path !== "/api/account/list/add/confirm" || answer === undefined) return undefined;
+          const { digits } = await request.json() as { digits?: unknown };
+          sent.push(digits);
+          return answer(digits);
+        });
+        const out: string[] = [];
+        const code = await link(args, { origin: ORIGIN, headers: {}, fetch: local.fetch, signal: new AbortController().signal, accountService: SERVICE, lines: keyboard().lines, out: (text) => { out.push(text); } });
+        return { code, text: out.join(""), sent, paths: local.calls.map((call) => `${call.method} ${call.path}`) };
+      };
+
+      it("confirms the number it carries, and nothing else is asked of this PC or the account service", async () => {
+        const run = await confirming(["--confirm", "482 913"], () => state({ state: "confirmed" }));
+        expect(run.code).toBe(0);
+        expect(run.sent).toEqual(["482913"]);
+        expect(run.paths).toEqual(["POST /api/account/list/add/confirm"]);
+        expect(run.text).toBe("Confirmed: this PC and that device show 482 913. Press Add for this PC on that device now; the ovis add that showed the number finishes when it is added.\n");
+      });
+
+      it("says so when that is not the number this PC shows now, which this PC then shows no more", async () => {
+        const run = await confirming(["--confirm=111111"], () => wrongNumber());
+        expect(run.code).toBe(1);
+        expect(run.text).toContain("111 111 is not the number this PC shows now, so nothing was confirmed, and that number is no longer shown");
+      });
+
+      it("says so when the add it would confirm has ended", async () => {
+        const run = await confirming(["--confirm=482913"], () => Response.json({ state: "ended", run: RUN, account: "acct_1", why: "timeout" }));
+        expect(run.code).toBe(1);
+        expect(run.text).toBe("The add this PC was running has ended (timeout), so nothing was confirmed. Run ovis add again.\n");
+      });
+
+      it("takes six digits only, and says so where this PC shows no number", async () => {
+        for (const given of ["yes", "48291", ""]) {
+          const run = await confirming(["--confirm", given], () => state({ state: "confirmed" }));
+          expect([run.code, run.sent]).toEqual([1, []]);
+        }
+        const none = await confirming(["--confirm", "482913"]);
+        expect(none.code).toBe(1);
+        expect(none.text).toBe("The Ovis on this PC shows no number to confirm. Run ovis add first.\n");
+      });
+    });
+
+    describe("a PC the account's list removed", () => {
+      const REMOVED = Response.json({ error: { code: "list_removed", message: "This PC was removed from this Ovis account." } }, { status: 409 });
+      const QUESTION = "This PC was removed from this Ovis account. It can come back only as a new PC: its relay identity is reset, so every device that opens it through the Ovis relay is let in again. Add it again as a new PC? Type yes: ";
+      const removedOnce = (inner: ReturnType<typeof adding>) => {
+        let reset = false;
+        return { reset: () => { reset = true; return Response.json({ phase: "connecting", blocked: null }); },
+          list: (call: { action: "start" | "state" | "confirm" | "cancel"; body: Record<string, unknown>; count: number }) => call.action === "start" && !reset ? REMOVED.clone() : inner(call) };
+      };
+
+      it("is added again as a new PC in one step a person confirms: its relay identity is reset, it is listed again, and the number follows", async () => {
+        const run = await pressing({ ...removedOnce(adding()), said: (text, type) => { if (text.endsWith(QUESTION) || text.endsWith(NUMBER)) type("yes"); } });
+        expect(run.code).toBe(0);
+        expect(run.resets()).toBe(1);
+        // the reset names the identity and the account the question was about
+        expect(run.resetBodies).toEqual([{ removed: { account: "acct_1", server_id: run.pc.server_id } }]);
+        expect(run.text).toContain("This PC has a new relay identity, and is listed in your account again.\n");
+        // reset before it is listed again, and only then is the add started anew
+        const reset = run.paths.indexOf("POST /api/relay/reset-identity");
+        expect(run.paths.indexOf("POST /api/relay/link", reset)).toBeGreaterThan(reset);
+        expect(run.paths.lastIndexOf("POST /api/account/list/add")).toBeGreaterThan(reset);
+      });
+
+      it("resets nothing when this PC is no longer the one the question was about", async () => {
+        const stale = { ...removedOnce(adding()), reset: () => Response.json({ error: { code: "identity_changed", message: "no longer that one" } }, { status: 409 }) };
+        const run = await pressing({ ...stale, said: (text, type) => { if (text.endsWith(QUESTION)) type("yes"); } });
+        expect(run.code).toBe(1);
+        expect(run.text).toContain("This PC is no longer the one that question was about (it was reset already), so nothing was reset.");
+      });
+
+      it("is not added again without that yes, and its relay identity stays", async () => {
+        const run = await pressing({ ...removedOnce(adding()), said: (text, type) => { if (text.endsWith(QUESTION)) type(""); } });
+        expect(run.code).toBe(1);
+        expect(run.resets()).toBe(0);
+        expect(run.text).toContain("This PC was removed from this Ovis account, and was not added again.");
+      });
+
+      it("is never added again where nobody can type", async () => {
+        const run = await pressing({ ...removedOnce(adding()), args: ["--account", "acct_1"], terminal: false, isTty: false });
+        expect(run.code).toBe(1);
+        expect(run.resets()).toBe(0);
+        expect(run.text).toContain("It can come back only as a new PC, which a person at this PC confirms: run ovis add in a terminal on it.");
+      });
+    });
+  });
+
+  it("lists this PC with the system it runs, which the card on a device of the account shows while it asks", async () => {
+    let fake: FakeAccountService | undefined;
+    const seen: unknown[] = [];
+    const run = await pressing({
+      pressAfter: 1,
+      prepare: (service) => { fake = service; },
+      answer: (asks) => { if (asks === 1) seen.push(...fake!.pcs("acct_1").map((entry) => entry.asking?.os)); return undefined; },
+    });
+    expect(run.code).toBe(0);
+    expect(seen).toEqual([accountOsOfPlatform(process.platform)]);
+  });
+
+  it("lists nothing, and asks this PC nothing, unless yes is typed at the account it names", async () => {
+    for (const answer of ["y", "", "no", "yes please"]) {
+      const run = await pressing({ confirm: answer });
+      expect([answer, run.code]).toEqual([answer, 1]);
+      expect(run.text.endsWith("This PC was not listed in that account. Run ovis add again and sign in with your own account.\n")).toBe(true);
+      expect(run.listed()).toEqual([]);
+      expect(run.pressed).toEqual([]);
+      expect(run.paths).not.toContain("POST /api/account/relay-account");
+      expect(run.signedOut).toBe(true);
+    }
+    // the account's own PCs are named in the question, and yes may be typed in any case, full-width too
+    const named = await pressing({ confirm: "ＹＥＳ", pressAfter: 1, prepare: async (service) => {
+      const other = generateKeyPair().publicKey;
+      const put = await service.fetch(new Request(`${SERVICE}/v1/pcs/${deriveServerId(other)}`, { method: "PUT", headers: { authorization: `Bearer ${service.issueToken("acct_1")}`, "content-type": "application/json" },
+        body: JSON.stringify({ label: "Desk", public_key: Buffer.from(other).toString("hex"), relay: RELAY }) }));
+      expect(put.ok).toBe(true);
+    } });
+    expect(named.code).toBe(0);
+    expect(named.text).toContain(`     Ovis app, or with ovis status on a PC you already use.\n     That account lists:\n       - Desk (added ${new Date(Date.parse("2026-11-06T12:00:00Z")).toISOString().slice(0, 10)})\n     Is this your account?`);
+    // every line of the question fits 80 columns
+    const question = named.text.slice(named.text.indexOf("     Ovis account acct_1"), named.text.indexOf("Type yes to add this PC to it: ") + 31);
+    expect(question.split("\n").every((line) => line.length <= 80)).toBe(true);
+  });
+
+  it("refuses before the sign-in where it is not run in a terminal and no --account names the account, in one plain line", async () => {
+    for (const [terminal, isTty] of [[false, false], [true, false], [false, true]] as const) {
+      const run = await pressing({ terminal, isTty });
+      expect([terminal, isTty, run.code]).toEqual([terminal, isTty, 1]);
+      expect(run.text).toBe(NO_TERMINAL);
+      expect(run.paths).toEqual(["GET /api/account/status", "POST /api/account/one-press"]);
+      expect(run.service.requests.filter((line) => line.includes("/signin/") || line.includes("/v1/token"))).toEqual([]);
+    }
+  });
+
+  it("with --account and no terminal, asks nothing when the account that signed in is that one, and adds the PC in plain lines", async () => {
+    for (const args of [["--account", "acct_1"], ["--account=acct_1"]]) {
+      const run = await pressing({ args, terminal: false, isTty: false, pressAfter: 1 });
+      expect([args, run.code]).toEqual([args, 0]);
+      expect(run.text).not.toContain("Is this your account?");
+      expect(run.text).toContain("     Ovis account acct_1 (signed in with GitHub) is the one --account names.\n");
+      expect(run.text.endsWith(`Added. Open old-desktop from My PCs.\n${FIRST_JOIN_HINT}${CLOSING}`)).toBe(true);
+      expect(run.text).not.toContain("\x1b");
+      // nothing can be typed here, so no join is watched for
+      expect(run.paths).not.toContain("GET /api/relay/joins");
+    }
+  });
+
+  it("with --account naming another account than the one that signed in, lists nothing and says so", async () => {
+    const run = await pressing({ args: ["--account", "acct_someone_else"], terminal: false, isTty: false, pressAfter: 1 });
+    expect(run.code).toBe(1);
+    expect(run.text.endsWith("Signed in to Ovis account acct_1, not the one --account names (acct_someone), so this PC was not listed in it. Run ovis add again and sign in with that account.\n")).toBe(true);
+    expect(run.listed()).toEqual([]);
+    expect(run.pressed).toEqual([]);
+    expect(run.signedOut).toBe(true);
+    // a start shorter than ovis status shows names no account
+    const short = await pressing({ args: ["--account", "acct"], terminal: false, isTty: false });
+    expect(short.code).toBe(1);
+    expect(short.listed()).toEqual([]);
+  });
+
+  it("under the fleet preview, takes the press only at a terminal, and asks there even with --account", async () => {
+    const refused = await pressing({ settings: { OVIS_PREVIEW: "fleet" }, args: ["--account", "acct_1"], terminal: false, isTty: false });
+    expect(refused.code).toBe(1);
+    expect(refused.text).toBe("Adding this PC needs a terminal: there it asks whether the account that signed in is yours. Run ovis add in a terminal (over ssh, run ssh -t).\n");
+    expect(refused.paths).toEqual(["GET /api/account/status", "POST /api/account/one-press"]);
+    const asked = await pressing({ settings: { OVIS_PREVIEW: "fleet" }, args: ["--account", "acct_1"], pressAfter: 1 });
+    expect(asked.code).toBe(0);
+    expect(asked.text).toContain(ASKED);
+    const declined = await pressing({ settings: { OVIS_PREVIEW: "fleet" }, args: ["--account", "acct_1"], confirm: "" });
+    expect(declined.code).toBe(1);
+    expect(declined.listed()).toEqual([]);
+  });
+
+  it("says this PC is in the account, and how to undo it, when Ctrl+C comes as the ask that bound it answers or while the relay is waited for", async () => {
+    for (const when of ["take", "relay"] as const) {
+      const run = await pressing({ pressAfter: 1, stopWhenBound: when, relay: () => "connecting" });
+      expect([when, run.code]).toEqual([when, 0]);
+      expect(run.text.endsWith("Stopped. This PC is in Ovis account acct_1 all the same: your devices can open old-desktop from My PCs once its relay is online. If that is not your account, run ovis logout now.\n")).toBe(true);
+      expect(run.text).not.toContain("in no account");
+      expect(run.listed().map((entry) => entry.listed_by_device)).toEqual([false]);
+    }
+  });
+
+  it("as the ten minutes end, finds a bind whose answer was lost, and takes an Add the last ask found this PC in the account by", async () => {
+    // the last ask bound this PC, but its answer did not come back
+    const lost = await pressing({ pressAfter: 100, answer: (asks, state) => {
+      if (asks !== 101) return undefined;
+      state.account = "acct_1";
+      return Response.json({ error: { code: "account_unavailable", message: "fetch failed" } }, { status: 503 });
+    } });
+    expect(lost.code).toBe(0);
+    expect(lost.text).not.toContain("Nobody pressed Add");
+    expect(lost.text.endsWith(FINISHED)).toBe(true);
+    // an Add as the time ran out kept the listing; the ask after it found this PC in the account (another window took it).
+    // An account service since its listings ask for ten minutes from their sign-in refuses an Add that late (listing_expired):
+    // this is the one from before, which still admits it
+    const joined = await pressing({ pressAfter: 101, prepare: (service) => { service.pcAddProofs = false; }, answer: (asks, state) => {
+      if (asks !== 102) return undefined;
+      state.account = "acct_1";
+      return Response.json({ error: { code: "in_account", message: "This PC is already in an account" } }, { status: 409 });
+    } });
+    expect(joined.code).toBe(0);
+    expect(joined.text.endsWith(FINISHED)).toBe(true);
+  });
+
+  it("stops after the ten minutes Add is offered for, takes this PC off the account's list, and says it is in no account", async () => {
+    const run = await pressing();
+    expect(run.code).toBe(1);
+    expect(run.askedAt.at(-1)! - run.askedAt[0]!).toBe(600_000);
+    expect(run.text).toContain("Nobody pressed Add for old-desktop within 10 minutes of its listing. This PC was taken off your account's list; it is in no account. Run ovis add to try again.\n");
+    expect(run.listed()).toEqual([]);
+    expect(run.signedOut).toBe(true);
+  });
+
+  it("takes the admission of an Add pressed as the ten minutes ran out, rather than calling it not added", async () => {
+    // an account service from before its listings asked for ten minutes from their sign-in: one since refuses an Add that late
+    const run = await pressing({ pressAfter: 101, prepare: (service) => { service.pcAddProofs = false; } });
+    expect(run.code).toBe(0);
+    expect(run.pressed).toHaveLength(102);
+    expect(run.text).not.toContain("Nobody pressed Add");
+    expect(run.text.endsWith(FINISHED)).toBe(true);
+  });
+
+  it("Ctrl+C while it waits takes this PC off the account's list, says it is in no account, and ends the sign-in", async () => {
+    const run = await pressing({ stopAt: 2 });
+    expect(run.code).toBe(1);
+    expect(run.text.endsWith("Stopped. This PC was taken off your account's list; it is in no account. Run ovis add to try again.\n")).toBe(true);
+    expect(run.listed()).toEqual([]);
+    expect(run.signedOut).toBe(true);
+  });
+
+  it("Ctrl+C as the wait is set up, right after the listing, takes this PC off the account's list too", async () => {
+    const run = await pressing({ stopWhenNamed: true });
+    expect(run.code).toBe(1);
+    // the window's close never left: the run was stopped before it
+    expect(run.paths).not.toContain("POST /api/relay/link/close");
+    expect(run.pressed).toEqual([]);
+    expect(run.text.endsWith("Stopped. This PC was taken off your account's list; it is in no account. Run ovis add to try again.\n")).toBe(true);
+    expect(run.listed()).toEqual([]);
+    expect(run.signedOut).toBe(true);
+  });
+
+  it("Ctrl+C after a device pressed Add leaves the listing that device admitted, and says to run add again to finish", async () => {
+    const run = await pressing({ pressAfter: 1, stopAt: 2 });
+    expect(run.code).toBe(1);
+    expect(run.text.endsWith("Stopped. This PC is in no account yet, but your account still lists it. A device may have pressed Add just now. Run ovis add again to finish adding it.\n")).toBe(true);
+    expect(run.listed().map((entry) => entry.admitted_at !== null)).toEqual([true]);
+  });
+
+  /** an earlier run listed this PC with a sign-in of its own, `ago` before this run */
+  const listedEarlier = (ago: number) => async (service: FakeAccountService, pc: ReturnType<typeof identity>, time: ReturnType<typeof clock>): Promise<void> => {
+    const token = service.issueToken("acct_1", { device: true });
+    const put = await service.fetch(new Request(`${SERVICE}/v1/pcs/${pc.server_id}`, { method: "PUT", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body: JSON.stringify({ label: "old-desktop", public_key: Buffer.from(importPublicKey(pc.public_key)).toString("hex"), relay: RELAY }) }));
+    expect(put.ok).toBe(true);
+    time.pass(ago);
+  };
+
+  it("waits only for what is left of an earlier run's ten minutes, and says the listing it could not take off is still there", async () => {
+    const run = await pressing({ prepare: listedEarlier(4 * 60_000) });
+    expect(run.code).toBe(1);
+    // the sign-in itself took a few seconds of them
+    const [, minutes, seconds] = /Waiting… \(up to (\d+):(\d\d), Ctrl\+C to stop\)/.exec(run.text) ?? [];
+    expect(Number(minutes)).toBe(5);
+    expect(run.askedAt.at(-1)! - run.askedAt[0]!).toBe((5 * 60 + Number(seconds)) * 1000);
+    expect(run.text).toContain("Nobody pressed Add for old-desktop within 10 minutes of its listing. This PC is in no account yet, but your account still lists it. On a device of your account, choose No or Remove from my account on its card, then run ovis add again.\n");
+    expect(run.listed()).toHaveLength(1);
+  });
+
+  it("waits for nothing when an earlier run's listing is past its ten minutes, and says how to start over", async () => {
+    const run = await pressing({ prepare: listedEarlier(11 * 60_000) });
+    expect(run.code).toBe(1);
+    expect(run.pressed).toEqual([]);
+    expect(run.text).toContain("more than 10 minutes ago, so your devices no longer offer Add for it. On a device of your account, choose No or Remove from my account on its card, then run ovis add again.\n");
+    expect(run.text).not.toContain("2/2");
+  });
+
+  it("says how to add a PC its account lists as its own already, with no Add waiting for it, rather than waiting for one", async () => {
+    const run = await pressing({ prepare: async (service, pc, time) => {
+      // listed by a sign-in of the app's own: the account's PC, which no card offers Add for
+      const put = await service.fetch(new Request(`${SERVICE}/v1/pcs/${pc.server_id}`, { method: "PUT", headers: { authorization: `Bearer ${service.issueToken("acct_1")}`, "content-type": "application/json" },
+        body: JSON.stringify({ label: "old-desktop", public_key: Buffer.from(importPublicKey(pc.public_key)).toString("hex"), relay: RELAY }) }));
+      expect(put.ok).toBe(true);
+      time.pass(5 * 60_000);
+    } });
+    expect(run.code).toBe(1);
+    expect(run.pressed).toEqual(["acct_1"]);
+    expect(run.text).toContain("Your account lists this PC already, so your devices offer no Add for it, and no Add pressed in the last 10 minutes waits for it. Run ovis add --approve, then choose Add on this PC in Ovis on a device of your account and compare its number here.\n");
+    expect(run.listed()).toHaveLength(1);
+  });
+
+  it("says so when a device of the account chose No for this PC", async () => {
+    const run = await pressing({ noAfter: 2 });
+    expect(run.code).toBe(1);
+    expect(run.text).toContain("Nobody pressed Add for old-desktop within 10 minutes of its listing. Your account no longer lists this PC (a device chose No); it is in no account. Run ovis add to try again.\n");
+  });
+
+  it("says which other account this PC joined meanwhile, and takes it off the list of the one that signed in", async () => {
+    const run = await pressing({ answer: (asks, state) => { if (asks === 2) state.account = "acct_other0000"; return undefined; } });
+    expect(run.code).toBe(1);
+    expect(run.text).toContain("This PC joined another Ovis account (acct_other00), not the one you signed in to (acct_1). It is not on the list of the account you signed in to. If that was not you, open Settings → Devices and PCs on this PC and choose Revoke all.\n");
+    expect(run.listed()).toEqual([]);
+  });
+
+  it("waits longer between asks while the account service does not answer this PC, says so once, and still takes the admission", async () => {
+    const run = await pressing({ pressAfter: 2, answer: (asks) => asks <= 2 ? Response.json({ error: { code: "account_unavailable", message: "fetch failed" } }, { status: 503 }) : undefined });
+    expect(run.code).toBe(0);
+    expect(run.text.split("The account service did not answer this PC just now. Still waiting…").length).toBe(2);
+    expect(run.askedAt.map((at) => at - run.askedAt[0]!)).toEqual([0, 15_000, 30_000]);
+  });
+
+  it("says why when this PC refuses the admission, and takes it off the account's list", async () => {
+    const run = await pressing({ answer: () => Response.json({ error: { code: "identity_changed", message: "This PC's relay identity was reset while it was being added. Add it again." } }, { status: 409 }) });
+    expect(run.code).toBe(1);
+    expect(run.text.endsWith("Could not add this PC: This PC's relay identity was reset while it was being added. Add it again. This PC was taken off your account's list; it is in no account. Run ovis add to try again.\n")).toBe(true);
+    expect(run.listed()).toEqual([]);
+  });
+
+  it("says this PC is added even when its relay does not come online in time", async () => {
+    const run = await pressing({ pressAfter: 1, relay: () => "connecting" });
+    expect(run.code).toBe(0);
+    expect(run.text).toContain(`Added: this PC is in your account (acct_1), but its Ovis relay did not come online within 30 seconds. Your devices can open old-desktop from My PCs once it does (ovis status says when).\n${FIRST_JOIN_HINT}${CLOSING}`);
+    expect(run.paths).not.toContain("GET /api/relay/joins");
+  });
+
+  /**
+   * A PC added in one press has no member yet, so the first device that opens it sends a first join: six digits only
+   * this PC may let in (docs/account.md, "Who may admit a device"). With no screen, its terminal does.
+   */
+  describe("after Added, at a terminal: the first device that opens this PC", () => {
+    const WATCH = ADDED_HERE;
+    const ASKED_AT = "2026-11-06T12:00:30.000Z";
+    const at = new Date(ASKED_AT).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+    const first = (id: string, label: string, digits: string): OwnJoin => ({ id, label, asked_at: ASKED_AT, digits });
+    const asks = (label: string) => `${label} asks to open this PC (from Ovis account acct_1, asked at ${at}). Type the six digits ${label} shows (one wrong entry ends this request), or press Enter to finish without: `;
+    const after = (text: string) => text.slice(text.indexOf(WATCH));
+
+    it("says only that the approval was received where the account's signed list lets the device in", async () => {
+      const run = await pressing({
+        pressAfter: 2,
+        joins: (reads) => reads < 3 ? [] : [{ ...first("f1", "Pixel", "482913"), list: true }],
+        watch: (said, answer) => { if (said.endsWith(asks("Pixel"))) answer("482913"); },
+      });
+      expect(run.code).toBe(0);
+      expect(after(run.text)).toContain(`${asks("Pixel")}The approval of Pixel was received. It opens this PC once it is in your account's list, which takes a moment; if it does not, have it ask again.\n`);
+      expect(after(run.text)).not.toContain("is let in");
+    });
+
+    it("says that Ovis on this PC needs an update where it is behind its account's list, and promises nothing", async () => {
+      const run = await pressing({
+        pressAfter: 2,
+        joins: (reads) => reads < 3 ? [] : [{ ...first("f1", "Pixel", "482913"), list: true, list_behind: true }],
+        watch: (said, answer) => { if (said.endsWith(asks("Pixel"))) answer("482913"); },
+      });
+      expect(run.code).toBe(0);
+      expect(after(run.text)).toContain(`${asks("Pixel")}Pixel was not let in: Ovis on this PC is older than what a device wrote into your account's list`);
+      expect(after(run.text)).not.toContain("was received");
+    });
+
+    it("asks about the first join that comes by its device, shows none of its digits, and lets it in with the six typed here", async () => {
+      const run = await pressing({
+        pressAfter: 2,
+        joins: (reads) => reads < 3 ? [] : [first("f1", "Pixel", "482913")],
+        watch: (said, answer) => { if (said.endsWith(asks("Pixel"))) answer("482 913"); },
+      });
+      expect(run.code).toBe(0);
+      expect(after(run.text)).toBe(`${WATCH}\n${asks("Pixel")}Pixel is let in; it opens this PC in a moment.\n${CLOSING}`);
+      expect(run.typed).toEqual([{ id: "f1", digits: "482913" }]);
+      // the sign-in ended before the watch: nothing in it needs the account service
+      expect([run.signedOut, run.signedOutBeforeAdded]).toEqual([true, true]);
+    });
+
+    it("says so when the digits are wrong, which ends that join, and lets the device's next request in", async () => {
+      const device = { wrong: false };
+      const run = await pressing({
+        pressAfter: 1,
+        // the device asks again once its first request ended
+        joins: () => [first(device.wrong ? "f2" : "f1", "Pixel", device.wrong ? "555666" : "482913")],
+        join: (typed) => {
+          if (typed.id !== "f1") return undefined;
+          device.wrong = true;
+          return Response.json({ error: { code: "wrong_digits", message: "Those are not the digits the new device shows; it was not let in." } }, { status: 409 });
+        },
+        watch: (said, answer) => { if (said.endsWith(asks("Pixel"))) answer(device.wrong ? "555666" : "111111"); },
+      });
+      expect(run.code).toBe(0);
+      expect(run.typed).toEqual([{ id: "f1", digits: "111111" }, { id: "f2", digits: "555666" }]);
+      expect(after(run.text)).toContain(`${asks("Pixel")}That is not the number Pixel shows, so it was not let in. Have Pixel ask again: its request shows here.\n${asks("Pixel")}Pixel is let in; it opens this PC in a moment.\n`);
+    });
+
+    it("finishes without letting a device in on Enter by itself, also with a first join waiting, and says how to let it in later", async () => {
+      const run = await pressing({
+        pressAfter: 1,
+        joins: () => [first("f1", "Pixel", "482913")],
+        watch: (said, answer) => { if (said.endsWith(asks("Pixel"))) answer(""); },
+      });
+      expect(run.code).toBe(0);
+      expect(run.typed).toEqual([]);
+      expect(run.text.endsWith(`${asks("Pixel")}Finished without letting a device in. ${FIRST_JOIN_HINT}${CLOSING}`)).toBe(true);
+    });
+
+    it("takes no line that came before the question could be read, nor one that answers neither way", async () => {
+      let shown = 0;
+      const run = await pressing({
+        pressAfter: 1,
+        joins: () => [first("f1", "Pixel", "482913")],
+        watch: (said, answer) => {
+          if (!said.endsWith(asks("Pixel"))) return;
+          shown++;
+          // the first comes as the question shows, a key pressed twice
+          answer(shown === 2 ? "yes" : "482913", shown === 1 ? 0 : 2_000);
+        },
+      });
+      expect(run.code).toBe(0);
+      expect(run.typed).toEqual([{ id: "f1", digits: "482913" }]);
+      expect(after(run.text)).toContain("That line answered nothing: it came before the question could be read. Answer again.\n");
+      expect(after(run.text)).toContain("That line answered nothing: type all six digits Pixel shows, or press Enter by itself to finish without. Answer again.\n");
+    });
+
+    it("says so and ends when a row of the account's list it knew from the start signs in: the phone that pressed Add, with no join", async () => {
+      // one press read the account's list before it answered, so the phone is a row already, never used here
+      const row = { id: "00000000000000c3", label: "Pixel", role: "drive", created_at: ASKED_AT, last_seen_at: null, current: false, via_relay: true, through_account: true };
+      const connection = { route: "relay", relay: RELAY, rtt_ms: null, since: "2026-11-06T12:01:00.000Z" };
+      for (const used of [{ connection }, { last_seen_at: "2026-11-06T00:00:00.000Z" }]) {
+        const run = await pressing({ pressAfter: 1, devices: (reads) => [reads < 3 ? row : { ...row, ...used }], watch: () => undefined });
+        expect(run.code).toBe(0);
+        expect(after(run.text)).toBe(`${WATCH}\nPixel can open this PC now: it got in through your account. ${FIRST_JOIN_HINT}${CLOSING}`);
+      }
+    });
+
+    it("takes no session that ended, nor a member in use, as a device getting in", async () => {
+      const row = { id: "00000000000000c3", label: "Pixel", role: "drive", created_at: ASKED_AT, last_seen_at: "2026-11-05T00:00:00.000Z", current: false, via_relay: true, through_account: true };
+      const member = { id: "00000000000000d4", label: "Desk", role: "drive", created_at: ASKED_AT, last_seen_at: ASKED_AT, current: false, via_relay: true, account: "acct_1" };
+      const run = await pressing({
+        pressAfter: 1, watch: () => undefined,
+        devices: (reads) => reads < 3
+          ? [{ ...row, connection: { route: "relay", rtt_ms: 40, since: "2026-11-06T11:00:00.000Z" } }, member]
+          : [row, { ...member, last_seen_at: "2026-11-06T12:05:00.000Z" }],
+      });
+      expect(run.code).toBe(0);
+      expect(after(run.text)).toBe(`${WATCH}\nStopped watching after 10 minutes. ${FIRST_JOIN_HINT}${CLOSING}`);
+    });
+
+    it("says so and ends when a device got in through the account meanwhile", async () => {
+      const run = await pressing({
+        pressAfter: 1,
+        devices: (reads) => reads < 3 ? [] : [{ id: "00000000000000c3", label: "Pixel", role: "drive", created_at: ASKED_AT, last_seen_at: null, current: false, via_relay: true, through_account: true }],
+        watch: () => undefined,
+      });
+      expect(run.code).toBe(0);
+      expect(after(run.text)).toBe(`${WATCH}\nPixel can open this PC now: it got in through your account. ${FIRST_JOIN_HINT}${CLOSING}`);
+    });
+
+    it("stops by itself after ten minutes, and on Ctrl+C; the PC stays added either way", async () => {
+      const quiet = await pressing({ pressAfter: 1, watch: () => undefined });
+      expect(quiet.code).toBe(0);
+      expect(after(quiet.text)).toBe(`${WATCH}\nStopped watching after 10 minutes. ${FIRST_JOIN_HINT}${CLOSING}`);
+      const stopped = await pressing({ pressAfter: 1, joins: () => [first("f1", "Pixel", "482913")], watch: (said, _answer, stop) => { if (said.endsWith(asks("Pixel"))) setTimeout(stop, 0); } });
+      expect(stopped.code).toBe(0);
+      expect(stopped.typed).toEqual([]);
+      expect(stopped.text.endsWith(`${asks("Pixel")}\nStopped. ${FIRST_JOIN_HINT}${CLOSING}`)).toBe(true);
+      expect(stopped.signedOut).toBe(true);
+    });
+
+    it("ends as before, with the way to let a device in later, at an Ovis that lists no joins to its terminal", async () => {
+      const run = await pressing({ pressAfter: 1, joins: () => Response.json({ error: { code: "not_found" } }, { status: 404 }), watch: () => undefined });
+      expect(run.code).toBe(0);
+      expect(run.text.endsWith(`Added. Open old-desktop from My PCs.\n${FIRST_JOIN_HINT}${CLOSING}`)).toBe(true);
+    });
+  });
+
+  it("--qr keeps the QR code a device of the account scans, and never asks this PC for the admission", async () => {
+    const run = await scanning({ step: (state, looks) => { if (looks === 3) { state.account = "acct_1"; state.devices = [OLD, MEMBER]; } } });
+    expect(run.code).toBe(0);
+    expectQrCode(run.text);
+    expect(run.paths).not.toContain("POST /api/account/one-press");
+    expect(run.text).not.toContain("cannot take an Add");
+  });
+
+  it("without --qr, shows the QR code at a PC that takes no one-press add, and says why", async () => {
+    const run = await scanning({ plain: true, step: (state, looks) => { if (looks === 3) { state.account = "acct_1"; state.devices = [OLD, MEMBER]; } } });
+    expect(run.code).toBe(0);
+    expectQrCode(run.text);
+    expect(run.calls.filter((call) => call.path === "/api/account/one-press").map((call) => call.body)).toEqual(["{}"]);
+    expect(run.text).toContain("The Ovis on this PC cannot take an Add pressed on your phone (its Step 2 is off, or it is older), so a device of your account adds it by scanning a QR code.\n");
+    // one that does not count this terminal as the PC itself (a forwarded port) says that instead
+    const notOwn = await scanning({ plain: true, refuse: (path) => path === "/api/account/one-press" ? Response.json({ error: { code: "owner_only", message: "Add this PC to your account on this PC itself." } }, { status: 403 }) : undefined,
+      step: (state, looks) => { if (looks === 3) { state.account = "acct_1"; state.devices = [OLD, MEMBER]; } } });
+    expect(notOwn.code).toBe(0);
+    expect(notOwn.text).toContain("The Ovis on this PC does not count this terminal as the PC itself, so it cannot take an Add pressed on your phone from here: a device of your account adds it by scanning a QR code.\n");
+  });
+
   const PHONE = { id: "00000000000000a1", label: "Hako's iPhone", role: "drive", created_at: "2026-11-06T12:00:30.000Z", last_seen_at: null, current: false, via_relay: true };
   const OLD = { id: "00000000000000b2", label: "Old tablet", role: "drive", created_at: "2026-10-01T09:00:00.000Z", last_seen_at: null, current: false, via_relay: true };
   /** A row of GET /api/devices: `account` only on a member of the PC's account, `via_relay` only on one paired through the relay. */
@@ -1532,6 +2583,8 @@ describe("ovis link, on the PC itself", () => {
 
   async function scanning(options: {
     args?: string[]; isTty?: boolean; terminal?: boolean; size?: () => { rows: number; columns: number };
+    /** run without --qr: this PC then shows the QR code only when it takes no one-press add (here: no such route) */
+    plain?: boolean;
     step?: (pc: { account: string | null; enrolling: boolean; devices: Row[] }, looks: number, elapsed: number, stop: AbortController) => void;
     said?: (text: string, type: (line: string) => void, answer: (line: string, waits?: number) => void, stop: AbortController, begin: (text: string) => void) => void;
     /** the terminal's input can be discarded (tcflush), as on Linux and macOS */
@@ -1541,6 +2594,8 @@ describe("ovis link, on the PC itself", () => {
     refuse?: (path: string, codes: number) => Response | undefined;
     service?: (request: Request, pass: () => Promise<Response>, at: { pc: ReturnType<typeof identity>; stop: AbortController; now: () => number }) => Promise<Response>;
     settings?: Record<string, string | undefined>;
+    /** the app this PC's codes name, as a PC on its own relay answers */
+    codeApp?: string;
     confirm?: string | false;
     ends?: boolean;
     soon?: boolean;
@@ -1589,7 +2644,7 @@ describe("ovis link, on the PC itself", () => {
       if (path === "/api/relay/link") return Response.json({ url: encodeOffer({ v: 1, server_id: pc.server_id, server_public_key: pc.public_key, relay: RELAY, name: "old-desktop" }, "https://app.ovis.sh") });
       if (path === "/api/relay/link/close") return Response.json({ ok: true });
       if (path === "/api/devices" && request.method === "GET") return Response.json({ devices: state.devices });
-      if (path === "/api/relay/code") return Response.json({ code: `ABCD-EFGH-J${offers.length + 1}`, expires_at: new Date(time.now() + 600_000).toISOString(), server_id: pc.server_id, ...forAccount(request, tied?.expect?.code, tied?.typedId ?? `p${offers.length + 1}`) });
+      if (path === "/api/relay/code") return Response.json({ code: `ABCD-EFGH-J${offers.length + 1}`, expires_at: new Date(time.now() + 600_000).toISOString(), server_id: pc.server_id, ...options.codeApp === undefined ? {} : { app: options.codeApp }, ...forAccount(request, tied?.expect?.code, tied?.typedId ?? `p${offers.length + 1}`) });
       if (path === "/api/relay/offer") {
         began ??= time.now();
         offers.push(String(100001 + offers.length));
@@ -1626,7 +2681,7 @@ describe("ovis link, on the PC itself", () => {
       return undefined;
     });
     const out: string[] = [];
-    const code = await link(options.args ?? [], {
+    const code = await link([...options.plain === true ? [] : ["--qr"], ...options.args ?? []], {
       origin: ORIGIN, headers: {}, fetch: local.fetch, now: time.now, wait: time.wait, signal: stop.signal,
       accountService: SERVICE, lines: keys.lines,
       serviceFetch: (input, init) => {
@@ -1675,11 +2730,23 @@ describe("ovis link, on the PC itself", () => {
     const drawn = out.find((line) => line.includes("Scan this QR code"))!;
     expectQrCode(drawn);
     expect(drawn.startsWith(`${ON}\x1b[2J\x1b[H`)).toBe(true);
-    expect(out.slice(out.indexOf(drawn) + 1)).toEqual([OFF, "This PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n"]);
+    expect(out.slice(out.indexOf(drawn) + 1)).toEqual([OFF, "This PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n" + CLOSING]);
     expect(offers).toEqual(["100001"]);
     expect(cancels).toEqual([{ code: "100001" }]);
     expect(paths).not.toContain("GET /api/relay/pairings");
     expect(service.pcs("acct_1").length).toBe(1);
+  });
+
+  it("leaves alone the account's own devices the PC lets in as it joins: they came by the account's list, not by the code", async () => {
+    // GET /api/devices names a device the account's list let in `through_account`, with no `account` of its own
+    const JOINED: Row & { through_account: true } = { id: "00000000000000d4", label: "Pixel", role: "drive", created_at: "2026-11-06T12:00:50.000Z", last_seen_at: null, current: false, via_relay: true, through_account: true };
+    const { code, out, revoked, paths } = await scanning({
+      step: (state, looks) => { if (looks === 3) { state.account = "acct_1"; state.devices = [OLD, MEMBER, JOINED]; } },
+    });
+    expect(code).toBe(0);
+    expect(revoked).toEqual([]);
+    expect(paths.some((path) => path.startsWith("DELETE /api/devices/"))).toBe(false);
+    expect(out.at(-1)).toBe("This PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n" + CLOSING);
   });
 
   it("draws no QR code where there is no terminal, and asks for no sign-in first; --print writes it as plain lines", async () => {
@@ -1722,7 +2789,7 @@ describe("ovis link, on the PC itself", () => {
     expect(at).toBeGreaterThan(-1);
     expect(shown.listedAtName).toEqual([0]);
     expect(shown.out.slice(0, at).some((text) => text.includes("Scan this QR code"))).toBe(false);
-    expect(shown.out.slice(at + 1)).toContain(`This PC is listed in that account as ${shown.service.pcs("acct_1")[0]?.label}.\n`);
+    expect(shown.out.slice(at + 1)).toContain(`     This PC is listed in that account as ${shown.service.pcs("acct_1")[0]?.label}.\n`);
     expectQrCode(shown.out.find((text) => text.includes("Scan this QR code"))!);
     expect(shown.offers).toEqual(["100001"]);
     expect(shown.service.pcs("acct_1").map((entry) => entry.server_id)).toEqual([shown.pc.server_id]);
@@ -1761,6 +2828,12 @@ describe("ovis link, on the PC itself", () => {
   const WRAPPER_NAMES = { OVIS_RELAY_APP_URL: APP, OVIS_CLI_NAME: "/opt/wrapper/bin/ovis-wrapper" };
   const approving = (settings: Record<string, string | undefined>) => scanning({ args: ["--approve"], settings, said: (text, _type, _answer, stop) => { if (text.includes("choose Add on")) stop.abort(); } });
 
+  it("with the fleet preview off, names the app the PC's reply names for its code", async () => {
+    const own = await scanning({ isTty: false, args: ["--print"], discard: true, confirm: "no", step: joins, codeApp: "https://app.example.test" });
+    expect(own.code).toBe(0);
+    expect(own.text).toContain("Or, on that device, open app.example.test, choose Pair with a code and type it.\n");
+  });
+
   it("with the fleet preview off, writes the QR code with --print where its output is not a terminal, asks for no Enter, and names app.ovis.sh and ovis whatever OVIS_RELAY_APP_URL and OVIS_CLI_NAME say, as before it", async () => {
     for (const names of [{}, WRAPPER_NAMES]) {
       for (const value of [undefined, "", "fleets", "no-fleet"]) {
@@ -1770,7 +2843,7 @@ describe("ovis link, on the PC itself", () => {
         expect(printed.text).not.toContain("\x1b");
         expect(printed.text).not.toContain("Press Enter");
         expect(printed.text).toContain("Or, on that device, open app.ovis.sh, choose Pair with a code and type it.\n");
-        expect(printed.out).toContain(`Signed in. This PC is listed in your account as ${printed.service.pcs("acct_1")[0]?.label}.\n`);
+        expect(printed.out).toContain(`     Signed in. This PC is listed in your account as ${printed.service.pcs("acct_1")[0]?.label}.\n`);
         expect(printed.offers).toEqual(["100001"]);
       }
       const piped = await scanning({ settings: names, isTty: false, terminal: false, args: ["--print"], step: joins });
@@ -1856,6 +2929,21 @@ describe("ovis link, on the PC itself", () => {
     expect(out.at(-1)).toContain("Could not link this PC");
   });
 
+  it("says how to make room when the account service refuses the listing with 409 directory_full, and keeps every other refusal's text", async () => {
+    const refusing = (code: string) => scanning({ service: async (request, pass) => {
+      if (new URL(request.url).pathname.startsWith("/v1/pcs/") && request.method === "PUT") return Response.json({ error: { code, message: "no room" } }, { status: 409 });
+      return pass();
+    } });
+    const full = await refusing("directory_full");
+    expect(full.code).toBe(1);
+    expect(full.out.at(-1)).toStartWith("Could not link this PC: ");
+    expect(full.out.at(-1)).toContain("ovis add again");
+    expect(full.text).not.toContain("directory_full");
+    const other = await refusing("conflict");
+    expect(other.code).toBe(1);
+    expect(other.out.at(-1)).toBe("Could not link this PC: The account service answered 409 (conflict)\n");
+  });
+
   it("is done only once the account's other devices are in, and shows no code again after a device paired", async () => {
     const { code, out, offers, cancels } = await scanning({
       step: (state, looks) => {
@@ -1871,7 +2959,7 @@ describe("ovis link, on the PC itself", () => {
       OFF,
       "Hako's iPhone paired with this PC. Waiting for it to add this PC to your account…\n",
       "Added by Hako's iPhone. Bringing in your account's other devices…\n",
-      "This PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n",
+      "This PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n" + CLOSING,
     ]);
   });
 
@@ -1985,7 +3073,7 @@ describe("ovis link, on the PC itself", () => {
     expect(revoked).toEqual([PHONE.id]);
     expect(out.slice(-2)).toEqual([
       "This PC joined another Ovis account (acct_2), added by Hako's iPhone, not the one you signed in to (acct_1). Hako's iPhone paired with this PC since the code was shown and was removed.\n",
-      "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n",
+      "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n" + CLOSING,
     ]);
     expect(code).toBe(0);
   });
@@ -2112,7 +3200,7 @@ describe("ovis link, on the PC itself", () => {
           else answer("");
         },
       });
-      expect(out.slice(-6)).toEqual(["\n", NEXT, HELD, NEXT, "Removed.\n", "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n"]);
+      expect(out.slice(-6)).toEqual(["\n", NEXT, HELD, NEXT, "Removed.\n", "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n" + CLOSING]);
       expect(out).not.toContain("Kept.\n");
       expect(revoked).toEqual([PHONE.id]);
       expect(code).toBe(0);
@@ -2125,7 +3213,7 @@ describe("ovis link, on the PC itself", () => {
       },
       said: (text, _type, answer) => { if (text === NEXT) answer(++shows === 1 ? "" : "keep"); },
     });
-    expect(kept.out.slice(-4)).toEqual([HELD, NEXT, "Kept.\n", "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n"]);
+    expect(kept.out.slice(-4)).toEqual([HELD, NEXT, "Kept.\n", "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n" + CLOSING]);
     expect(kept.revoked).toEqual([]);
   });
 
@@ -2189,7 +3277,7 @@ describe("ovis link, on the PC itself", () => {
       },
     });
     expect(code).toBe(0);
-    expect(out.at(-1)).toBe("\nThis PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n");
+    expect(out.at(-1)).toBe("\nThis PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n" + CLOSING);
     expect(revoked).toEqual([]);
   });
 
@@ -2207,7 +3295,7 @@ describe("ovis link, on the PC itself", () => {
       "Hako's iPhone paired with this PC. Waiting for it to add this PC to your account…\n",
       "Hako's iPhone paired with this PC while the code was shown and is not in your account. Keep that device? Type keep to keep it, or press Enter to remove it: ",
       "Removed.\n",
-      "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n",
+      "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n" + CLOSING,
     ]);
     expect(soon.revoked).toEqual([PHONE.id]);
     expect(soon.offers).toEqual(["100001"]);
@@ -2227,7 +3315,7 @@ describe("ovis link, on the PC itself", () => {
       "That line answered nothing: the question changed while it may have been typed. Answer again for the question shown now.\n",
       "Hako's iPhone paired with this PC while the code was shown and is not in your account. Keep that device? Type keep to keep it, or press Enter to remove it: ",
       "Removed.\n",
-      "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n",
+      "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n" + CLOSING,
     ]);
     expect(waiting.revoked).toEqual([PHONE.id]);
     const stuck = await scanning({
@@ -2243,7 +3331,7 @@ describe("ovis link, on the PC itself", () => {
       step: (state, looks) => { if (looks === 2) { state.account = "acct_1"; state.devices = [OLD, PHONE]; } },
       said: (text, _type, answer) => { if (text.includes("Keep that device?")) answer("keep"); },
     });
-    expect(untold.out.slice(-2)).toEqual(["Kept.\n", "This PC is in your account (acct_1): every device of your account can use it.\n"]);
+    expect(untold.out.slice(-2)).toEqual(["Kept.\n", "This PC is in your account (acct_1): every device of your account can use it.\n" + CLOSING]);
   });
 
   it("names as the adder the member that linked itself, not a device of the account it then brought in", async () => {
@@ -2256,18 +3344,18 @@ describe("ovis link, on the PC itself", () => {
     });
     expect(scanned.out.slice(-2)).toEqual([
       "Added by Hako's iPhone. Bringing in your account's other devices…\n",
-      "This PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n",
+      "This PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n" + CLOSING,
     ]);
     expect(scanned.code).toBe(0);
     const before = await scanning({
       step: (state, looks) => { if (looks === 3) { state.account = "acct_1"; state.devices = [{ ...OLD, account: "acct_1" }, { ...BARE, added_by: OLD.id }]; } },
     });
-    expect(before.out.at(-1)).toBe("This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n");
+    expect(before.out.at(-1)).toBe("This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n" + CLOSING);
     // where it cannot be told which one linked itself (an Ovis that does not say who brought a member in), none is named
     const untold = await scanning({
       step: (state, looks) => { if (looks === 3) { state.account = "acct_1"; state.devices = [OLD, MEMBER, BARE]; } },
     });
-    expect(untold.out.at(-1)).toBe("This PC is in your account (acct_1): every device of your account can use it.\n");
+    expect(untold.out.at(-1)).toBe("This PC is in your account (acct_1): every device of your account can use it.\n" + CLOSING);
     expect(untold.code).toBe(0);
   });
 
@@ -2280,7 +3368,7 @@ describe("ovis link, on the PC itself", () => {
     expect(revoked).toEqual([]);
     expect(out.slice(-2)).toEqual([
       "Hako's iPhone is in your account by now, so it stays.\n",
-      "This PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n",
+      "This PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n" + CLOSING,
     ]);
     expect(code).toBe(0);
     // and one whose row says so in the same look, though the account was read before it linked: no removal is asked for
@@ -2297,7 +3385,7 @@ describe("ovis link, on the PC itself", () => {
     expect(told.paths.filter((call) => call.startsWith("DELETE "))).toEqual([]);
     expect(told.out.slice(-2)).toEqual([
       "That line answered nothing: its question is no longer asked.\n",
-      "This PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n",
+      "This PC is in your account (acct_1), added by Hako's iPhone: every device of your account can use it.\n" + CLOSING,
     ]);
     expect(told.code).toBe(0);
   });
@@ -2326,7 +3414,7 @@ describe("ovis link, on the PC itself", () => {
       "Removed.\n",
       "Tailnet laptop paired with this PC while the code was shown and is not in your account. Keep that device? Type keep to keep it, or press Enter to remove it: ",
       "Removed.\n",
-      "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n",
+      "This PC is in your account (acct_1), added by Old tablet: every device of your account can use it.\n" + CLOSING,
     ]);
     expect(between.code).toBe(0);
     const more = await scanning({
@@ -2377,7 +3465,8 @@ describe("ovis link, on the PC itself", () => {
       step: (state, looks) => { if (looks === 1) { state.account = "acct_1"; state.devices = [OLD, MEMBER]; } },
     });
     expect(code).toBe(0);
-    expect(text).toContain("No code to type this time");
+    expect(text).toContain("No code to type this time (Pairing with a typed code works through Ovis's relay only; scan the QR code instead.).");
+    expect(text).not.toContain("/api/relay/code");
     expect(cancels).toEqual([{ code: "100001" }]);
     expect(offers).toEqual(["100001"]);
     const order = ["POST /api/relay/code", "POST /api/relay/offer", "POST /api/devices/pair/cancel"].map((call) => paths.indexOf(call));
@@ -2938,9 +4027,10 @@ describe("ovis link, on the PC itself", () => {
         return [stdout, exit];
       };
       const refusal = "Adding this PC needs a terminal: the QR code and the code to type are a key to this PC, so they are never written to a pipe, a file or a log. Run ovis add in a terminal (over ssh, run ssh -t).\n";
-      for (const args of [["add", "--print"], ["add"], ["login", "--print"]]) {
+      for (const args of [["add", "--print"], ["add"], ["login", "--print"], ["add", "--qr"]]) {
         expect([args, ...await run("fleet", args)]).toEqual([args, refusal, 1]);
-        expect(paths).toEqual(["GET /api/health", "GET /api/account/status"]);
+        // without --qr or --print it first asks whether this PC takes an add by a press, which this one does not (404)
+        expect(paths).toEqual(["GET /api/health", "GET /api/account/status", ...args.length === 1 ? ["POST /api/account/one-press"] : []]);
       }
       const before = "The QR code is a key to this PC. Run this in a terminal, or pass --print to write it anyway.\n";
       expect(await run("", ["add"])).toEqual([before, 1]);
@@ -3297,5 +4387,250 @@ describe("pair --approve, asked as ovis add asks", () => {
     expect(gone.code).toBe(0);
     expect(gone.out).toContain("Phone p1 is no longer waiting.\n");
     expect(gone.decisions).toEqual([{ id: "p2", decision: "approve" }]);
+  });
+});
+
+describe("ovis approve, a members join typed with all six of its digits (#28)", () => {
+  // labels without digits, so a digit on the screen can only be one the command showed
+  const joinOf = (id: string) => ({ id, label: `Tablet ${id === "j1" ? "one" : "two"}` });
+  /** `said`: each text the command writes; `answer` types lines once the prompt was on the screen long enough. */
+  async function joining(options: { joins: OwnJoin[]; said: (text: string, answer: (...lines: string[]) => void) => void; terminal?: boolean; approve?: (attempt: number) => JoinOutcome; account?: string | null }) {
+    let at = Date.parse("2026-11-22T12:00:00Z");
+    const keys = keyboard();
+    const out: string[] = [];
+    const sent: { id: string; digits: string }[] = [];
+    let reads = 0;
+    const code = await approveJoins(options.joins, {
+      ...options.account === undefined ? {} : { account: options.account },
+      lines: { next: () => { reads++; return keys.lines.next(); } }, terminal: options.terminal ?? true, signal: new AbortController().signal, now: () => at, discard: keys.discard,
+      out: (text) => {
+        out.push(text);
+        options.said(text, (...lines) => { setTimeout(() => { at += 2_000; for (const line of lines) keys.type(line); }, 0); });
+      },
+      approve: async (id, digits) => { sent.push({ id, digits }); return options.approve?.(sent.length) ?? "approved"; },
+    });
+    return { code, out, text: out.join(""), sent, reads };
+  }
+  const prompt = (said: string, id: string): boolean => said.includes(joinOf(id).label) && said.endsWith(": ");
+
+  it("asks for the six digits the new device shows, shows none itself, takes no three, and lets it in with all six", async () => {
+    let asked = 0;
+    const { code, out, sent } = await joining({
+      joins: [joinOf("j1")],
+      said: (said, answer) => { if (prompt(said, "j1")) answer(++asked === 1 ? "456" : "123 456"); },
+    });
+    expect(code).toBe(0);
+    expect(asked).toBe(2);
+    // no candidates: the terminal shows no digits to pick from
+    expect(out.filter((said) => prompt(said, "j1")).join("")).not.toMatch(/[0-9]/);
+    expect(sent).toEqual([{ id: "j1", digits: "123456" }]);
+  });
+
+  it("ends a join at one wrong entry, never asking for it again, and goes on to the next; Enter by itself sends nothing", async () => {
+    const asked: string[] = [];
+    const { code, sent } = await joining({
+      joins: [joinOf("j1"), joinOf("j2")],
+      said: (said, answer) => {
+        if (prompt(said, "j1")) { asked.push("j1"); answer("000000"); }
+        if (prompt(said, "j2")) { asked.push("j2"); answer(""); }
+      },
+      approve: () => "wrong_digits",
+    });
+    expect(code).toBe(0);
+    expect(asked).toEqual(["j1", "j2"]);
+    expect(sent).toEqual([{ id: "j1", digits: "000000" }]);
+  });
+
+  it("stops at a locked or strict PC, says so, and asks about no other join", async () => {
+    for (const refusal of ["locked", "strict"] as const) {
+      const asked: string[] = [];
+      const { code, text, sent } = await joining({
+        joins: [joinOf("j1"), joinOf("j2")],
+        said: (said, answer) => { if (prompt(said, "j1")) { asked.push("j1"); answer("123456"); } if (prompt(said, "j2")) asked.push("j2"); },
+        approve: () => refusal,
+      });
+      expect(code).toBe(1);
+      expect(asked).toEqual(["j1"]);
+      expect(sent).toHaveLength(1);
+      expect(text).toContain(refusal === "locked" ? "locked" : "safety log");
+    }
+  });
+
+  it("never says a members join is approved where a block here keeps that device out, on a PC with no list", async () => {
+    const { code, out } = await joining({ joins: [{ ...joinOf("j1"), list_held: true }], said: (said, answer) => { if (said.includes("asks to join your account")) answer("123456"); } });
+    expect(code).toBe(0);
+    expect(out.at(-1)).toStartWith("Tablet one was not let in here: a device was blocked on this PC, and until that block is lifted this PC keeps out every device that came after it. Lift");
+    expect(out.join("")).not.toMatch(/Approved:|is let in;/);
+  });
+
+  it("never says a first or members join is let in or approved where this PC keeps the device out, and says each reason its own way", async () => {
+    // what GET /api/relay/joins names in held_why (server/devices.ts KeptOut), and one this command does not know yet
+    const reasons = ["block", "freeze", "account_hold", "account_removed", "untrusted", "closed", "locked", "a_later_reason"];
+    const said = new Set<string>();
+    for (const held_why of reasons) {
+      for (const join of [{ ...joinOf("j1"), held_why }, { ...joinOf("j1"), digits: "482913", held_why }]) {
+        const { code, out } = await joining({ joins: [join], said: (text, answer) => { if (prompt(text, "j1")) answer("482913"); } });
+        expect(code).toBe(0);
+        expect(out.join("")).not.toMatch(/Approved:|is let in;|was received/);
+        expect(out.at(-1)).toStartWith("Tablet one was not let in");
+        said.add(out.at(-1)!);
+      }
+    }
+    expect(said.size).toBe(reasons.length);
+  });
+
+  it("goes by what the approval's answer names, which may have come since the joins were read, and never says the device is let in", async () => {
+    for (const join of [joinOf("j1"), { ...joinOf("j1"), digits: "482913" }, { ...joinOf("j1"), list_held: true }]) {
+      const { code, out } = await joining({ joins: [join], said: (text, answer) => { if (prompt(text, "j1")) answer("482913"); }, approve: () => ({ held_why: "account_hold" }) });
+      expect(code).toBe(0);
+      expect(out.join("")).not.toMatch(/Approved:|is let in;|was received|blocked/);
+      expect(out.at(-1)).toStartWith("Tablet one was not let in here");
+    }
+  });
+
+  it("lets the answer say that nothing keeps the device out any more, whatever the joins said a moment before", async () => {
+    const lifted = async (join: OwnJoin) => (await joining({ joins: [join], said: (text, answer) => { if (prompt(text, "j1")) answer("482913"); }, approve: () => ({ held_why: null }) })).out.at(-1);
+    expect(await lifted({ ...joinOf("j1"), digits: "482913", held_why: "block", list_held: true })).toBe("Tablet one is let in; it opens this PC in a moment.\n");
+    expect(await lifted({ ...joinOf("j1"), held_why: "freeze", list_held: true })).toStartWith("Approved: Tablet one");
+  });
+
+  it("approves nothing when its input is not a terminal: it reads no line and sends nothing", async () => {
+    const { code, sent, reads } = await joining({ joins: [joinOf("j1")], terminal: false, said: (_said, answer) => answer("123456") });
+    expect(code).toBe(1);
+    expect([sent, reads]).toEqual([[], 0]);
+  });
+
+  describe("a first join: the first device that opens a PC with no member, which only this PC may let in", () => {
+    const ASKED_AT = "2026-11-22T11:58:00.000Z";
+    const clock = new Date(ASKED_AT).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" });
+    // the digits come with a first join (its own window's card shows them); the terminal never does
+    const firstOf = (id: string, digits: string) => ({ id, label: id === "f1" ? "Pixel" : "Galaxy", asked_at: ASKED_AT, digits });
+    const firstPrompt = (label: string) => `${label} asks to open this PC (from Ovis account acct_1a2b3c4, asked at ${clock}). Type the six digits ${label} shows (one wrong entry ends this request), or press Enter to skip: `;
+
+    it("names the device, the account it comes from and when it asked, shows none of its digits, and lets it in with all six typed", async () => {
+      let asked = 0;
+      const { code, out, sent } = await joining({
+        joins: [firstOf("f1", "482913")], account: "acct_1a2b3c4d5e6f",
+        said: (said, answer) => { if (said === firstPrompt("Pixel")) answer(++asked === 1 ? "913" : "482 913"); },
+      });
+      expect(code).toBe(0);
+      expect(asked).toBe(2);
+      expect(out[0]).toBe(firstPrompt("Pixel"));
+      for (const said of out) expect(said).not.toMatch(/482|913/);
+      expect(sent).toEqual([{ id: "f1", digits: "482913" }]);
+      expect(out.at(-1)).toBe("Pixel is let in; it opens this PC in a moment.\n");
+    });
+
+    it("says only that the approval was received for a join the account's signed list lets in: the device is in once its entry is", async () => {
+      const { code, out } = await joining({
+        joins: [{ ...firstOf("f1", "482913"), list: true }], account: "acct_1a2b3c4d5e6f",
+        said: (said, answer) => { if (said === firstPrompt("Pixel")) answer("482913"); },
+      });
+      expect(code).toBe(0);
+      expect(out.at(-1)).toBe("The approval of Pixel was received. It opens this PC once it is in your account's list, which takes a moment; if it does not, have it ask again.\n");
+      expect(out.join("")).not.toContain("is let in");
+    });
+
+    it("says that Ovis on this PC needs an update where it is behind its account's list, and never that the device is let in", async () => {
+      const { code, out } = await joining({
+        joins: [{ ...firstOf("f1", "482913"), list: true, list_behind: true }], account: "acct_1a2b3c4d5e6f",
+        said: (said, answer) => { if (said === firstPrompt("Pixel")) answer("482913"); },
+      });
+      expect(code).toBe(0);
+      expect(out.at(-1)).toBe("Pixel was not let in: Ovis on this PC is older than what a device wrote into your account's list, and lets nobody new in until it is updated. Update Ovis on this PC (Settings → Updates), then have Pixel ask again; or allow it on another device of your account.\n");
+      expect(out.join("")).not.toMatch(/is let in|was received/);
+    });
+
+    it("says that this PC lets nobody into the list itself where it joined by an invite, and never that the approval was received", async () => {
+      const { code, out } = await joining({
+        joins: [{ ...firstOf("f1", "482913"), list: true, list_not_signer: true }], account: "acct_1a2b3c4d5e6f",
+        said: (said, answer) => { if (said === firstPrompt("Pixel")) answer("482913"); },
+      });
+      expect(code).toBe(0);
+      expect(out.at(-1)).toBe("Pixel was not let in: this PC joined your account by an invite, and a PC that did lets nobody into your account's list itself. Allow Pixel on another device of your account.\n");
+      expect(out.join("")).not.toMatch(/is let in|was received/);
+    });
+
+    it("says that this PC came in as its account moved and has no key of its own in the list, never an invite, and how it gets one", async () => {
+      const { code, out } = await joining({
+        joins: [{ ...firstOf("f1", "482913"), list: true, list_needs_keys: true }], account: "acct_1a2b3c4d5e6f",
+        said: (said, answer) => { if (said === firstPrompt("Pixel")) answer("482913"); },
+      });
+      expect(code).toBe(0);
+      expect(out.at(-1)).toBe("Pixel was not let in: this PC came into your account's list as your account moved, and holds no key of its own in it yet, so it lets nobody into the list itself. Allow Pixel on another device of your account, or run ovis add on this PC to give it its keys (compare the number with a device of your account), then have Pixel ask again.\n");
+      expect(out.join("")).not.toMatch(/invite|is let in|was received/);
+    });
+
+    it("says that this PC keeps that device out by a block here, whatever the list holds, and where the block is lifted", async () => {
+      const { code, out } = await joining({
+        joins: [{ ...firstOf("f1", "482913"), list: true, list_held: true }], account: "acct_1a2b3c4d5e6f",
+        said: (said, answer) => { if (said === firstPrompt("Pixel")) answer("482913"); },
+      });
+      expect(code).toBe(0);
+      expect(out.at(-1)).toBe("Pixel was not let in here: a device was blocked on this PC, and until that block is lifted this PC keeps out every device that came after it, whether or not your account's list holds it. Lift the block on a device of your account that is older than it and signs in with two-step sign-in, or run ovis recover on this PC, which lists the block with the command that lifts it. Pixel can open this PC after that.\n");
+      expect(out.join("")).not.toMatch(/is let in;|was received|not added/);
+    });
+
+    it("approves nothing for a join this PC cannot let in, from an app older than its account's list, and says to update that app", async () => {
+      const { code, out, sent, reads } = await joining({
+        joins: [{ ...firstOf("f1", "482913"), list_unknown: true }], account: "acct_1a2b3c4d5e6f",
+        said: (said, answer) => { if (said === firstPrompt("Pixel")) answer("482913"); },
+      });
+      expect(code).toBe(0);
+      expect(sent).toEqual([]);
+      expect(reads).toBe(0);
+      expect(out.join("")).toBe("Pixel cannot be let in here: this PC lets devices into your account by its signed list, and Pixel asked without its part of that list, as an Ovis older than 0.5.10 does. Update Ovis on Pixel, then have it ask to join again.\n");
+    });
+
+    it("says so when the digits are wrong, which ends that join, and how to try again; Enter by itself skips the next and sends nothing", async () => {
+      const { code, out, sent } = await joining({
+        joins: [firstOf("f1", "482913"), firstOf("f2", "111222")], account: "acct_1a2b3c4d5e6f",
+        said: (said, answer) => {
+          if (said === firstPrompt("Pixel")) answer("000000");
+          if (said === firstPrompt("Galaxy")) answer("");
+        },
+        approve: () => "wrong_digits",
+      });
+      expect(code).toBe(0);
+      expect(sent).toEqual([{ id: "f1", digits: "000000" }]);
+      expect(out).toContain("That is not the number Pixel shows, so it was not let in. To try again, have Pixel ask again, then run ovis approve again.\n");
+      expect(out).toContain("Galaxy is left waiting until its time runs out.\n");
+    });
+
+    it("says only that the approval was received for every join into the list, a join that is not a first one too, and that Ovis needs an update where this PC is behind", async () => {
+      const typed = (said: string, answer: (line: string) => void) => { if (prompt(said, "j1")) answer("123456"); };
+      const listed = await joining({ joins: [{ ...joinOf("j1"), list: true }], account: null, said: typed });
+      expect(listed.out.at(-1)).toBe("The approval of Tablet one was received. It opens this PC once it is in your account's list, which takes a moment; if it does not, have it ask again.\n");
+      expect(listed.out.join("")).not.toContain("joins your account");
+      const behind = await joining({ joins: [{ ...joinOf("j1"), list: true, list_behind: true }], account: null, said: typed });
+      expect(behind.out.at(-1)).toContain("Update Ovis on this PC");
+      expect(behind.out.join("")).not.toMatch(/joins your account|was received/);
+    });
+
+    it("leaves out the account when this PC did not say which, and asks about a members join as before", async () => {
+      const { out, sent } = await joining({
+        joins: [firstOf("f1", "482913"), joinOf("j1")], account: null,
+        said: (said, answer) => {
+          if (said.startsWith("Pixel asks")) answer("482913");
+          if (prompt(said, "j1")) answer("123456");
+        },
+      });
+      expect(out[0]).toBe(`Pixel asks to open this PC (asked at ${clock}). Type the six digits Pixel shows (one wrong entry ends this request), or press Enter to skip: `);
+      expect(out).toContain("Approved: Tablet one joins your account once it confirms.\n");
+      expect(sent).toEqual([{ id: "f1", digits: "482913" }, { id: "j1", digits: "123456" }]);
+    });
+
+    it("where its input is not a terminal, lists each first join with the way to let it in, and approves nothing", async () => {
+      const { code, out, sent, reads } = await joining({
+        joins: [firstOf("f1", "482913")], account: "acct_1a2b3c4d5e6f", terminal: false,
+        said: (_said, answer) => answer("482913"),
+      });
+      expect(code).toBe(1);
+      expect([sent, reads]).toEqual([[], 0]);
+      expect(out).toEqual([
+        `Pixel asks to open this PC (from Ovis account acct_1a2b3c4, asked at ${clock}). Run ovis approve in a terminal on this PC and type the six digits Pixel shows.\n`,
+        "This is not run in a terminal, so no request can be answered here. Nothing was declined: the requests keep waiting. Run this in a terminal to answer them (over ssh, run ssh -t).\n",
+      ]);
+    });
   });
 });

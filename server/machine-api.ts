@@ -1,12 +1,14 @@
 import { subscribeMachineEvents } from "./machine-events.ts";
 import { wireMachine, wireMachineEvent, type WireMachine } from "../shared/compact-agents.ts";
-import type { DevicePairedEvent, DeviceRemovedEvent, MachineRoster, PcInstallJob, PcInstallRequest, PcUpdateAll, PcUpdateStarted, RelayPairingsEvent, RemotePairingsEvent, SetupAction, SetupRequest } from "../shared/machines.ts";
+import { isForwardBind, LOCAL_MACHINE, type DevicePairedEvent, type DevicePairedSeenEvent, type DeviceRemovedEvent, type Machine, type MachineForwardRequest, type MachineForwardResponse, type MachineRoster, type PcInstallJob, type PcInstallRequest, type PcUpdateAll, type PcUpdateStarted, type PendingRedemptionsEvent, type RelayPairingsEvent, type RemotePairingsEvent, type SetupAction, type SetupRequest } from "../shared/machines.ts";
 import type { AgentRowTokens } from "../shared/pane-tokens.ts";
 import type { SharedPreferences } from "../shared/preferences.ts";
 import type { PanePromptResponse, SessionSnapshot } from "../shared/protocol.ts";
 import type { SeenFinish } from "../shared/seen.ts";
-import { AccountPcError, MachineActionRequired, MachineManager, PcUpdateRefused, type AccountPcFailure } from "./machines.ts";
+import type { DeviceStore } from "./devices.ts";
+import { AccountPcError, MachineActionRequired, MachineForwardError, MachineManager, PcUpdateRefused, type AccountPcFailure } from "./machines.ts";
 import { TypedCodeError, type TypedCodeFailure } from "../shared/relay-code-offer.ts";
+import { TargetAccountPcError } from "../shared/relay-channel.ts";
 import { TailnetPcError } from "./tailnet-pcs.ts";
 import { canSendSecret, sameOrigin } from "./machine-security.ts";
 import { isJsonObject, jsonResponse, setRequestRoute } from "./http.ts";
@@ -15,8 +17,13 @@ import { crossSiteFileRead, FILE_POLICY, pagePolicy } from "./file-view.ts";
 import { snapshotWithoutHiddenTokens, withoutHiddenTokens } from "./herdr-sidebar.ts";
 import { parseJson, readCapped, REMOTE_LIMITS, RemoteResponseInvalid, RemoteResponseTooLarge } from "./remote-json.ts";
 import { answerCode, moveAll, moveAllPlans, PC_MOVE_PATH, PC_UPDATE_REQUIRED, tooOldToMove } from "./remote-move.ts";
+import { ADDRESS_PC_WORDS, AddressPcError } from "./address-pc.ts";
 
 const fail = (code: string, message: string, status: number) => jsonResponse({ error: { code, message } }, status);
+
+/** The PCs an account-joined device is told, over its terminal socket or GET /api/machines: this PC's own row alone. */
+export const accountRoster = (layout: AgentRowTokens | null, machines: Machine[]): Machine[] =>
+  withoutHiddenTokens(layout, machines.filter((machine) => machine.id === LOCAL_MACHINE));
 /**
  * Updating this PC's PCs, as switching its own runtime (dispatch.ts): only its owner, from this app's own page (the
  * update header, same origin, no query).
@@ -24,10 +31,17 @@ const fail = (code: string, message: string, status: number) => jsonResponse({ e
 const OWNER_ONLY = "Only the owner's own signed-in or paired devices can change this PC's PCs, from this app's own page.";
 const MOVE_OWNER_ONLY = "Only the owner, from a device signed in or paired to drive this PC, can move another PC";
 const MOVE_FROM_PAGE = "A move must come from this app's own page";
+/** Who may have a PC pair itself with another PC of the account: this PC's own routes (dispatch.ts) and another PC's through it. */
+export const ACCOUNT_PC_OWNER_ONLY = "Add PCs of your account on this PC itself, or from a device paired with it.";
+/**
+ * Another PC's own "Adding a PC of your account" routes (docs/account.md), asked through this PC: that PC answers by
+ * this server's row there, which for a PC added from the account only watches (read_only), as for any write.
+ */
+const ACCOUNT_PC_PATH = /^machines\/relay\/account\/(?:check|start|pair)$/;
 
 /** POST /api/machines/relay/account/*: the status each refusal answers, as `account_pc_<failure>`. */
 const ACCOUNT_PC_STATUS: Record<AccountPcFailure, number> = {
-  invalid: 400, added: 409, self: 409, outdated: 409, offline: 502, gone: 410, busy: 409, refused: 403, declined: 403, cancelled: 499,
+  invalid: 400, added: 409, self: 409, outdated: 409, offline: 502, gone: 410, busy: 409, refused: 403, declined: 403, unanswered: 504, cancelled: 499,
 };
 
 /** POST /api/machines/relay/code: why a typed code found no PC, as `typed_code_<failure>` (the app words each one). */
@@ -85,7 +99,7 @@ export const machineEventsQueuedBytes = (): number => {
  * git and then an agent's start, and a resume on the agent's start and then the check of its store.
  */
 // runtime/move/install waits 200 s here: that PC holds the request up to 180 s (dispatch.ts), so an install that ends late is still told
-export const slowMachinePath = (path: string): boolean => path === "worktree/create" || path === "sessions/resume" || path === "runtime/move/install" || path === "pane/codex-restart";
+export const slowMachinePath = (path: string): boolean => path === "worktree/create" || path === "sessions/resume" || path === "runtime/move/install";
 
 /**
  * A path no route is spelled as: an empty segment (`//`, or a trailing `/`) or an encoded separator.
@@ -93,7 +107,7 @@ export const slowMachinePath = (path: string): boolean => path === "worktree/cre
  * forwards, so such a path must be no route at all rather than "some other route".
  */
 export const nonCanonicalPath = (pathname: string): boolean => pathname.includes("//") || (pathname.length > 1 && pathname.endsWith("/")) || /%2f|%5c/i.test(pathname);
-export const MACHINE_PROXY_PATH = /^(?:session|sessions\/(?:history|resume)|agents|agent-catalog(?:\/(?:install|sign-in))?|integrations|system|usage\/statusline|pane\/(?:read|scroll|find|selection|conversation(?:\/image|\/tool-output)?|summary|commands|files|docs|omo-tasks|background-agent|plan|artifacts|btw|prompt|prompt\/answer|input|keys|close|rename|image|split|zoom|swap|move|resize|clear|focus)|workspace\/(?:create|rename|move|close|directories|diff\/files|diff\/file|diff\/repositories|diff\/refs|git\/log|git\/branches|git\/show|pr|pr\/log|pr\/merge)|worktree\/(?:create|list|inventory|open|remove)|tab\/(?:create|rename|close|move|move-to-workspace)|layout\/ratio|agent\/(?:rename|commands)|plugins\/actions|plugin\/action|fs\/(?:stat|file|favicon|text))$/;
+export const MACHINE_PROXY_PATH = /^(?:session|sessions\/(?:history|resume)|agents|agent-catalog(?:\/(?:install|sign-in))?|integrations|system|usage\/statusline|pane\/(?:read|scroll|find|selection|conversation(?:\/image|\/tool-output)?|summary|commands|files|docs|omo-tasks|background-agent|plan|artifacts|btw|prompt|prompt\/answer|turn\/(?:cancel(?:-children)?|release)|input|keys|close|rename|image|split|zoom|swap|move|resize|clear|focus)|workspace\/(?:create|rename|move|close|directories|diff\/files|diff\/file|diff\/repositories|diff\/refs|git\/log|git\/branches|git\/show|pr|pr\/log|pr\/merge)|worktree\/(?:create|list|inventory|open|remove)|tab\/(?:create|rename|close|move|move-to-workspace)|layout\/ratio|agent\/(?:rename|commands)|plugins\/actions|plugin\/action|fs\/(?:stat|file|favicon|text))$/;
 
 
 function transportFailure(id: string, path: string, error: unknown): Response {
@@ -119,10 +133,14 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
   herdrSidebar?: { get(): AgentRowTokens | null; subscribe(listener: (agents: AgentRowTokens | null) => void): () => void },
   seen?: { list(): SeenFinish[]; subscribe(listener: (finish: SeenFinish) => void): () => void },
   /** durable device enrollments (server/devices.ts), already without the ones this stream's own device made, and relay pairings waiting for approval */
-  pairings?: { subscribe(listener: (event: DevicePairedEvent | DeviceRemovedEvent | RelayPairingsEvent | RemotePairingsEvent) => void): () => void },
+  pairings?: { subscribe(listener: (event: DevicePairedEvent | DevicePairedSeenEvent | DeviceRemovedEvent | RelayPairingsEvent | RemotePairingsEvent | PendingRedemptionsEvent) => void): () => void },
   relayBudget?: EventStreamBudget,
   /** this PC's owner (access.ts ownerAccess): only they may start or stop updates of its PCs */
-  owner = false): Promise<Response> {
+  owner = false,
+  /** OVIS_ACCOUNT_OPENS_ALL is on here: only then does the roster carry a block to another PC's account records */
+  accountOpensAll = false, source?: Pick<DeviceStore, "accountPolicyActive" | "accountError">,
+  /** an account-joined device (DeviceStore.isAccountRow): its roster is accountRoster, and no PC's boot is proved for it */
+  accountRow = false, ovisPort?: number): Promise<Response> {
   const url = new URL(request.url);
   // A PC's file opens as this PC's /api/fs/file does, from any navigation: reading it changes
   // nothing, and Chrome on Android shows a PDF in the viewer's frame as an "Open" button whose
@@ -138,19 +156,32 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
   // one rule for every change to this PC's PCs (adding, setting up, approving, updating, turning on or off, removing,
   // its settings): the owner from any device he signed in or paired himself, from this app's own page. A PC's own
   // routes (its panes, workspaces and files, MACHINE_PROXY_PATH) are driven as this PC's are, and keep their rules
-  const managing = !["GET", "HEAD", "OPTIONS"].includes(request.method) && !(parts.length >= 2 && MACHINE_PROXY_PATH.test(parts.slice(1).join("/")));
+  const path = parts.slice(1).join("/");
+  const accountRecords = accountOpensAll && request.method === "POST" && path === "account/records";
+  // that PC would pair itself with the PC named, by this server's word: only this PC's owner asks it, as for this PC's
+  // own routes (dispatch.ts); a watching device was refused before (read_only)
+  const accountPc = request.method === "POST" && ACCOUNT_PC_PATH.test(path);
+  const proxyPath = MACHINE_PROXY_PATH.test(path) || accountRecords || accountPc;
+  if (accountRecords && !owner) return fail("owner_only", "Manage the account from this PC itself, or from a paired device.", 403);
+  if (accountPc && !owner) return fail("owner_only", ACCOUNT_PC_OWNER_ONLY, 403);
+  const managing = !["GET", "HEAD", "OPTIONS"].includes(request.method) && !proxyPath;
   if (managing && !(owner && updateRequestAllowed(request))) return fail("forbidden", OWNER_ONLY, 403);
+  if (request.method === "POST" && (parts.join("/") === "relay" || parts.join("/") === "relay/code" || parts.join("/") === "tailnet") && source?.accountPolicyActive()) {
+    if (source.accountError !== null) return fail("pc_add_account_unavailable", "Can't add a PC right now. Try again in a moment.", 409);
+    return fail("pc_add_source_bound", "This PC is in an account. Add PCs from your account.", 409);
+  }
   try {
     if (!parts.length && request.method === "GET") {
       setRequestRoute("/api/machines");
       const asked = url.searchParams.getAll("verify_source_boot");
       // as the machine events tell it, for every answer below: without the token values herdr's rows hide
       // (withoutHiddenTokens), and without a PC's own agent_refs (wireMachine)
-      const shown = () => withoutHiddenTokens(herdrSidebar?.get() ?? null, manager.list()).map((machine) => wireMachine(machine, false));
+      const shown = () => (accountRow ? accountRoster : withoutHiddenTokens)(herdrSidebar?.get() ?? null, manager.list()).map((machine) => wireMachine(machine, false));
       if (asked.length === 0) {
         if (url.searchParams.get("compact_agents") !== "1") return jsonResponse({ machines: shown() } satisfies MachineRoster);
         return jsonResponse({ machines: shown().map((machine) => wireMachine(machine, true)) } satisfies { machines: WireMachine[] });
       }
+      if (accountRow) return fail("local_only", "An account-joined device cannot do this from afar", 403);
       if (asked.length > 1 || asked[0] === "") return fail("invalid_query", "verify_source_boot names one PC", 400);
       const machineId = asked[0]!;
       const proof = await manager.verifySourceBoot(machineId, request.signal);
@@ -261,6 +292,20 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
       if (!isJsonObject(body)) return fail("invalid_body", "Expected a pairing link", 400);
       return jsonResponse({ machine: await manager.addRelay(body.link, body.name, body.found) }, 201);
     }
+    // Add a connection → Direct, an https address: only a window direct to this PC that drives it gets here (dispatch.ts)
+    if (parts[0] === "address" && parts.length === 1 && request.method === "POST") {
+      setRequestRoute("/api/machines/address");
+      // the code that PC shows is a secret, like an SSH password
+      if (!canSendSecret(request)) return fail("https_required", "A pairing code requires HTTPS or localhost", 403);
+      const body: unknown = await request.json().catch(() => null);
+      if (!isJsonObject(body)) return fail("invalid_body", "Expected an address and a code", 400);
+      try { return jsonResponse({ machine: await manager.addAddress(body.address, body.code, body.name) }, 201); }
+      catch (error) {
+        if (!(error instanceof AddressPcError)) throw error;
+        const [message, status] = ADDRESS_PC_WORDS[error.failure];
+        return fail(`address_pc_${error.failure}`, message, status);
+      }
+    }
     if (parts[0] === "relay" && parts[1] === "code" && parts.length === 2 && request.method === "POST") {
       setRequestRoute("/api/machines/relay/code");
       // the code is a secret, and what it finds holds the other PC's one-time pairing code, which stays on this server
@@ -275,7 +320,7 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
       }
     }
     // Add a connection → Ovis relay: another PC of the account, vouched for by this window's admission (docs/account.md,
-    // "Adding a PC of your account"). Only a window direct to this PC that drives it gets here (dispatch.ts)
+    // "Adding a PC of your account"). Only a device that drives this PC, directly or over the relay, gets here (dispatch.ts)
     if (parts[0] === "relay" && parts[1] === "account" && parts.length === 3) {
       setRequestRoute(`/api/machines/relay/account/${parts[2]}`);
       if (readOnly) return fail("read_only", "this device can only watch", 403);
@@ -299,7 +344,7 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             const line = (value: unknown): void => { try { controller.enqueue(encoder.encode(`${JSON.stringify(value)}\n`)); } catch {} };
-            void manager.pairAccountPc(body.ticket, (digits) => line({ digits }), request.signal)
+            void manager.pairAccountPc(body.ticket, () => line({ waiting: true }), request.signal)
               .then((machine) => line({ machine }), (error: unknown) => {
                 if (error instanceof AccountPcError) line({ error: { code: `account_pc_${error.failure}`, message: error.message } });
                 else line({ error: { code: "internal_error", message: error instanceof Error ? error.message : String(error) } });
@@ -404,6 +449,32 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
       return jsonResponse(await moveAll(manager, plans), 202);
     }
     const id = parts[0]!;
+    if (parts.length === 2 && path === "forward") {
+      setRequestRoute("/api/machines/:machine_id/forward");
+      if (request.method !== "POST") return fail("method_not_allowed", "Use POST", 405);
+      if (readOnly) return fail("read_only", "this device can only watch", 403);
+      const revoke = new AbortController();
+      const unwatch = onRevoke?.(() => revoke.abort());
+      const signal = AbortSignal.any([request.signal, revoke.signal]);
+      try {
+        const body: unknown = await request.json().catch(() => null);
+        if (signal.aborted) return fail("forward_cancelled", "Opening this SSH port forward was cancelled", 499);
+        if (!isJsonObject(body) || Object.keys(body).some((key) => key !== "port" && key !== "bind")
+          || typeof body.port !== "number" || !Number.isInteger(body.port) || body.port < 1 || body.port > 65535
+          || (body.bind !== undefined && (typeof body.bind !== "string" || !isForwardBind(body.bind)))) {
+          return fail("invalid_body", "Expected an integer port from 1 to 65535 and, optionally, a loopback address", 400);
+        }
+        const input: MachineForwardRequest = { port: body.port, bind: body.bind };
+        const bind = input.bind ?? "127.0.0.1";
+        const port = await manager.forwardWebPort(id, input.port, bind, ovisPort ?? Number(url.port || (url.protocol === "https:" ? 443 : 80)), signal);
+        if (signal.aborted) return fail("forward_cancelled", "Opening this SSH port forward was cancelled", 499);
+        return jsonResponse({ url: `http://${bind}:${port}` } satisfies MachineForwardResponse);
+      } catch (error) {
+        if (!(error instanceof MachineForwardError)) throw error;
+        const status = { machine_not_found: 404, forward_failed: 502, machine_offline: 503, forward_not_ssh: 409, forward_busy: 409, forward_cancelled: 499 }[error.code];
+        return fail(error.code, error.message, status);
+      } finally { unwatch?.(); }
+    }
     if (parts.length === 2 && parts[1] === "update") {
       setRequestRoute("/api/machines/:machine_id/update");
       if (request.method === "DELETE") return jsonResponse({ cancelled: manager.cancelUpdate(id) });
@@ -435,11 +506,10 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
       manager.patch(id, patch); return jsonResponse({ ok: true });
     }
     if (parts.length === 1 && request.method === "DELETE") { setRequestRoute("/api/machines/:machine_id"); manager.remove(id); return jsonResponse({ ok: true }); }
-    const path = parts.slice(1).join("/");
     // earlier sessions carry their first prompts, and a folder's command files name what is in it (the new-tab
     // dialog's agent commands, a pane's command rows), as do the paths under a pane's folder and a plugin run's
     // output, and a repository's checkouts: never asked for a watching device with the PC's credential
-    if (readOnly && (path === "sessions/history" || path === "agent/commands" || path === "pane/commands" || path === "pane/files" || path === "pane/docs" || path === "plugin/action" || path === "worktree/list" || path === "worktree/inventory")) return fail("read_only", "this device can only watch", 403);
+    if (readOnly && (path === "sessions/history" || path === "agent/commands" || path === "pane/commands" || path === "pane/files" || path === "pane/docs" || path === "plugin/action" || path === "worktree/list" || path === "worktree/inventory" || path === "workspace/diff/repositories")) return fail("read_only", "this device can only watch", 403);
     const movePath = PC_MOVE_PATH.test(path);
     // a move's plan names every pane's folder and conversation, and the rest move or end them: a driving device's only
     if (readOnly && movePath) return fail("read_only", "this device can only watch", 403);
@@ -447,7 +517,7 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
     // that PC refuses a move route with a query (updateRequestAllowed), which would read as an Ovis too old below
     if (movePath && url.search !== "") return fail("invalid_query", "The move routes take no query", 400);
     if (movePath && request.method !== "GET" && !updateRequestAllowed(request)) return fail("forbidden", MOVE_FROM_PAGE, 403);
-    if (MACHINE_PROXY_PATH.test(path) || movePath) {
+    if (proxyPath || movePath) {
       // `path` is a finite endpoint literal, never the machine id or an arbitrary suffix.
       setRequestRoute(`/api/machines/:machine_id/${path}`);
       // a connection that may only watch is refused here as well as at the access check, by the same rule
@@ -465,8 +535,9 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
       if (contentType) headers.set("content-type", contentType);
       const ifNoneMatch = request.headers.get("if-none-match");
       if (ifNoneMatch) headers.set("if-none-match", ifNoneMatch);
-      // what that PC asks of a move from its own page; this server's own guards already passed it here
-      if (movePath) headers.set("x-herdr-update", "1");
+      // The receiver's app mutation markers; this server has already checked the caller.
+      if (movePath || accountPc) headers.set("x-herdr-update", "1");
+      if (accountRecords || accountPc) headers.set("x-herdr-machine", "1");
       const abort = new AbortController();
       if (path === "fs/file") {
         // a file (a video, say) streams through, with its ranges, never held here; it can
@@ -496,13 +567,28 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
           return new Response(response.body, { status: response.status, headers: passed });
         } catch (error) { return transportFailure(id, path, error); }
       }
+      if (accountPc) {
+        // passed on as it comes, never held: `pair` is a stream of lines whose first, `waiting`, tells the person to approve
+        // on another device while that PC waits for a member's approval, up to 180 s there (dispatch.ts); held 200 s here
+        try {
+          const response = await fetch(`${endpoint.url}/api/${path}`, { method: "POST", headers, body: request.body, redirect: "error",
+            signal: AbortSignal.any([request.signal, AbortSignal.timeout(path.endsWith("/pair") ? 200_000 : 75_000)]) });
+          return new Response(response.body, { status: response.status, headers: {
+            "content-type": response.headers.get("content-type") ?? "application/json", "cache-control": "no-store", "x-accel-buffering": "no",
+            "x-content-type-options": "nosniff", "content-security-policy": "sandbox; default-src 'none'",
+          } });
+        } catch (error) { return transportFailure(id, path, error); }
+      }
       // A watching device gets a plan card as the PC's screen shows it, never Claude's plan file:
       // the PC is asked for that (`plan=0`), and a PC that ignores the ask loses the file here.
       const watchedPrompt = readOnly && path === "pane/prompt";
       const target = new URL(`${endpoint.url}/api/${path}${url.search}`);
       if (watchedPrompt) target.searchParams.set("plan", "0");
       // nor has it the PC run its shell profile again: the PC sees this server's full token, not the watch
-      if (readOnly && path === "agent-catalog") target.searchParams.delete("recheck");
+      if (readOnly && (path === "agent-catalog" || path === "agents")) {
+        target.searchParams.delete("recheck");
+        target.searchParams.set("profile-recheck", "0");
+      }
       const untrack = manager.trackTerminal(id, () => abort.abort());
       const moved = path === "workspace/move" && request.method === "POST" ? manager.refreshAfterMove(id) : null;
       try {
@@ -546,5 +632,8 @@ export async function handleMachineRequest(request: Request, manager: MachineMan
       finally { untrack(); }
     }
     return fail("not_found", "Unknown PC endpoint", 404);
-  } catch (e) { return fail("machine_request_failed", e instanceof Error ? e.message : String(e), 400); }
+  } catch (e) {
+    if (e instanceof TargetAccountPcError) return fail("pc_add_target_bound", e.message, 409);
+    return fail("machine_request_failed", e instanceof Error ? e.message : String(e), 400);
+  }
 }

@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { appContext } from "./app-context.ts";
 import { createServer } from "../server/index.ts";
 import { workspaceCreate, workspaceClose } from "../server/herdr/client.ts";
 import { UsageService } from "../server/usage.ts";
@@ -25,7 +26,7 @@ try {
   server = createServer({ port: 0, hostname: "127.0.0.1", token: "", stateDir: join(root, "state"), usage: new UsageService(undefined, []) });
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
   for (const width of [390, 844]) for (const theme of ["dark", "light"]) for (const mode of ["popup", "reader"]) {
-    const context = await browser.newContext({ viewport: { width, height: width === 390 ? 844 : 390 }, isMobile: true, hasTouch: true, colorScheme: theme === "dark" ? "dark" : "light" });
+    const context = await appContext(browser, { viewport: { width, height: width === 390 ? 844 : 390 }, isMobile: true, hasTouch: true, colorScheme: theme === "dark" ? "dark" : "light" });
     try {
       await context.addInitScript(theme => localStorage.setItem("ovis:settings", JSON.stringify({ theme, language: "en" })), theme);
       const page = await context.newPage();

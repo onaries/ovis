@@ -4,6 +4,7 @@ import { appendFileSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSy
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { appContext } from "./app-context.ts";
 import { build as viteBuild } from "vite";
 import { CodexBackgroundTasks } from "../server/codex-background.ts";
 import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
@@ -70,7 +71,7 @@ try {
     db.run("UPDATE thread_spawn_edges SET status = 'open'");
     db.run("UPDATE threads SET tokens_used = 29014");
     writeFileSync(parent, started + completed); tracker.poll("parent", null); activityReads = 0;
-    const page = await browser.newPage({ viewport: { width, height: 900 } });
+    const page = await (await appContext(browser, { viewport: { width, height: 900 } })).newPage();
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.addInitScript(({ theme }) => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme })), { theme });

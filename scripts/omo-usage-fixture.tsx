@@ -1,6 +1,6 @@
 import "../src/styles.css";
 import { createRoot } from "react-dom/client";
-import { Turn } from "../src/components/ChatView.tsx";
+import { Turn } from "../src/components/ChatTurn.tsx";
 import { SettingsProvider } from "../src/lib/settings.ts";
 
 const root = document.getElementById("root");

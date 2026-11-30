@@ -5,7 +5,7 @@ import { pagePolicy } from "../server/file-view.ts";
 import { CONTENT_SECURITY_POLICY, IMMUTABLE_CACHE, REVALIDATE, shellContentSecurityPolicy } from "../server/static.ts";
 import { REGIONAL_APPS } from "../shared/relay-regions.ts";
 import { injectBootstrap } from "./theme-bootstrap-build.ts";
-import { ANDROID_APP_FINGERPRINTS, APP_ID, IOS_APP_ID, RENDER_PATH, SHELL_META, shellCaddyfile, shellFiles, shellHeaders, shellIndexHtml, shellManifest, shellRedirects } from "./shell-build.ts";
+import { ANDROID_APP_FINGERPRINTS, APP_ID, IOS_APP_ID, MISSING_ASSET_PAGE, RENDER_DOCUMENT, RENDER_PATH, SHELL_FILE_NAMES, SHELL_META, shellBuild, shellCaddyfile, shellFiles, shellHeaders, shellIndexHtml, shellManifest, shellRedirects } from "./shell-build.ts";
 
 const root = join(import.meta.dir, "..");
 const indexHtml = readFileSync(join(root, "index.html"), "utf8");
@@ -100,6 +100,16 @@ describe("the shell's page", () => {
     expect(both.indexOf("ovis-account-providers")).toBeLessThan(both.indexOf("</head>"));
   });
 
+  it("names the relay typed codes are looked up on only when the build names one, and refuses one that is not a wss origin", () => {
+    expect(shellIndexHtml(indexHtml)).not.toContain("ovis-relay");
+    for (const not of ["", "https://relay.example", "not a url", "wss://relay.example/path", `wss://${"a".repeat(250)}.example`]) expect(() => shellIndexHtml(indexHtml, { OVIS_RELAY_URL: not })).toThrow("OVIS_RELAY_URL must be a wss origin");
+    // written as the PC reads it
+    expect(shellIndexHtml(indexHtml, { OVIS_RELAY_URL: "wss://Relay.Example:443" })).toContain('<meta name="ovis-relay" content="wss://relay.example" />');
+    // a PC on one of Ovis's relays holds its codes on the global one, where a shell with no meta looks
+    for (const ovis of ["wss://relay.ovis.sh", "wss://relay-ap.ovis.sh"]) expect(shellIndexHtml(indexHtml, { OVIS_RELAY_URL: ovis })).not.toContain("ovis-relay");
+    expect(shellIndexHtml(indexHtml, { OVIS_RELAY_URL: "wss://relay.example/" })).toContain('<meta name="ovis-relay" content="wss://relay.example" />');
+  });
+
   it("changes nothing else in the page", () => {
     const html = shellIndexHtml(indexHtml, { OVIS_ACCOUNT_SERVICE_URL: "off" }).replace(`  ${SHELL_META}\n  `, "").replace('href="manifest.webmanifest', 'href="/manifest.webmanifest');
     expect(html).toBe(indexHtml);
@@ -152,7 +162,7 @@ describe("the shell's redirects", () => {
       ["/s/:id", "/s/:id/", "301"],
       ["/s/:id/manifest.webmanifest", "/manifest.webmanifest", "200"],
       ["/s/:id/sw.js", "/sw.js", "200"],
-      [RENDER_PATH, "/render.html", "200"],
+      [RENDER_PATH, RENDER_DOCUMENT, "200"],
       ["/s/*", "/index.html", "200"],
     ]);
   });
@@ -166,8 +176,9 @@ describe("the shell's headers", () => {
     expect(shellContentSecurityPolicy(Object.values(REGIONAL_APPS))).not.toBe(CONTENT_SECURITY_POLICY);
   });
 
-  it("give the render host the page policy alone, detaching the shell's first", () => {
+  it("give the render host the page policy alone, detaching the shell's first, and render.html at its own address too", () => {
     expect(blocks.get(RENDER_PATH)).toEqual(["! Content-Security-Policy", `Content-Security-Policy: ${pagePolicy(null)}`]);
+    expect(blocks.get(RENDER_DOCUMENT)).toEqual(["! Content-Security-Policy", `Content-Security-Policy: ${pagePolicy(null)}`]);
     expect(pagePolicy(null)).not.toMatch(/'nonce-|'sha(?:256|384|512)-/);
     expect(pagePolicy(null)).toContain("sandbox allow-scripts");
   });
@@ -182,12 +193,30 @@ describe("the shell's headers", () => {
   });
 });
 
+describe("the shell's hashed files", () => {
+  it("have a 404 page under /assets/, so Pages never answers a missing one with the page", () => {
+    expect(MISSING_ASSET_PAGE.startsWith("assets/")).toBe(true);
+    expect(shellFiles(manifest)[MISSING_ASSET_PAGE]).toBeString();
+  });
+
+  it("take names no 0.5.8 shell served (eight hash characters), for the app's code and its workers alike", () => {
+    const config = (shellBuild().config as () => { build: { rollupOptions: { output: unknown } }; worker: { rollupOptions: { output: unknown } } })();
+    expect(config.build.rollupOptions.output).toBe(SHELL_FILE_NAMES);
+    expect(config.worker.rollupOptions.output).toBe(SHELL_FILE_NAMES);
+    for (const name of Object.values(SHELL_FILE_NAMES)) expect(name).toMatch(/^assets\/\[name\]-\[hash:10\]/);
+  });
+});
+
 describe("the shell's Caddy site", () => {
   it("sends the policies and caching the Pages headers send", () => {
     const site = shellCaddyfile("app-ap.ovis.sh");
     expect(site).toContain(`header @notrender Content-Security-Policy "${shellContentSecurityPolicy(Object.values(REGIONAL_APPS))}"`);
     expect(site).toContain(`header @render Content-Security-Policy "${pagePolicy(null)}"`);
-    expect(site).toContain(`header /assets/* Cache-Control "${IMMUTABLE_CACHE}"`);
+    expect(site).toContain(`@asset {\n\t\tpath /assets/*\n\t\tfile\n\t}`);
+    expect(site).toContain(`header @asset Cache-Control "${IMMUTABLE_CACHE}"`);
+    expect(site).toContain(`@missingasset {\n\t\tpath /assets/*\n\t\tnot file\n\t}`);
+    expect(site).toContain(`header @missingasset Cache-Control "no-store"`);
+    expect(site).not.toContain("header /assets/*");
     expect(site).toContain(`Cache-Control "${REVALIDATE}"`);
     for (const value of [shellContentSecurityPolicy(Object.values(REGIONAL_APPS)), pagePolicy(null)]) expect(value).not.toContain('"');
   });

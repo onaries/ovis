@@ -7,6 +7,7 @@ import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { chromium } from "playwright-core";
+import { appContext } from "./app-context.ts";
 import { createServer } from "../server/index.ts";
 import { herdrRpc, workspaceClose, workspaceCreate } from "../server/herdr/client.ts";
 import { UsageService } from "../server/usage.ts";
@@ -37,16 +38,16 @@ mkdirSync(dirname(launcher), { recursive: true });
 const readyFile = join(root, "ready");
 const control = join(root, "control.sock");
 writeFileSync(launcher, `import { openSync, writeFileSync } from 'node:fs';
-import { createServer } from 'node:net';
+import { createServer as createListener } from 'node:net';
 for (const path of ${JSON.stringify(paths)}) { openSync(path, 'r'); openSync(path.replace(/session\\.v4\\.jsonl\\.zstd$/, 'session.lock'), 'w'); }
 let listener;
 async function attach(id) {
   if (listener) await new Promise((resolve, reject) => listener.close(error => error ? reject(error) : resolve()));
-  listener = createServer();
+  listener = createListener();
   await new Promise((resolve, reject) => { listener.once('error', reject); listener.listen(${JSON.stringify(inject)} + '/' + id + '.sock', resolve); });
 }
 await attach(${JSON.stringify(ids[0])});
-createServer(socket => { socket.once('data', async data => {
+createListener(socket => { socket.once('data', async data => {
   await attach(data.toString().trim()); socket.end('attached\\n');
 }); }).listen(${JSON.stringify(control)}, () => writeFileSync(${JSON.stringify(readyFile)}, 'ready'));
 `);
@@ -85,7 +86,7 @@ try {
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox", "--no-proxy-server"] });
   for (const width of [1280, 390]) for (const theme of ["dark", "light"]) {
     await attach(ids[0]);
-    const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: width === 390, hasTouch: width === 390, colorScheme: theme === "dark" ? "dark" : "light" });
+    const context = await appContext(browser, { viewport: { width, height: 844 }, isMobile: width === 390, hasTouch: width === 390, colorScheme: theme === "dark" ? "dark" : "light" });
     try {
       await context.addInitScript(({ paneId, theme }) => {
         localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", theme }));

@@ -3,6 +3,7 @@ import { mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { build } from "vite";
 import { chromium } from "playwright-core";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 
 const checkDir = process.env.CHECK_DIR;
@@ -22,7 +23,7 @@ const browser = await chromium.launch({ executablePath: chromePath(), headless: 
 const results: unknown[] = [];
 try {
   for (const width of [390, 1440]) for (const dark of [false, true]) {
-    const context = await browser.newContext({ viewport: { width, height: 844 }, isMobile: width === 390, hasTouch: width === 390 });
+    const context = await appContext(browser, { viewport: { width, height: 844 }, isMobile: width === 390, hasTouch: width === 390 });
     const page = await context.newPage();
     await page.addInitScript(dark => {
       document.addEventListener("DOMContentLoaded", () => {

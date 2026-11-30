@@ -2,13 +2,14 @@ import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Browser } from "playwright-core";
+import { appContext, installClock } from "./app-context.ts";
 import { sheetsSettled } from "./sheets-settled.ts";
 import { openLens } from "./header-lens.ts";
 
 type ViewportQA = Window & { viewportQA: { resize: (height: number) => void; pointer: (touch: boolean) => void } };
 
 export async function checkMobileViewport(browser: Browser, origin: string, paneId: string): Promise<void> {
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true, locale: "en-US" });
+  const context = await appContext(browser, { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
     await context.addInitScript(() => {
       if (localStorage.getItem("ovis:settings") === null) localStorage.setItem("ovis:settings", JSON.stringify({ terminalInputMode: "line" }));
@@ -27,6 +28,7 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
       };
     });
     const page = await context.newPage();
+    await installClock(page);
     const errors: string[] = [];
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(`${origin}/?pane=${encodeURIComponent(paneId)}`);
@@ -84,7 +86,8 @@ export async function checkMobileViewport(browser: Browser, origin: string, pane
       document.body.append(next);
       next.focus();
     });
-    await page.evaluate(() => new Promise<void>((resolve) => window.setTimeout(resolve, 0)));
+    // Run the viewport module's deferred focusout handler before asserting sizing.
+    await page.clock.runFor(1);
     await shell(true, "500px", 500);
     await blur();
     // Focus loss alone does not dismiss the still-occluding keyboard.

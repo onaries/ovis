@@ -155,12 +155,22 @@
   white-space: nowrap;
 }
 
-.settings-change-pc {
-  margin-top: var(--space-2);
-}
-
 .settings-tab-chevron {
   display: none;
+}
+
+.settings-tab > .settings-tab-count {
+  flex: 0 0 auto;
+  min-width: var(--chip-h);
+  height: var(--chip-h);
+  padding: 0 var(--space-1);
+  border-radius: var(--radius-pill);
+  background: var(--notice-tint);
+  color: var(--text-strong);
+  font-size: var(--fs-meta);
+  font-variant-numeric: var(--font-numeric);
+  line-height: var(--chip-h);
+  text-align: center;
 }
 
 @media (hover: hover) {
@@ -416,31 +426,6 @@
   min-width: 0;
 }
 
-.relay-pc-form {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  align-items: center;
-}
-
-.relay-pc-input {
-  flex: 1 1 12rem;
-  min-width: 0;
-}
-
-.relay-pc-found {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--space-3);
-}
-
-.relay-pc-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-}
-
 .voice-error {
   display: block;
   color: var(--danger-text);
@@ -462,13 +447,6 @@
 
 .usage-accounts-row + .usage-accounts-row {
   border-top: var(--hairline) solid var(--border);
-}
-
-.usage-accounts-name {
-  flex: 0 0 auto;
-  color: var(--text-strong);
-  font-size: var(--fs-sm);
-  font-weight: var(--fw-medium);
 }
 
 .usage-accounts-account {

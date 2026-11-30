@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { appContext } from "./app-context.ts";
 import { build as viteBuild } from "vite";
 import { CONTENT_SECURITY_POLICY } from "../server/static.ts";
 import { chromePath } from "./chrome-path.ts";
@@ -56,14 +57,18 @@ try {
       return response();
     }
     if (url.pathname === "/favicon.ico") return new Response(null, { status: 204 });
+    // the shortcut list loads the usage counters, which ask whether telemetry is on: a server without it answers 404
+    if (url.pathname === "/api/telemetry") return new Response(null, { status: 404 });
     return new Response(Bun.file(join(output, url.pathname === "/" ? "index.html" : url.pathname.slice(1))), { headers: { "content-security-policy": CONTENT_SECURITY_POLICY } });
   } });
   browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-  const page = await browser.newPage(); page.setDefaultTimeout(10_000);
+  const page = await (await appContext(browser)).newPage(); page.setDefaultTimeout(10_000);
   await page.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" })));
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(error.message));
   await page.goto(`http://127.0.0.1:${server.port}`);
+  // The separate live region can repeat a reply's words; these checks are about the transcript.
+  const transcript = page.getByRole("log");
   const summary = page.locator(".chat-terminal-fallback summary");
   await summary.waitFor();
   await page.getByText("Loading conversation…", { exact: true }).waitFor({ state: "detached" });
@@ -80,18 +85,18 @@ try {
   assert.ok(terminalReads.includes("agent"));
   structured = true;
   await page.evaluate(() => window.chatFallbackQA.refresh());
-  await page.getByText("Structured conversation arrived", { exact: true }).waitFor();
+  await transcript.getByText("Structured conversation arrived", { exact: true }).waitFor();
   lookupTimeout = true;
   const timedOut = page.waitForResponse((response) => new URL(response.url()).pathname === "/api/pane/conversation" && response.status() === 504);
   await page.evaluate(() => window.chatFallbackQA.refresh());
   await timedOut;
   await page.getByText("Waiting for the PC…", { exact: true }).waitFor();
-  assert.equal(await page.getByText("Structured conversation arrived", { exact: true }).isVisible(), true, "a temporary SDK timeout keeps the already rendered conversation");
+  assert.equal(await transcript.getByText("Structured conversation arrived", { exact: true }).isVisible(), true, "a temporary SDK timeout keeps the already rendered conversation");
   assert.equal(await page.locator(".chat-terminal-fallback").count(), 0, "a timeout does not replace the conversation with terminal fallback");
   lookupTimeout = false;
   turns = [{ role: "assistant", ts: null, parts: [{ kind: "text", text: "Conversation recovered after SDK timeout" }] }];
   await page.evaluate(() => window.chatFallbackQA.refresh());
-  await page.getByText("Conversation recovered after SDK timeout", { exact: true }).waitFor();
+  await transcript.getByText("Conversation recovered after SDK timeout", { exact: true }).waitFor();
   await page.getByText("Waiting for the PC…", { exact: true }).waitFor({ state: "hidden" });
   const nextKindRead = page.waitForRequest((request) => new URL(request.url()).pathname === "/api/pane/conversation", { timeout: 3_000 });
   await page.evaluate(() => window.chatFallbackQA.agent("claude"));
@@ -132,7 +137,7 @@ try {
     { type: "assistant", timestamp: "2026-01-01T12:03:00Z", message: { content: [{ type: "text", text: "The background check timed out." }], stop_reason: "end_turn" } },
   ));
   await page.evaluate(() => { window.chatFallbackQA.agent("claude"); window.chatFallbackQA.pane("agent"); window.chatFallbackQA.refresh(); });
-  await page.getByText("The background check timed out.", { exact: true }).waitFor();
+  await transcript.getByText("The background check timed out.", { exact: true }).waitFor();
   const replies = page.locator(".chat-turn-agent");
   console.log("Claude background reply rendering:", JSON.stringify(await replies.allTextContents()));
   assert.equal(await replies.count(), 3, "completed replies have separate message bubbles");
@@ -158,7 +163,7 @@ try {
       { type: "assistant", message: { content: [{ type: "text", text: "Catalog verification complete." }], stop_reason: "end_turn" } },
     ));
     await page.evaluate(() => { window.chatFallbackQA.agent("claude"); window.chatFallbackQA.pane("agent"); window.chatFallbackQA.refresh(); });
-    await page.getByText(answer, { exact: true }).waitFor();
+    await transcript.getByText(answer, { exact: true }).waitFor();
     const continuation = page.locator(".chat-turn-agent").nth(1);
     const work = continuation.locator(".work-block");
     const head = work.locator(".work-block-head");
@@ -166,14 +171,14 @@ try {
     if (await head.getAttribute("aria-expanded") === "true") await head.click();
     await work.locator(".work-block-rows").waitFor({ state: "hidden" });
     assert.equal(await work.getByText(answer, { exact: true }).count(), 0, "the reply is outside work");
-    assert.equal(await page.getByText(answer, { exact: true }).count(), 1, "the reply appears once");
-    assert.equal(await page.getByText(answer, { exact: true }).isVisible(), true, "folding work keeps the reply visible");
+    assert.equal(await transcript.getByText(answer, { exact: true }).count(), 1, "the reply appears once");
+    assert.equal(await transcript.getByText(answer, { exact: true }).isVisible(), true, "folding work keeps the reply visible");
     assert.equal(await continuation.getByText(narration, { exact: true }).isVisible(), true, "unphased narration stays visible outside folded work");
     assert.equal(await work.getByText(narration, { exact: true }).count(), 0, "unphased narration is not part of work");
-    assert.equal(await page.getByText(narration, { exact: true }).count(), 1, "unphased narration appears once");
-    assert.equal(await page.getByText("Catalog verification complete.", { exact: true }).isVisible(), true, "the hook continuation's short reply is also visible");
+    assert.equal(await transcript.getByText(narration, { exact: true }).count(), 1, "unphased narration appears once");
+    assert.equal(await transcript.getByText("Catalog verification complete.", { exact: true }).isVisible(), true, "the hook continuation's short reply is also visible");
     assert.equal(await page.locator(".chat-turn-agent").count(), 2, "hook continuation answers have separate bubbles");
-    assert.equal(await page.getByText(/Stop hook feedback:/).count(), 0, "injected hook context is not a user message");
+    assert.equal(await transcript.getByText(/Stop hook feedback:/).count(), 0, "injected hook context is not a user message");
     await head.click();
     assert.equal(await work.locator(".work-row-head").count(), 1, "the tool stays inside work");
     await head.click();
@@ -204,7 +209,7 @@ try {
       message("assistant", { stopReason: "stop", content: [{ type: "text", text: "The test server runs the latest main." }] }),
     ));
     await page.evaluate(() => { window.chatFallbackQA.agent("pi"); window.chatFallbackQA.pane("agent"); window.chatFallbackQA.refresh(); });
-    await page.getByText("The test server runs the latest main.", { exact: true }).waitFor();
+    await transcript.getByText("The test server runs the latest main.", { exact: true }).waitFor();
     const piRows = await rows();
     console.log("OmO/pi turn order:", JSON.stringify(piRows));
     assert.deepEqual(piRows, ["I read this as: bring the test server up to date.", "work Worked \u00b7 3 commands", "The test server runs the latest main."], "words before the tool calls stay above their one work block");
@@ -221,7 +226,7 @@ try {
     ));
     turns = catalog("end_turn");
     await page.evaluate(() => { window.chatFallbackQA.agent("claude"); window.chatFallbackQA.refresh(); });
-    await page.getByText("No book is on loan.", { exact: true }).waitFor();
+    await transcript.getByText("No book is on loan.", { exact: true }).waitFor();
     assert.deepEqual(await rows(), ["Checking the catalog first.", "work Worked \u00b7 1 command", "Three books. Now the loans.", "work Worked \u00b7 1 command", "No book is on loan."], "each run of work stays between the words around it");
     turns = catalog(null);
     await page.evaluate(() => { window.chatFallbackQA.status("working"); window.chatFallbackQA.refresh(); });
@@ -242,7 +247,7 @@ try {
     const opened = async () => Promise.all((await heads.all()).map(async (head) => await head.getAttribute("aria-expanded") === "true"));
     turns = shelves("");
     await page.evaluate(() => window.chatFallbackQA.refresh());
-    await page.getByText("Shelf b next.", { exact: true }).waitFor();
+    await transcript.getByText("Shelf b next.", { exact: true }).waitFor();
     assert.deepEqual(await opened(), [false, true], "while the turn runs only its working run is open");
     const headRows = page.locator(".chat-turn-agent").last().locator(".work-block").last().locator(".work-block-rows");
     await heads.last().click();
@@ -250,7 +255,7 @@ try {
     assert.deepEqual(await opened(), [false, false], "the reader folds the working run");
     turns = shelves("Shelf a is empty.");
     await page.evaluate(() => window.chatFallbackQA.refresh());
-    await page.getByText("Shelf a is empty.", { exact: true }).waitFor();
+    await transcript.getByText("Shelf a is empty.", { exact: true }).waitFor();
     assert.deepEqual(await opened(), [false, false, false], "a run that splits moves no fold to another block: the folded run stays folded");
     await headRows.waitFor({ state: "hidden" });
     if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "claude-run-split.png") });
@@ -263,7 +268,7 @@ try {
     ];
     turns = sorting(said("Sorting shelf a."));
     await page.evaluate(() => window.chatFallbackQA.refresh());
-    await page.getByText("Sorting shelf a.", { exact: true }).waitFor();
+    await transcript.getByText("Sorting shelf a.", { exact: true }).waitFor();
     assert.deepEqual(await rows(), ["Sorting shelf a.", "work Working\u2026 \u00b7 1 command"], "the words stand above the working run");
     assert.deepEqual(await opened(), [true], "the working run is open");
     await heads.last().click();
@@ -273,7 +278,7 @@ try {
     await page.evaluate(() => window.chatFallbackQA.refresh());
     await page.waitForFunction(() => [...[...document.querySelectorAll(".chat-turn-agent")].at(-1)!.children].every((child) => child.classList.contains("work-block")));
     assert.deepEqual(await opened(), [false], "words that join the run keep it folded");
-    assert.equal(await page.getByText("Sorting shelf a.", { exact: true }).isVisible(), false, "and fold with it");
+    assert.equal(await transcript.getByText("Sorting shelf a.", { exact: true }).isVisible(), false, "and fold with it");
     if (process.env.UI_EVIDENCE_DIR) await page.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "run-words-join-fold.png") });
     await page.evaluate(() => window.chatFallbackQA.status(undefined));
     await live.waitFor({ state: "detached" });
@@ -347,7 +352,7 @@ try {
   console.log("PASS same-id Pi navigation refresh restores Back/question buttons without losing web drafts at desktop and mobile widths");
   assert.deepEqual(errors, []);
   structured = false;
-  const polling = await browser.newPage();
+  const polling = await (await appContext(browser)).newPage();
   let pollingReads = 0;
   polling.on("request", (request) => {
     if (new URL(request.url()).pathname === "/api/pane/conversation") pollingReads += 1;
@@ -390,7 +395,7 @@ try {
     source = "agy-transcript";
     prompt = null;
     turns = [{ role: "assistant", ts: null, parts: [{ kind: "text", text: "Agy conversation recovered without a reload" }] }];
-    const context = await browser.newContext({ viewport: { width, height: 900 }, isMobile: width === 390, hasTouch: width === 390, locale: "en-US", colorScheme: theme });
+    const context = await appContext(browser, { viewport: { width, height: 900 }, isMobile: width === 390, hasTouch: width === 390, locale: "en-US", colorScheme: theme });
     try {
       const recovery = await context.newPage();
       const recoveryErrors: string[] = [];
@@ -425,7 +430,7 @@ try {
   {
     source = "copilot-transcript"; structured = true;
     turns = [{ role: "assistant", ts: null, parts: [{ kind: "text", text: "Copilot turn before the wait" }] }];
-    const paused = await browser.newPage();
+    const paused = await (await appContext(browser)).newPage();
     let reads = 0;
     paused.on("request", (request) => { if (new URL(request.url()).pathname === "/api/pane/conversation") reads += 1; });
     await paused.clock.pauseAt(new Date());
@@ -469,8 +474,12 @@ try {
     await paused.getByText("Copilot turn after the wait", { exact: true }).waitFor();
     await banner.waitFor({ state: "detached" });
     if (process.env.UI_EVIDENCE_DIR) await paused.screenshot({ path: join(process.env.UI_EVIDENCE_DIR, "copilot-recovered.png") });
+    structured = false;
+    await paused.evaluate(() => window.chatFallbackQA.refresh());
+    await paused.locator(".chat-terminal-fallback summary").waitFor();
+    assert.equal(await paused.getByText("Copilot turn after the wait", { exact: true }).count(), 0, "a settled fallback clears the old transcript");
     await paused.close();
-    structured = false; source = "codex-transcript";
+    source = "codex-transcript";
     console.log("PASS a Copilot wait keeps the turns, reads on activity only, and resumes them");
   }
   {
@@ -478,7 +487,7 @@ try {
     // states, and a conversation not begun with the model its screen states. No file changes when
     // that model does, so the terminal's output re-reads them. Pushes are on and the clock is
     // paused, so neither the 2s poll nor the 10s backstop reads in its place.
-    const screen = await browser.newPage();
+    const screen = await (await appContext(browser)).newPage();
     let screenReads = 0;
     screen.on("request", (request) => {
       const url = new URL(request.url());

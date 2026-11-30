@@ -3,9 +3,8 @@ import { catalogPlatform } from "../../shared/agent-catalog.ts";
 import { processAgent } from "../agent-identity.ts";
 import { processStartIdentity } from "../process-start.ts";
 import { HcError, type HcConnection } from "./connection.ts";
+import { AGENT_NAMES_DOC } from "./layout-doc.ts";
 import { agentOf, isRecord, onOtherMachine, type HcTerminal } from "./snapshot.ts";
-
-export const AGENT_NAMES_DOC = "ovis.agent-names";
 
 export class AgentNameError extends Error {
   constructor(readonly code: string, message: string) { super(message); }

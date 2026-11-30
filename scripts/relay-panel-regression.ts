@@ -1,11 +1,12 @@
 /**
- * Its QR code is for a PC that an account was named for: before one is, the tab says to add the PC to the account
- * first and the PC makes no code. It waits for a press, tells the PC what it is for, and is for a PC in no account
+ * The relay tab draws buttons by state: signed out its sign-in, signed in with the PC in no account one Add this PC
+ * to my account (which also turns the relay on, its gate note a tooltip), the relay's own switch in More settings. Its
+ * QR code is for a PC that an account was named for: before one is, the tab offers none and the PC makes no code. It waits for a press, tells the PC what it is for, and is for a PC in no account
  * only: once the PC joins one the PC takes its code back, the QR code leaves, and the tab says to sign in to that
  * account on the device instead. A Portal visitor gets no SSH tab, no switch,
  * no sign-in, no reset, no code and no relay group; a serve-only install shows Blocked with no switch and no
- * reset; a failed start says why; on a tailnet the relay's tab keeps its switch and Phones and devices shows
- * the Tailscale address; a device paired through the relay wears the via relay pill. GET /api/access is pinned
+ * reset; a failed start says why; on a tailnet the relay's tab adds the PC with its one button and the Tailscale tab's
+ * phone QR code carries the Tailscale address; a PC in the account shows the QR code that opens it in the Ovis app; a device paired through the relay wears the via relay pill. GET /api/access is pinned
  * per context, and the account service is a route of the context with the sign-in an IndexedDB fixture, so
  * neither what Tailscale does on the PC running this nor account.ovis.sh changes the outcome.
  * All on pages the PC serves: that the hosted shell's Settings has no relay group is checked where the app
@@ -17,7 +18,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Browser, BrowserContext, Page, Request, Response } from "playwright-core";
+import type { Browser, BrowserContext, ConsoleMessage, Page, Request, Response, WebSocket } from "playwright-core";
 import { startBunRelay } from "../relay/bun.ts";
 import { createServer } from "../server/index.ts";
 import { RelayService } from "../server/relay/service.ts";
@@ -82,10 +83,16 @@ const TAILNET: RemoteAccess = { port: 0, tailscale: { state: "running", dns_name
 
 const ACCOUNT_SERVICE = "https://account.ovis.sh";
 
-const englishContext = async (browser: Browser, access: RemoteAccess = NO_TAILSCALE, { account = false } = {}): Promise<BrowserContext> => {
+const englishContext = async (browser: Browser, access: RemoteAccess = NO_TAILSCALE, { account = false, ownWindow = true } = {}): Promise<BrowserContext> => {
   const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: "en-US" });
   await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" })));
   await context.route("**/api/access", (route) => route.fulfill({ json: access }));
+  // a window the PC does not call its own (a browser reaching it through a forward, say) signs in on the link page
+  if (!ownWindow) await context.route("**/api/health?scope=bridge", async (route) => {
+    const response = await route.fetch();
+    const { own_window: _own, ...body } = await response.json() as Record<string, unknown>;
+    await route.fulfill({ response, json: body });
+  });
   if (account) {
     const service = new FakeAccountService();
     service.offerLinkPage(["github", "google"]);
@@ -133,8 +140,48 @@ const signIn = (page: Page): Promise<void> => page.evaluate((service) => new Pro
 }), ACCOUNT_SERVICE);
 
 export async function openPhoneSettings(page: Page, origin: string): Promise<void> {
-  await page.goto(origin, { waitUntil: "domcontentloaded" });
-  await page.locator(".conn-live").waitFor({ state: "attached" });
+  // #4357: the reopened page once never showed .conn-live; on a timeout, name the stage it stopped at
+  const started = Date.now();
+  const sockets: string[] = [];
+  const noteSocket = (socket: WebSocket): void => {
+    const at = (what: string): void => { sockets.push(`${Date.now() - started}ms ${what} ${new URL(socket.url()).pathname}`); };
+    at("created");
+    // a socket that heard a frame finished its handshake: "created" alone fits one still connecting too
+    socket.once("framereceived", () => at("first frame"));
+    socket.on("close", () => at("closed"));
+    socket.on("socketerror", (error) => at(`error ${error}`));
+  };
+  // a crash while a pane region draws turns the chip off and is logged to the console, not thrown as a page error
+  const errors: string[] = [];
+  const noteError = (error: Error): void => { errors.push(`${Date.now() - started}ms pageerror ${error.message.slice(0, 300)}`); };
+  const noteConsole = (message: ConsoleMessage): void => { if (message.type() === "error") errors.push(`${Date.now() - started}ms console ${message.text().slice(0, 300)}`); };
+  page.on("websocket", noteSocket);
+  page.on("pageerror", noteError);
+  page.on("console", noteConsole);
+  try {
+    await page.goto(origin, { waitUntil: "domcontentloaded" });
+    await page.locator(".conn-live").waitFor({ state: "attached" });
+  } catch (error) {
+    // a page that stopped running scripts never answers: the read gives up, so the timeout above is still reported
+    let gaveUp: ReturnType<typeof setTimeout> | undefined;
+    const shown = await Promise.race([
+      page.evaluate(() => ({
+        url: location.href,
+        visibility: document.visibilityState,
+        conn: [...document.querySelectorAll(".conn")].map((chip) => `${chip.className}: ${chip.textContent ?? ""}`),
+        terminals: document.querySelectorAll(".xterm").length,
+        alerts: [...document.querySelectorAll("[role=alert]")].map((alert) => (alert.textContent ?? "").slice(0, 120)),
+        pills: [...document.querySelectorAll(".header-meta .pill")].map((pill) => pill.textContent ?? ""),
+        dialogs: [...document.querySelectorAll("[role=dialog], [role=alertdialog]")].map((dialog) => dialog.getAttribute("aria-label") ?? dialog.className),
+      })),
+      new Promise<never>((_, reject) => { gaveUp = setTimeout(() => reject(new Error("the page did not answer within 5 s")), 5_000); }),
+    ]).catch((readError: unknown) => ({ unreadable: String(readError) })).finally(() => clearTimeout(gaveUp));
+    throw new Error(`${error instanceof Error ? error.message.split("\n")[0] : String(error)}; page ${JSON.stringify(shown)}; sockets ${JSON.stringify(sockets)}; errors ${JSON.stringify(errors)}`, { cause: error });
+  } finally {
+    page.off("websocket", noteSocket);
+    page.off("pageerror", noteError);
+    page.off("console", noteConsole);
+  }
   await page.keyboard.press("ControlOrMeta+Shift+Comma");
   await openSettingsPage(page, "Devices and PCs");
 }
@@ -144,7 +191,8 @@ function relayUi(page: Page) {
   const relayGroup = dialog.locator('[data-section="relay"]');
   const sheet = page.getByRole("dialog", { name: "Add a connection", exact: true });
   const relayTab = sheet.locator('[data-tab-panel="relay"]');
-  const devicesTab = sheet.locator('[data-tab-panel="devices"]');
+  const tailscaleTab = sheet.locator('[data-tab-panel="tailscale"]');
+  const sshTab = sheet.locator('[data-tab-panel="ssh"]');
   return {
     dialog,
     connect: dialog.locator('[data-section="devices"]').getByRole("button", { name: "Add a connection", exact: true }),
@@ -159,16 +207,20 @@ function relayUi(page: Page) {
     },
     sheet,
     tabs: sheet.locator(".connect-tabs [data-tab]"),
-    async openTab(name: "ssh" | "devices" | "relay"): Promise<void> {
+    async openTab(name: "relay" | "tailscale" | "ssh"): Promise<void> {
       await sheet.locator(`.connect-tabs [data-tab="${name}"]`).click();
       await sheet.locator(`[data-tab-panel="${name}"]`).waitFor();
     },
     relayTab,
-    devicesTab,
+    tailscaleTab,
+    sshTab,
     toggle: relayTab.getByRole("switch", { name: "Ovis relay", exact: true }),
-    /** the switch's tooltip that turning the relay on closes the device gate */
-    gateNote: relayTab.locator(".connect-relay-switch[title]"),
-    wifiCode: devicesTab.locator(".connect-phone-code .compact-pair-code"),
+    /** Add this PC to my account where it also turns the relay on */
+    addRelayOff: relayTab.locator('button[data-relay="off"]'),
+    addPlain: relayTab.getByRole("button", { name: "Add this PC to my account", exact: true }).and(relayTab.locator("button:not([data-relay])")),
+    /** the six-digit code under the Tailscale tab's phone QR code, and under the relay tab's Pair with a code */
+    tailscaleCode: tailscaleTab.locator(".connect-phone-scan .compact-pair-code"),
+    pairCode: relayTab.getByTestId("pair-with-code").locator(".compact-pair-code"),
     async closeSheet(): Promise<void> { await page.keyboard.press("Escape"); await sheet.waitFor({ state: "detached" }); },
   };
 }
@@ -188,14 +240,28 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     const fixture = startRelayFixture();
     fixtures.push(fixture);
     const relayState = async (): Promise<RelayStatus> => (await fetch(`${fixture.origin}/api/relay`)).json() as Promise<RelayStatus>;
-    const context = await englishContext(browser, NO_TAILSCALE, { account: true });
+    // the PC's own window signs in at the provider and back: the relay tab offers the providers, not a code
+    const ownContext = await englishContext(browser, NO_TAILSCALE, { account: true });
+    contexts.push(ownContext);
+    const ownPage = await ownContext.newPage();
+    ownPage.setDefaultTimeout(15_000);
+    ownPage.on("pageerror", (error) => pageErrors.push(error.message));
+    await openPhoneSettings(ownPage, fixture.origin);
+    const own = relayUi(ownPage);
+    await own.connect.click();
+    await own.openTab("relay");
+    await own.relayTab.getByTestId("connect-signin").getByRole("button", { name: "Continue with Google", exact: true }).waitFor();
+    assert.equal(await own.relayTab.getByRole("button", { name: "Sign in to Ovis", exact: true }).count(), 0, "the PC's own window is offered no code sign-in");
+    await ownContext.close();
+
+    const context = await englishContext(browser, NO_TAILSCALE, { account: true, ownWindow: false });
     contexts.push(context);
     const page = await context.newPage();
     page.setDefaultTimeout(15_000);
     page.on("pageerror", (error) => pageErrors.push(error.message));
     await openPhoneSettings(page, fixture.origin);
     const ui = relayUi(page);
-    const { dialog, connect, sheet, tabs, relayTab, devicesTab, toggle, gateNote, wifiCode, moreState, moreSwitch } = ui;
+    const { dialog, connect, sheet, tabs, relayTab, tailscaleTab, sshTab, toggle, addRelayOff, addPlain, tailscaleCode, moreState, moreSwitch } = ui;
     const pairStart = () => answered(page, "/api/devices/pair/start");
     const startedCode = async (answer: Promise<Response>) => {
       const response = await answer;
@@ -212,21 +278,26 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     await dialog.locator('.settings-fold[data-fold="more"] > summary').click();
 
     await connect.click();
-    await sheet.locator('[data-tab-panel="ssh"]').waitFor();
+    await sheet.locator('[data-tab-panel="relay"]').waitFor();
     assert.equal(await sheet.getByRole("group", { name: "How to connect", exact: true }).count(), 1, "the tabs are one labelled group");
     assert.deepEqual(await tabs.evaluateAll((buttons) => buttons.map((button) => [button.getAttribute("data-tab"), button.textContent, button.getAttribute("aria-pressed")])),
-      [["ssh", "SSH", "true"], ["devices", "Phones and devices", "false"], ["relay", "Ovis relay", "false"]], "an owner's PC window gets SSH, Phones and devices and Ovis relay, opened on SSH");
+      [["relay", "Ovis relay", "true"], ["tailscale", "Tailscale", "false"], ["ssh", "SSH", "false"]], "an owner's PC window gets Ovis relay, Tailscale and SSH, opened on the relay");
     assert.equal(await sheet.locator(".connect-other, .connect-way, .connect-way-body, .connect-phone-relay, .tailnet-pcs").count(), 0, "no other ways fold, no ways list, no relay pairing QR code and no tailnet PCs");
     assert.equal(await sheet.getByRole("img", { name: "QR code that pairs a phone through the relay", exact: true }).count(), 0, "the sheet offers no relay pairing QR code");
     assert.equal((await relayState()).phase, "off", "opening the sheet turns nothing on");
+    assert.equal(await sheet.locator('[data-tab="devices"], [data-tab-panel="devices"]').count(), 0, "no separate tab for phones: each way's tab shows its own phone QR code");
+    await ui.openTab("tailscale");
+    assert.equal(await sheet.locator('[data-tab-panel="relay"]').isHidden(), true, "Tailscale takes the relay tab's place");
+    await ui.openTab("ssh");
+    await sheet.getByLabel("Add another PC from this one", { exact: true }).waitFor();
 
     await ui.openTab("relay");
     const signInButton = relayTab.getByTestId("connect-signin").getByRole("button", { name: "Sign in to Ovis", exact: true });
     await signInButton.waitFor();
     const accountQr = relayTab.getByTestId("connect-account-qr");
-    assert.equal(await relayTab.getByRole("switch").count(), 1, "signed out, the relay's tab has one switch");
-    assert.equal(await accountQr.getByRole("switch", { name: "Ovis relay", exact: true }).count(), 1, "and it is the QR code's");
-    assert.equal(await accountQr.getByRole("button", { name: "Show the QR code", exact: true }).count(), 0, "a relay that is off shows no QR code");
+    assert.equal(await relayTab.getByRole("switch").count(), 0, "signed out, the relay's tab is its sign-in: the relay's switch is in More settings");
+    assert.equal(await accountQr.getByRole("button", { name: "Phone QR code", exact: true }).count(), 0, "a relay that is off shows no QR code");
+    assert.equal(await accountQr.innerText(), "", "and says nothing of the relay being off");
     const beforeSignIn = page.url();
     const opened = context.waitForEvent("page");
     await signInButton.click();
@@ -249,38 +320,45 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     await approving.waitForURL(`${ACCOUNT_SERVICE}/link?code=*`);
     await waiting.locator("a").focus();
     await approving.getByRole("button", { name: "Approve", exact: true }).click();
-    await relayTab.getByRole("button", { name: "Open the account", exact: true }).waitFor();
+    // right after the sign-in, the next step is in the same tab: with the relay off, the one press that turns it on and adds the PC
+    await addRelayOff.waitFor();
     assert.equal(await sheet.evaluate((node) => node.contains(document.activeElement)), true, "approval keeps keyboard focus inside the sheet");
-    assert.equal(await toggle.evaluate((node) => node === document.activeElement), true, "approval focuses the signed-in view's first control");
+    assert.equal(await sheet.getByRole("heading", { name: "Add a connection", exact: true }).evaluate((node) => node === document.activeElement || node.contains(document.activeElement)) || await addRelayOff.evaluate((node) => node === document.activeElement), true, "approval leaves the focus on the sheet's title, or on its one button once it came");
     await approving.close();
 
     await signIn(page);
     await openPhoneSettings(page, fixture.origin);
     await connect.click();
     await ui.openTab("relay");
-    await toggle.waitFor();
-    assert.equal(await sheet.getByRole("switch").count(), 1, "the sheet carries the relay's switch once");
-    assert.equal(await toggle.getAttribute("aria-checked"), "false", "the sheet's switch shows the relay off");
-    assert.equal(await sheet.getByRole("button", { name: "Turn on the relay", exact: true }).count(), 0, "one way to turn it on: the switch");
+    await addRelayOff.waitFor();
+    assert.equal(await sheet.getByRole("switch").count(), 0, "the sheet has no relay switch: its one button turns the relay on as it adds this PC");
+    assert.deepEqual(await relayTab.getByRole("button").allInnerTexts(), ["Add this PC to my account", "Get a pairing code"], "signed in, the tab is that one button and Pair with a code's");
     assert.equal(await sheet.getByRole("button", { name: "Sign in to Ovis", exact: true }).count(), 0, "signed in, no sign-in");
-    await relayTab.getByRole("button", { name: "Open the account", exact: true }).waitFor();
+    assert.equal(await relayTab.locator('p:not(.visually-hidden):not([data-testid="pair-with-code"] *)').count(), 0, "and no sentence beside Pair with a code's title (the sign-in's live region stays, unseen)");
     assert.equal(await sheet.getByTestId("relay-owner-help").count(), 0, "the direct owner needs no relay restriction explanation");
-    assert.equal(await gateNote.getAttribute("title"), GATE_NOTE, "with no token and nothing paired, the switch's tooltip says turning the relay on closes the gate");
+    await addRelayOff.and(page.locator("[title]")).waitFor();
+    assert.equal(await addRelayOff.getAttribute("title"), GATE_NOTE, "with no token and nothing paired, the button's tooltip says turning the relay on closes the gate");
     assert.equal(await relayTab.getByText(GATE_NOTE, { exact: true }).count(), 0, "and the sheet carries no warning paragraph for it");
     assert.equal(await page.getByText("A paired device gets in on its own until you revoke it here.").count(), 1, "the paired-device line is said once, in Devices");
     assert.equal(await sheet.getByRole("button", { name: /^Reset/ }).count(), 0, "the identity reset is in More settings, not in the sheet");
 
-    await toggle.click();
+    // the relay turned on elsewhere (More settings): the tab's one button becomes the plain add, with no tooltip
+    await ui.closeSheet();
+    await ui.openMore();
+    await moreSwitch.click();
     await moreState.filter({ hasText: "Online. No phone connected." }).waitFor({ state: "attached" });
     assert.equal((await relayState()).phase, "online", "the server's relay link is online");
-    assert.equal(await toggle.getAttribute("aria-checked"), "true", "the sheet's switch shows the relay on");
-    await gateNote.waitFor({ state: "detached" });
+    await connect.click();
+    await ui.openTab("relay");
+    await addPlain.waitFor();
+    assert.equal(await addRelayOff.count(), 0, "the add no longer turns the relay on");
+    assert.equal(await addPlain.getAttribute("title"), null, "and carries no gate note");
     assert.equal(await sheet.getByRole("img", { name: "QR code that pairs a phone through the relay", exact: true }).count(), 0, "online, the sheet still offers no relay pairing QR code");
 
     const relayQr = sheet.getByRole("img", { name: "QR code that pairs a phone through the relay", exact: true });
-    const showQr = accountQr.getByRole("button", { name: "Show the QR code", exact: true });
-    await accountQr.getByText("Add this PC to your account first; then it can show its QR code.", { exact: true }).waitFor();
+    const showQr = accountQr.getByRole("button", { name: "Phone QR code", exact: true });
     assert.equal(await showQr.count(), 0, "a PC that no account was named for offers no QR code");
+    assert.equal(await accountQr.innerText(), "", "and says nothing in its place: Add this PC above names the account");
     const unnamed = await page.evaluate(async () => {
       const response = await fetch("/api/relay/offer", { method: "POST", headers: { "x-herdr-update": "1", "x-ovis-no-account-only": "1" } });
       return [response.status, ((await response.json()) as { error: { code: string } }).error.code];
@@ -339,18 +417,22 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     await fixture.joinAccount("fixture", "Owner's phone");
     assert.equal(fixture.pendingCode(), null, "the PC took the QR code's code back as it joined the account");
     const joined = accountQr.getByTestId("connect-account-joined");
-    await joined.getByText("This PC is in your account (fixture).", { exact: true }).waitFor();
+    await joined.getByText("This PC is in your account.", { exact: true }).waitFor();
     await joined.getByText("Added by Owner's phone.", { exact: true }).waitFor();
     assert.equal(await relayQr.count(), 0, "the QR code left as the PC joined an account");
     assert.equal(await sheet.isVisible(), true, "the sheet stays open to say which account the PC joined");
     assert.deepEqual(await joined.getByRole("button").allInnerTexts(), ["Done", "Not me: revoke every device"], "the account is this browser's own: Done, then Not me");
     await joined.getByRole("button", { name: "Done", exact: true }).click();
-    await accountQr.getByText("This PC is in your Ovis account (fixture).", { exact: true }).waitFor();
-    await accountQr.getByText("To add a device, sign in to this PC's account on it and open this PC there. A device this PC does not know yet is approved once, by picking the matching number on a device that is already a member of this PC.", { exact: true }).waitFor();
-    await accountQr.getByText("This PC shows a QR code only while it is in no account.", { exact: true }).waitFor();
+    // The transient join notice and the settled panel now use the same heading.
+    // Wait for the notice (and its still-live revoke action) to leave before checking the settled view.
+    await joined.waitFor({ state: "detached" });
+    await accountQr.getByText("This PC is in your account.", { exact: true }).waitFor();
+    assert.ok(!(await accountQr.innerText()).includes("(fixture)"), "the tab does not expose an account id");
     assert.equal(await accountQr.getAttribute("data-account"), "mine", "the part says the PC is in this browser's account");
-    assert.equal(await accountQr.getByRole("button").count(), 0, "a PC that is in an account offers no QR code");
-    assert.equal(await relayTab.getByRole("button", { name: "Open the account", exact: true }).count(), 0, "and nothing says to add this PC to the account any more");
+    // its address line's copy button is the only one: it copies, and asks the PC for nothing
+    assert.deepEqual(await accountQr.getByRole("button").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("aria-label"))), ["Copy address"], "a PC that is in an account offers no code to press for");
+    assert.equal(await accountQr.getByRole("img", { name: "QR code that opens this PC in the Ovis app", exact: true }).count(), 1, "but the QR code that opens it in the Ovis app, signed in to that account");
+    assert.equal(await relayTab.getByRole("button", { name: /^(Open the account|Add this PC to my account)$/ }).count(), 0, "and nothing says to add this PC to the account any more");
     assert.equal(await accountQr.evaluate((node) => node.contains(document.activeElement)), true, "the answered notice hands the focus to what the part says now");
     // the PC itself makes no such code any more, whatever page asks for it
     const refused = await page.evaluate(async () => {
@@ -361,32 +443,49 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     assert.equal(fixture.pendingCode(), null, "and makes none");
     await ui.closeSheet();
     const askedAgain: string[] = [];
-    const noteOffer = (request: Request): void => { if (isPost(request, "/api/relay/offer") || isPost(request, "/api/relay/code")) askedAgain.push(new URL(request.url()).pathname); };
+    const noteOffer = (request: Request): void => { if (isPost(request, "/api/relay/offer") || isPost(request, "/api/relay/code") || isPost(request, "/api/devices/pair/start")) askedAgain.push(new URL(request.url()).pathname); };
     page.on("request", noteOffer);
     await connect.click();
     await ui.openTab("relay");
-    await accountQr.getByText("This PC is in your Ovis account (fixture).", { exact: true }).waitFor();
-    assert.equal(await accountQr.getByRole("button").count(), 0, "opened again, a PC in an account still offers no QR code");
-    assert.equal(await relayQr.count(), 0, "and shows none");
+    // opened again in this PC's own window, signed in to the account the PC is now in under the account policy
+    // (pc_add_from_account), the top is laid out as the Tailscale tab's: the QR code that opens this PC in the Ovis app (as
+    // before), beside it the six digits only on a press, then the signed-in line; no list of the account's PCs
+    await accountQr.getByText("This PC is in your account.", { exact: true }).waitFor();
+    const phonePart = accountQr.getByTestId("connect-phone-scan");
+    await phonePart.getByRole("img", { name: "QR code that opens this PC in the Ovis app", exact: true }).waitFor();
+    assert.equal(await relayTab.getByText("Your account's PCs", { exact: true }).count(), 0, "the relay tab lists no account PCs");
+    assert.deepEqual(await accountQr.getByRole("button").evaluateAll((nodes) => nodes.map((node) => node.getAttribute("aria-label") ?? node.textContent?.trim())), ["Get a pairing code", "Copy address"], "a code only on a press, and this PC's address to copy");
+    assert.equal(await relayQr.count(), 0, "and no relay pairing QR code");
     assert.equal(await relayTab.getByRole("switch").count(), 0, "online and in the account, the tab has nothing to switch");
+    assert.equal(await relayTab.getByTestId("pair-with-code").count(), 0, "no second Pair with a code");
     page.off("request", noteOffer);
-    assert.deepEqual(askedAgain, [], "the tab asked the PC for no code");
+    assert.deepEqual(askedAgain, [], "the tab asked the PC for no code as it opened");
 
-    const codeStart = pairStart();
-    await ui.openTab("devices");
-    const codeStarted = await startedCode(codeStart);
-    await wifiCode.filter({ hasText: exactly(spaced(codeStarted)) }).waitFor();
-    await devicesTab.evaluate((panel) => { (panel as HTMLElement & { kept?: boolean }).kept = true; });
+    // this loopback page with no Tailscale has no address a phone can open: the Tailscale tab's phone part offers the step
+    // that makes one, and the six digits beside the relay tab's QR code are made on a press, with no box of their own
+    await ui.openTab("tailscale");
+    await tailscaleTab.getByTestId("connect-phone-scan").getByRole("link", { name: "Get Tailscale", exact: true }).waitFor();
+    assert.equal(await tailscaleTab.getByText("The phone needs the Tailscale app turned on too.", { exact: true }).count(), 1, "it says the phone needs Tailscale too");
+    assert.equal(await tailscaleCode.count(), 0, "no Tailscale address: no code under it either");
     await ui.openTab("relay");
-    assert.equal(await devicesTab.isHidden(), true, "another tab hides Phones and devices");
-    await ui.openTab("devices");
-    assert.equal(await devicesTab.evaluate((panel) => (panel as HTMLElement & { kept?: boolean }).kept === true), true, "Phones and devices is kept while the sheet is open, not mounted again");
-    assert.equal(await wifiCode.innerText(), spaced(codeStarted), "back on Phones and devices, its code is the same");
+    const codeStart = pairStart();
+    await phonePart.getByRole("button", { name: "Get a pairing code", exact: true }).click();
+    const codeStarted = await startedCode(codeStart);
+    const topCode = phonePart.locator(".compact-pair-code");
+    await topCode.filter({ hasText: exactly(spaced(codeStarted)) }).waitFor();
+    assert.equal(await phonePart.locator(".compact-pair-qr-empty").count(), 0, "no empty box beside the code: the account QR code is its QR code");
+    await ui.openTab("ssh");
+    assert.equal(await relayTab.isHidden(), true, "another tab hides the relay tab");
+    await sshTab.getByLabel("Add another PC from this one", { exact: true }).waitFor();
+    await ui.openTab("relay");
+    assert.equal(await topCode.innerText(), spaced(codeStarted), "back on the relay tab, its code is the same")
     await ui.closeSheet();
 
-    const thisPcId = dialog.getByTestId("this-pc").locator(".my-device-id");
-    await thisPcId.waitFor();
-    const idBefore = await thisPcId.innerText();
+    // the page shows this PC's relay ID nowhere: the reset is read from the PC itself
+    assert.equal(await dialog.getByTestId("this-pc").getByText(/^ID /).count(), 0, "this PC's row carries no ID line");
+    const relayId = (): Promise<string | undefined> => page.evaluate(async () => ((await (await fetch("/api/machines")).json()) as { machines: { kind: string; server_id?: string }[] }).machines.find((machine) => machine.kind === "local")?.server_id);
+    const idBefore = await relayId();
+    assert.ok(idBefore !== undefined, "the PC names its relay ID");
     const confirm = page.getByRole("alertdialog", { name: "Reset the relay identity?", exact: true });
     await ui.moreReset.click();
     await confirm.getByText("Phones paired through the relay will need to scan a new code.", { exact: true }).waitFor();
@@ -396,20 +495,24 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     await ui.moreReset.click();
     await confirm.getByRole("button", { name: "Cancel", exact: true }).click();
     await confirm.waitFor({ state: "detached" });
-    assert.equal(await thisPcId.innerText(), idBefore, "Escape and Cancel keep the relay identity");
+    assert.equal(await relayId(), idBefore, "Escape and Cancel keep the relay identity");
     await ui.moreReset.click();
     await confirm.getByRole("button", { name: "Reset", exact: true }).click();
     await confirm.waitFor({ state: "detached" });
     await moreState.filter({ hasText: "Online. No phone connected." }).waitFor();
-    await thisPcId.filter({ hasNotText: idBefore }).waitFor();
+    assert.notEqual(await relayId(), idBefore, "Reset gives the PC a new relay identity");
 
+    // served on the tailnet, the PC has an address a phone opens: the code comes with it, and stays across tabs
+    await page.route("**/api/access", (route) => route.fulfill({ json: TAILNET }));
     await openPhoneSettings(page, fixture.origin);
     await moreState.filter({ hasText: "Online. No phone connected." }).waitFor({ state: "attached" });
     await connect.click();
     const pageStart = pairStart();
-    await ui.openTab("devices");
+    await ui.openTab("tailscale");
     const pageCode = await startedCode(pageStart);
-    await wifiCode.filter({ hasText: exactly(spaced(pageCode)) }).waitFor();
+    await tailscaleCode.filter({ hasText: exactly(spaced(pageCode)) }).waitFor();
+    assert.equal(await tailscaleTab.locator(".connect-phone-scan [role='img']").count(), 1, "with the tailnet address, the code comes with its QR code");
+    await page.unroute("**/api/access");
     const phonePaired = await fetch(`${fixture.origin}/api/devices/pair`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-herdr-machine": "1", origin: fixture.origin },
@@ -439,10 +542,10 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
       });
       await openPhoneSettings(visitor, fixture.origin);
       const seen = relayUi(visitor);
-      // the visitor's sheet holds only what it can use: Phones and devices, with no pairing code, no SSH and no relay
-      // tab; More settings has no relay group for it
+      // the visitor's sheet holds only what it can use: no tab, no pairing code, no SSH and no relay; More settings has
+      // no relay group for it
       await seen.connect.click();
-      await seen.devicesTab.getByText("Open Ovis on the PC itself to add a connection.", { exact: true }).waitFor();
+      await seen.sheet.getByText("Open Ovis on the PC itself to add a connection.", { exact: true }).waitFor();
       assert.equal(await seen.sheet.locator(".connect-tabs").count(), 0, "a Portal visitor gets one way, so no tabs");
       assert.equal(await seen.relayTab.count(), 0, "nor the relay's tab");
       assert.equal(await seen.sheet.locator(".connect-phone-code").count(), 0, "a Portal visitor is offered no pairing code");
@@ -469,10 +572,12 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     await moreState.filter({ hasText: "Off." }).waitFor();
     assert.equal(await moreSwitch.getAttribute("aria-checked"), "false", "the switch shows the relay off");
     assert.equal((await relayState()).phase, "off", "the server's relay link is off");
+    // the reset took the PC out of the account (a new identity is a new PC): signed in, the tab is its one add again,
+    // which turns the relay back on as it adds the PC
     await connect.click();
     await ui.openTab("relay");
-    await toggle.waitFor();
-    assert.equal(await toggle.getAttribute("aria-checked"), "false", "the sheet's switch is back, off");
+    await addRelayOff.waitFor();
+    assert.equal(await toggle.count(), 0, "the sheet has no switch of its own");
     await ui.closeSheet();
 
     const tailnetFixture = startRelayFixture();
@@ -490,16 +595,22 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     await net.moreState.filter({ hasText: "Off." }).waitFor({ state: "attached" });
     await net.connect.click();
     await net.openTab("relay");
-    await net.toggle.waitFor();
-    assert.equal(await net.toggle.getAttribute("aria-checked"), "false", "the relay's tab keeps its switch, off");
-    assert.equal(await net.gateNote.getAttribute("title"), GATE_NOTE, "the switch keeps the gate note as its tooltip");
-    await net.openTab("devices");
-    await net.devicesTab.getByText("https://pc.tail0000.ts.net").first().waitFor();
+    await net.addRelayOff.waitFor();
+    assert.equal(await net.sheet.getByRole("switch").count(), 0, "the relay's tab has no switch on a tailnet either");
+    await net.addRelayOff.and(tailnet.locator("[title]")).waitFor();
+    assert.equal(await net.addRelayOff.getAttribute("title"), GATE_NOTE, "its one button keeps the gate note as its tooltip");
+    const netStart = answered(tailnet, "/api/devices/pair/start");
+    await net.openTab("tailscale");
+    await netStart;
+    // the answer arrives before React draws the code: wait for the QR itself, then count it
+    await net.tailscaleTab.locator(".connect-phone-scan [role='img']").first().waitFor();
+    assert.equal(await net.tailscaleTab.locator(".connect-phone-scan [role='img']").count(), 1, "the Tailscale tab's phone QR code carries the Tailscale address");
     assert.equal((await tailnetRelay()).phase, "off", "opening the sheet turns nothing on");
     await net.openTab("relay");
-    await net.toggle.click();
+    await net.addRelayOff.click();
+    // this fixture's account service lists no PC: the add stops there, after the relay came on
     await net.moreState.filter({ hasText: "Online." }).waitFor({ state: "attached" });
-    assert.equal((await tailnetRelay()).phase, "online", "the sheet's switch turned the server's relay on");
+    assert.equal((await tailnetRelay()).phase, "online", "the one button turned the server's relay on as it added the PC");
     await net.closeSheet();
     await tailnetContext.close();
 
@@ -557,7 +668,7 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     assert.equal(await blocked.sheet.getByRole("switch").count(), 0, "nor in the sheet");
     assert.equal(await blocked.relayTab.getByRole("img").count(), 0, "no offer on a blocked install");
     assert.equal(await blocked.sheet.getByRole("button", { name: /^Reset/ }).count(), 0, "nor a reset in the sheet");
-    assert.equal(await blocked.gateNote.count(), 0, "a relay that cannot be turned on carries no note about turning it on");
+    assert.equal(await blocked.relayTab.locator("[title]").filter({ hasText: "Add this PC to my account" }).count(), 0, "a relay that cannot be turned on carries no note about turning it on");
 
     const unwritable = startRelayFixture();
     fixtures.push(unwritable);
@@ -574,16 +685,17 @@ export async function checkRelayPanel(browser: Browser): Promise<void> {
     const failed = relayUi(failedPage);
     await failed.connect.click();
     await failed.openTab("relay");
-    await failed.toggle.click();
-    await failed.relayTab.getByRole("alert").filter({ hasText: "Could not start the relay." }).waitFor();
-    assert.equal(await failed.toggle.getAttribute("aria-checked"), "false", "a start that failed leaves the switch off");
+    await failed.addRelayOff.click();
+    await failed.relayTab.getByRole("alert").waitFor();
+    await failed.addRelayOff.waitFor();
+    assert.equal((await (await fetch(`${unwritable.origin}/api/relay`)).json() as RelayStatus).phase, "off", "a start that failed leaves the relay off, and the button there to try again");
     rmSync(savedChoice, { recursive: true });
-    await failed.toggle.click();
+    await failed.addRelayOff.click();
     await failed.moreState.filter({ hasText: "Online." }).waitFor({ state: "attached" });
-    assert.equal((await (await fetch(`${unwritable.origin}/api/relay`)).json() as RelayStatus).phase, "online", "the switch turned the relay on once the cause was gone");
-    assert.equal(await failed.relayTab.getByRole("alert").count(), 0, "no failure once it runs");
+    assert.equal((await (await fetch(`${unwritable.origin}/api/relay`)).json() as RelayStatus).phase, "online", "the button turned the relay on once the cause was gone");
+    await failed.relayTab.getByRole("alert").filter({ hasText: /relay/i }).waitFor({ state: "detached" });
     assert.deepEqual(pageErrors, [], "the relay panel raises no page error");
-    console.log("PASS Add a connection's tabs: SSH, Phones and devices (a kept pairing code that closes the sheet once used) and Ovis relay (the sign-in, then the switch); the relay turns off from More settings and resets the identity; a Portal visitor and a serve-only install get no switch; a relay-paired device says how it reaches the PC now, or that it is offline");
+    console.log("PASS Add a connection's tabs: Ovis relay, Tailscale and SSH, the relay's Pair with a code and Tailscale's phone QR code (a kept pairing code that closes the sheet once used), the relay's (the sign-in, then one Add this PC); the relay turns off from More settings and resets the identity; a Portal visitor and a serve-only install get no switch; a relay-paired device says how it reaches the PC now, or that it is offline");
   } finally {
     for (const context of contexts) await context.close();
     for (const fixture of fixtures) await fixture.stop();

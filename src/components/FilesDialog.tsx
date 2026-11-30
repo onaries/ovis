@@ -89,8 +89,10 @@ export function FilesDialog({ start, paneId, viewing, onOpenFile, onOpenDiff, on
     show(next);
     tabRefs.current[next]?.focus();
   };
-  const folder = useRef<{ pane: string; path: string } | null>(null);
-  const browseFolders = (): void => onBrowseFolders(folder.current?.pane === paneId ? folder.current.path : (start || "~"));
+  // The docked listing belongs to a folder on a PC; the selected pane only tells us where to start.
+  const browseKey = JSON.stringify([machineId, docked && start ? start : paneId]);
+  const folder = useRef<{ key: string; path: string } | null>(null);
+  const browseFolders = (): void => onBrowseFolders(folder.current?.key === browseKey ? folder.current.path : (start || "~"));
   const content = <>
     <header className="modal-header">
       <h2 className="modal-title" id="files-dialog-title">{t("Files")}</h2>
@@ -118,7 +120,7 @@ export function FilesDialog({ start, paneId, viewing, onOpenFile, onOpenDiff, on
       <button type="button" className="icon-button" aria-label={t("Close files")} title={t("Close files")} onClick={onClose}><X aria-hidden="true" /></button>
     </header>
     <div className="modal-body">
-      <div id="files-dialog-panel-browse" className="files-dialog-panel" role="region" aria-labelledby="files-dialog-tab-browse" hidden={tab !== "browse"}><DirectoryBrowser key={`${machineId}:${paneId}`} start={start} onOpenFile={onOpenFile} onFolder={(path) => { folder.current = { pane: paneId, path }; }} /></div>
+      <div id="files-dialog-panel-browse" className="files-dialog-panel" role="region" aria-labelledby="files-dialog-tab-browse" hidden={tab !== "browse"}><DirectoryBrowser key={browseKey} start={start} onOpenFile={onOpenFile} onFolder={(path) => { folder.current = { key: browseKey, path }; }} /></div>
       {changesVisited && <div id="files-dialog-panel-changes" className="files-dialog-panel" role="region" aria-labelledby="files-dialog-tab-changes" hidden={tab !== "changes"}><RepoChanges paneId={paneId} directory={start} onOpenDiff={onOpenDiff} /></div>}
       {prVisited && <div id="files-dialog-panel-pr" className="files-dialog-panel" role="region" aria-labelledby="files-dialog-tab-pr" hidden={tab !== "pr"}><PullRequestPanel key={`${machineId}:${paneId}`} paneId={paneId} directory={start} machineName={machineName} /></div>}
       {docsVisited && <div id="files-dialog-panel-docs" className="files-dialog-panel" role="region" aria-labelledby="files-dialog-tab-docs" hidden={tab !== "docs"}><MarkdownDocuments key={`${machineId}:${paneId}`} paneId={paneId} onOpenFile={onOpenFile} /></div>}

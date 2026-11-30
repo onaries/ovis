@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, jest, spyOn } from "bun:test";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -639,6 +639,60 @@ describe("alert timing and each device's choice", () => {
     } finally { timers.restore(); }
   });
 
+  it("tells a new pane's first reading as a change from its creation, once, never between two readings at rest nor for a pane it heard of", async () => {
+    const timers = holdAlertTimers();
+    try {
+      const { push } = timed({ input: true, done: "always" });
+      await push.firstStatus("w2:p1", "unknown", "blocked");
+      await push.onStatus("w2:p1", "blocked");
+      expect(timers.pending()).toBe(1);
+      await push.firstStatus("w3:p1", "unknown", "done");
+      await push.firstStatus("w4:p1", "idle", "done");
+      await push.firstStatus("w5:p1", "unknown", "working");
+      await push.firstStatus("w1:p1", "unknown", "blocked");
+      expect(timers.pending()).toBe(2);
+      timers.fire();
+      await push.settled();
+      expect(fake.received.map((r) => `${r.payload.pane_id} ${r.payload.body}`).sort()).toEqual(["w2:p1 waiting for your input", "w3:p1 work finished"]);
+      // what it was first read as is what the next change is measured against
+      await push.onStatus("w4:p1", "done");
+      await push.onStatus("w5:p1", "working");
+      expect(timers.pending()).toBe(0);
+    } finally { timers.restore(); }
+  });
+
+  it("calls off a new pane's first question once a snapshot no longer lists it", async () => {
+    const timers = holdAlertTimers();
+    try {
+      const { push } = timed();
+      await push.firstStatus("w2:p1", "unknown", "blocked");
+      expect(timers.pending()).toBe(1);
+      push.gone([pane("w1:p1", "idle", "claude")], new Set());
+      expect(timers.pending()).toBe(0);
+      await push.settled();
+      expect(fake.received).toHaveLength(0);
+    } finally { timers.restore(); }
+  });
+
+  it("does not time a turn from a new pane's first reading: it began before anyone read it", async () => {
+    const timers = holdAlertTimers();
+    try {
+      const { push, advance } = timed();
+      await push.firstStatus("w2:p1", "unknown", "working");
+      await push.firstStatus("w3:p1", "unknown", "blocked");
+      timers.fire();
+      await push.settled();
+      fake.received.length = 0;
+      advance(500);
+      await push.onStatus("w2:p1", "done");
+      await push.onStatus("w3:p1", "done");
+      expect(timers.pending()).toBe(2);
+      timers.fire();
+      await push.settled();
+      expect(fake.received.map((r) => r.payload.body)).toEqual(["work finished", "work finished"]);
+    } finally { timers.restore(); }
+  });
+
   it("follows what the device chose: no questions, every finish, or no finish at all", async () => {
     const quiet = timed({ input: false, done: "always" });
     await quiet.push.onStatus("w1:p1", "blocked");
@@ -702,6 +756,23 @@ describe("alert timing and each device's choice", () => {
     await on.push.onFailed("w1:p1");
     await on.push.settled();
     expect(fake.received).toHaveLength(0);
+  });
+
+  it("delivers a confirmed failure while Claude still looks busy with a queued successor", async () => {
+    const { push } = timed({ input: true, done: "off", error: true });
+    await push.onStatus("w1:p1", "working");
+    await push.onFailed("w1:p1", undefined, true);
+    await push.settled();
+    expect(fake.received.map((message) => message.payload.kind)).toEqual(["error"]);
+  });
+
+  it("keeps a failure told before a queued turn when that turn ends at once", async () => {
+    const { push } = timed({ input: true, done: "off", error: true });
+    await push.onStatus("w1:p1", "working");
+    await push.onFailed("w1:p1", undefined, true);
+    await push.onStatus("w1:p1", "idle");
+    await push.settled();
+    expect(fake.received.map((message) => message.payload.kind)).toEqual(["error"]);
   });
 
   it("asks a waiting alert's device again for the PC as the alert goes out", async () => {
@@ -1307,37 +1378,109 @@ it("never follows a redirect: an https endpoint cannot send the alert on to a lo
 });
 
 describe("a window of the app in use (#751)", () => {
-  it("sends no device an alert while some window is in use, and sends again once none is", async () => {
+  it.each([
+    ["blocked", "input"],
+    ["done", "done"],
+  ] as const)("sends a still-%s alert after five minutes even while a window stays in use (#4201)", async (status, kind) => {
+    const push = createPushService({ loopbackHttp: true, stateDir, inUse: () => true });
+    push.subscribe(fake.subscription, { input: true, done: "always" });
+    push.seed([pane("w1:p1", "working", "claude")]);
+    jest.useFakeTimers();
+    try {
+      await push.onStatus("w1:p1", status);
+      jest.advanceTimersByTime(5 * 60_000 - 1);
+      expect(fake.received).toHaveLength(0);
+      jest.advanceTimersByTime(1);
+    } finally {
+      jest.useRealTimers();
+    }
+    await push.settled();
+    expect(fake.received.map((r) => r.payload.kind)).toEqual([kind]);
+  });
+
+  it("holds a question while a window is in use, cancels it on exit, and sends normally once no window is in use", async () => {
     let inUse = true;
-    const push = subscribed({ inUse: () => inUse });
+    const push = createPushService({ loopbackHttp: true, stateDir, timing: { short: 0 }, inUse: () => inUse });
+    push.subscribe(fake.subscription);
     push.seed([pane("w1:p1", "working", "claude: fix the build")]);
-    await push.onStatus("w1:p1", "blocked");
-    await push.onEnded("w1:p1");
+    jest.useFakeTimers();
+    try {
+      await push.onStatus("w1:p1", "blocked");
+      jest.advanceTimersByTime(1);
+      await push.onEnded("w1:p1");
+      jest.advanceTimersByTime(5 * 60_000);
+    } finally {
+      jest.useRealTimers();
+    }
+    await push.settled();
     expect(fake.received).toHaveLength(0);
     expect(await push.sendTest(fake.subscription.endpoint)).toEqual({ ok: true });
     expect(fake.received.map((r) => r.payload.tag)).toEqual(["herdr-test"]);
     inUse = false;
     await push.onStatus("w1:p1", "working");
     await push.onStatus("w1:p1", "blocked");
+    await push.settled();
     expect(fake.received.map((r) => r.payload.body)).toEqual(["Alerts are on for this device", "waiting for your input"]);
   });
 
-  it("asks when the alert would go out, not when the status changed", async () => {
+  it("defers an alert if a window comes into use before it is due, and cancels when work resumes", async () => {
     let inUse = false;
     const push = createPushService({ loopbackHttp: true, stateDir, timing: { short: 0, long: 0, longTurn: 0 }, inUse: () => inUse });
     push.subscribe(fake.subscription);
     push.seed([pane("w1:p1", "working", "claude")]);
-    await push.onStatus("w1:p1", "blocked");
-    inUse = true;
+    jest.useFakeTimers();
+    try {
+      await push.onStatus("w1:p1", "blocked");
+      inUse = true;
+      jest.advanceTimersByTime(1);
+      await push.onStatus("w1:p1", "working");
+      jest.advanceTimersByTime(5 * 60_000);
+    } finally {
+      jest.useRealTimers();
+    }
     await push.settled();
     expect(fake.received).toHaveLength(0);
   });
 
   it("holds an alert when a window comes into use while its title is looked up", async () => {
     let inUse = false;
-    const push = subscribed({ inUse: () => inUse, lookupPane: async () => { inUse = true; return { title: "claude" }; } });
+    const push = createPushService({
+      loopbackHttp: true, stateDir, timing: { short: 0 },
+      inUse: () => inUse, lookupPane: async () => { inUse = true; return { title: "claude" }; },
+    });
+    push.subscribe(fake.subscription);
     push.seed([pane("w1:p1", "working", "claude")]);
-    await push.onStatus("w1:p1", "blocked");
+    const nextTurn = setImmediate;
+    jest.useFakeTimers();
+    try {
+      await push.onStatus("w1:p1", "blocked");
+      jest.advanceTimersByTime(1);
+      await new Promise<void>((resolve) => { nextTurn(resolve); });
+      expect(inUse).toBe(true);
+      await push.onStatus("w1:p1", "working");
+      jest.advanceTimersByTime(5 * 60_000);
+    } finally {
+      jest.useRealTimers();
+    }
+    await push.settled();
+    expect(fake.received).toHaveLength(0);
+  });
+
+  it("cancels a deferred finish when the pane moves while working", async () => {
+    const push = createPushService({ loopbackHttp: true, stateDir, inUse: () => true });
+    push.subscribe(fake.subscription, { input: true, done: "always" });
+    push.seed([pane("w1:p1", "working", "claude")]);
+    jest.useFakeTimers();
+    try {
+      await push.onStatus("w1:p1", "done");
+      jest.advanceTimersByTime(10_000);
+      push.resync([pane("w1:p1", "idle", "claude")], new Set());
+      push.moved("w1:p1", "w2:p1", "working");
+      jest.advanceTimersByTime(5 * 60_000);
+    } finally {
+      jest.useRealTimers();
+    }
+    await push.settled();
     expect(fake.received).toHaveLength(0);
   });
 });
@@ -1376,6 +1519,24 @@ describe("push resync after lost status events", () => {
     expect(fake.received).toHaveLength(0);
   });
 
+  it.each([
+    ["closes", (push: PushService) => push.closed("w1:p1")],
+    ["is gone from a snapshot", (push: PushService) => push.gone([], new Set())],
+  ])("drops a finish already under way when its pane %s", async (_name, away) => {
+    const asked = Promise.withResolvers<void>();
+    const looked = Promise.withResolvers<void>();
+    const push = createPushService({ loopbackHttp: true, stateDir, timing: { short: 0, long: 0, longTurn: 0 },
+      lookupPane: async () => { asked.resolve(); await looked.promise; return { title: "claude" }; } });
+    push.subscribe(fake.subscription);
+    push.seed([pane("w1:p1", "working", "claude")]);
+    await push.onStatus("w1:p1", "done");
+    await asked.promise;
+    away(push);
+    looked.resolve();
+    await push.settled();
+    expect(fake.received).toHaveLength(0);
+  });
+
   it("leaves a pane with a newer event, and done versus idle, as they are", async () => {
     const push = subscribed();
     push.seed([pane("w1:p1", "working", "a"), pane("w1:p2", "working", "b")]);
@@ -1388,6 +1549,24 @@ describe("push resync after lost status events", () => {
     await push.onStatus("w1:p2", "done");
     expect(fake.received.length).toBe(sent + 2);
   });
+});
+
+it("rekeys a finish already under way even when the destination reported work before the move", async () => {
+  const asked = Promise.withResolvers<void>();
+  const looked = Promise.withResolvers<void>();
+  const push = createPushService({ loopbackHttp: true, stateDir, timing: { short: 0, long: 0, longTurn: 0 },
+    lookupPane: async () => { asked.resolve(); await looked.promise; return { title: "claude" }; } });
+  push.subscribe(fake.subscription);
+  push.seed([pane("w1:p1", "working", "claude")]);
+  await push.onStatus("w1:p1", "done");
+  await asked.promise;
+  try {
+    await push.onStatus("w2:p1", "working");
+    push.moved("w1:p1", "w2:p1", "done");
+  } finally { looked.resolve(); }
+
+  await push.settled();
+  expect(fake.received.map(({ payload }) => [payload.kind, payload.pane_id])).toEqual([["done", "w2:p1"]]);
 });
 
 describe("the shared pane mute (shared/preferences.ts muted_panes)", () => {
@@ -1651,5 +1830,46 @@ describe("answer buttons on a question's alert (#2916)", () => {
     await push.onStatus("w1:p1", "blocked", "pc-2");
     expect(asked).toBe(0);
     expect(fake.received[0]!.payload.actions).toBeUndefined();
+  });
+});
+
+describe("a card's wait told to web push (server/card-waits.ts)", () => {
+  const SHORT = 40;
+  /** the short wait's timer, held until the test fires it; every other timer runs for real */
+  function heldShortWait() {
+    const realSet = globalThis.setTimeout;
+    const realClear = globalThis.clearTimeout;
+    const held = new Map<object, () => void>();
+    const set = spyOn(globalThis, "setTimeout").mockImplementation(((callback: (...args: unknown[]) => void, ms?: number, ...args: unknown[]) => {
+      if (ms !== SHORT) return realSet(callback, ms, ...args);
+      const handle = {};
+      held.set(handle, () => callback(...args));
+      return handle;
+    }) as never);
+    const clear = spyOn(globalThis, "clearTimeout").mockImplementation(((handle: unknown) => {
+      if (!held.delete(handle as object)) realClear(handle as Parameters<typeof clearTimeout>[0]);
+    }) as never);
+    return { pending: () => held.size, fire: () => { const due = [...held.values()]; held.clear(); for (const run of due) run(); }, restore: () => { set.mockRestore(); clear.mockRestore(); } };
+  }
+  const service = () => {
+    const push = createPushService({ loopbackHttp: true, stateDir, timing: { short: SHORT, long: SHORT, longTurn: 1_000 } });
+    push.subscribe(fake.subscription, { input: true, done: "always" });
+    return push;
+  };
+
+  it("alerts once, after its short wait, for a wait first heard as blocked once the agent's own status was assumed", async () => {
+    const timers = heldShortWait();
+    try {
+      const push = service();
+      push.assume("t1", "unknown");
+      await push.onStatus("t1", "blocked");
+      expect(timers.pending()).toBe(1);
+      timers.fire();
+      await push.settled();
+      expect(fake.received).toHaveLength(1);
+      // the same card read again is no change
+      await push.onStatus("t1", "blocked");
+      expect(timers.pending()).toBe(0);
+    } finally { timers.restore(); }
   });
 });

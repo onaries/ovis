@@ -1,6 +1,7 @@
 import type { AgentStatus } from "../../shared/protocol.ts";
+import { knownStatus, type KnownStatus } from "../../shared/attention.ts";
 
-export type KnownStatus = "idle" | "working" | "blocked" | "done" | "waiting" | "unknown";
+export { knownStatus, rollupStatus, type KnownStatus } from "../../shared/attention.ts";
 
 export const STATUS_WORD: Readonly<Record<KnownStatus, string>> = {
   idle: "READY",
@@ -28,32 +29,9 @@ export function indicatorGlyph(status: KnownStatus, style: HerdrIndicators): str
   return INDICATOR_GLYPH[style][status];
 }
 
-const KNOWN: Readonly<Record<string, KnownStatus>> = { idle: "idle", working: "working", blocked: "blocked", done: "done", waiting: "waiting" };
-
-/** herdr's AgentStatus is open-ended; the UI knows its states and files the rest under unknown. */
-export function knownStatus(status?: AgentStatus): KnownStatus {
-  return (status !== undefined && KNOWN[status]) || "unknown";
-}
-
 export function paneStatus(pane: { agent_status?: AgentStatus; background_wait?: true }): KnownStatus {
   const known = knownStatus(pane.agent_status);
   return pane.background_wait && known !== "working" && known !== "blocked" ? "waiting" : known;
-}
-
-/**
- * A blocked agent colours the workspace first; active work stays visible before a sibling's
- * unseen finish, including a turn waiting on its background work.
- */
-const ROLLUP: readonly KnownStatus[] = ["blocked", "working", "waiting", "done", "idle"];
-
-/**
- * One state for a row that stands for several panes:
- * blocked wins, then working, then waiting on background work, then done, then ready; unknown only
- * when no pane says more.
- */
-export function rollupStatus(statuses: ReadonlyArray<AgentStatus | undefined>): KnownStatus {
-  const known = statuses.map((status) => knownStatus(status));
-  return ROLLUP.find((state) => known.includes(state)) ?? "unknown";
 }
 
 /**

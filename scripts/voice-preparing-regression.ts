@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 
 const build = await Bun.build({ entrypoints: ["src/lib/voice.ts"], target: "browser", define: { "process.env.NODE_ENV": '"production"' } });
@@ -10,7 +11,7 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => new
   : new Response("<html><body>Voice preparation regression</body></html>", { headers: { "content-type": "text/html" } }) });
 const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox", "--autoplay-policy=user-gesture-required", "--use-fake-device-for-media-stream", "--use-fake-ui-for-media-stream"] });
 try {
-  const page = await browser.newPage();
+  const page = await (await appContext(browser)).newPage();
   await page.goto(`http://127.0.0.1:${server.port}`);
   const states = await page.evaluate(async () => {
     const modulePath = "/voice.js";

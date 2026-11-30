@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import { codexRuntimeError } from "../server/dialogs/codex.ts";
 import { parseCodexTranscript } from "../server/codex.ts";
@@ -81,7 +82,7 @@ try {
   for (const width of [390, 1440]) for (const theme of ["light", "dark"]) {
     failed = true;
     phase = 0;
-    const context = await browser.newContext({ viewport: { width, height: 844 }, locale: width === 390 ? "ko-KR" : "en-US", isMobile: width === 390, hasTouch: width === 390, deviceScaleFactor: width === 390 ? 3 : 1 });
+    const context = await appContext(browser, { viewport: { width, height: 844 }, locale: width === 390 ? "ko-KR" : "en-US", isMobile: width === 390, hasTouch: width === 390, deviceScaleFactor: width === 390 ? 3 : 1 });
     try {
       const page = await context.newPage();
       const errors: string[] = [], writes: string[] = [];

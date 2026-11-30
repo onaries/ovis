@@ -1,22 +1,23 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Browser, type Page } from "playwright-core";
+import type { Browser, Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
-import { serveDemo } from "./demo-server.ts";
+import { appContext } from "./app-context.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 
 // All files and HTTP traffic stay in this disposable, loopback-only app; no herdr session is opened.
-const app = mkdtempSync(join(tmpdir(), "ovis-files-panel-demo-"));
 const evidence = process.env.UI_EVIDENCE_DIR;
 
 const FILES_SCRIPT = `<script>(${(() => {
   const demoFetch = window.fetch;
+  let listings = 0;
+  document.addEventListener("files-listing-count", (event) => {
+    if (event instanceof CustomEvent) event.detail.count = listings;
+  });
   window.fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
     if (url.pathname.endsWith("/workspace/directories") && (init?.method ?? "GET") === "GET") {
+      listings++;
       if (url.pathname.includes("/machines/laptop/")) return Response.json({ path: "/home/laptop", parent: "/home", home: "/home/laptop", directories: [], truncated: false, files: [{ name: "LAPTOP_ONLY.txt", size: 8 }] });
       const listing = await (await demoFetch(input, init)).json();
       return Response.json({ ...listing, files: [{ name: "README.md", size: 64 }, { name: "package.json", size: 120 }] });
@@ -32,7 +33,7 @@ const FILES_SCRIPT = `<script>(${(() => {
 
 async function open(browser: Browser, width: number, settings: Record<string, unknown>, query = ""): Promise<{ page: Page; errors: string[]; close: () => Promise<void> }> {
   const phone = width <= 480;
-  const context = await browser.newContext({ viewport: { width, height: phone ? 844 : 900 }, locale: "en-US", hasTouch: phone, isMobile: phone });
+  const context = await appContext(browser, { viewport: { width, height: phone ? 844 : 900 }, hasTouch: phone, isMobile: phone });
   const { filesPanel, ...main } = settings;
   await context.addInitScript(([value, panel]) => {
     if (localStorage.getItem("ovis:settings") !== null) return;
@@ -81,6 +82,36 @@ async function desktop(browser: Browser, theme: "light" | "dark"): Promise<void>
     assert.ok(Math.abs(browserBox.y + browserBox.height - footerBox.y - footerBox.height) <= 2,
       "the docked file list fills the panel and leaves its footer at the bottom");
     await shot(page, `files-panel-1280-${theme}`);
+
+    const group = panel.getByRole("group", { name: "Choose a folder" });
+    const hidden = group.getByRole("checkbox", { name: "Show hidden" });
+    const folder = group.locator(".dir-browser-path");
+    const start = await folder.getAttribute("title");
+    assert.ok(start);
+    const reads = () => page.evaluate(() => {
+      const detail = { count: 0 };
+      document.dispatchEvent(new CustomEvent("files-listing-count", { detail }));
+      return detail.count;
+    });
+    const select = async (paneId: string) => {
+      await page.locator(`[data-pane=${JSON.stringify(paneId)}]`).first().click();
+      await page.waitForURL((url) => url.searchParams.get("pane") === paneId);
+      await page.waitForFunction(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true)))));
+    };
+    await hidden.check();
+    await panel.locator('.dir-browser[aria-busy="false"]').waitFor();
+    const beforeSwitch = await reads();
+    await page.getByRole("button", { name: "New terminal", exact: true }).click();
+    await page.waitForURL((url) => url.searchParams.has("pane") && url.searchParams.get("pane") !== panes.web);
+    await page.waitForFunction(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(() => done(true)))));
+    assert.equal(await reads(), beforeSwitch, "switching terminals in the same folder does not request another listing");
+    assert.equal(await hidden.isChecked(), true, "the same folder keeps its Show hidden setting");
+    await select(panes.api);
+    await panel.locator('.dir-browser[aria-busy="false"]').waitFor();
+    assert.notEqual(await folder.getAttribute("title"), start, "a different folder loads its own listing");
+    await select(panes.web);
+    await panel.locator('.dir-browser[aria-busy="false"]').waitFor();
+    assert.equal(await folder.getAttribute("title"), start);
 
     await page.locator("main").first().click({ position: { x: 40, y: 200 } });
     await page.keyboard.press("Escape");
@@ -147,22 +178,10 @@ async function phone(browser: Browser, theme: "light" | "dark"): Promise<void> {
 }
 
 let origin = "";
-try {
-  await buildDemoApp(app);
-  const index = join(app, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, () => `<script src="./demo-transport.js"></script>${FILES_SCRIPT}\n    <script type="module"`));
-  const server = serveDemo(app);
-  origin = `http://127.0.0.1:${server.port}`;
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
-      if (evidence) mkdirSync(evidence, { recursive: true });
-      for (const theme of ["light", "dark"] as const) {
-        await desktop(browser, theme);
-        await phone(browser, theme);
-      }
-    } finally { await browser.close(); }
-  } finally { await server.stop(true); }
-} finally {
-  rmSync(app, { recursive: true, force: true });
-}
+await withDemoBrowser({ tempPrefix: "ovis-files-panel-demo-", afterTransport: FILES_SCRIPT }, async ({ browser, origin: served }) => {
+  origin = served;
+  for (const theme of ["light", "dark"] as const) {
+    await desktop(browser, theme);
+    await phone(browser, theme);
+  }
+});

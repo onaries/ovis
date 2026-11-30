@@ -3,7 +3,8 @@ import { isAbsolute } from "node:path";
 import type { CodexManualState, CodexManualTarget } from "../shared/codex-manual.ts";
 import { asCodexTitle, certainProcessCodexHome, codexOpenRollout, codexProcessesOf, codexRolloutPath, codexTranscriptPath, openCodexStore, readRange, resumedThread, sameDirectory, storedCwdCondition, titledThread } from "./codex.ts";
 import { codexRestartArgs } from "./codex-restart-args.ts";
-import { agentGet, herdrSocketPath, paneGet, paneProcessInfo, sameSocket, sessionSnapshot } from "./herdr/client.ts";
+import { agentGet, herdrSocketPath, paneGet, paneProcessInfo, sessionSnapshot } from "./herdr/client.ts";
+import { sameSocket } from "./herdr/test-session.ts";
 import { badRequest, jsonResponse, readJsonObject, setRequestRoute } from "./http.ts";
 import { processStartedAt } from "./process-start.ts";
 import { listSessions } from "./session-history.ts";
@@ -97,7 +98,7 @@ function reportedId(live: Live): string | null {
 
 async function nativeId(live: Live): Promise<string | null> {
   const path = await codexOpenRollout(live.target.pane_id, live.cwd, live.home)
-    ?? await codexTranscriptPath(live.target.pane_id, live.cwd, live.home, undefined, false, false, undefined, false);
+    ?? (await codexTranscriptPath(live.target.pane_id, live.cwd, live.home, undefined, false, false, undefined, false))?.path ?? null;
   return path === null ? null : headerId(path, live.home);
 }
 
@@ -107,7 +108,9 @@ async function validBinding(live: Live): Promise<{ path: string; sessionId: stri
   try {
     const old = binding.live;
     const titleId = titledThread(live.title);
+    const resumed = resumedThread([live.argv]);
     if (!sameTarget(old.target, live.target) || !sameDirectory(old.home, live.home) || !sameDirectory(old.cwd, live.cwd)
+      || (resumed !== null && resumed.toLowerCase() !== binding.sessionId && resumed !== resumedThread([old.argv]))
       || (live.title !== old.title && (titleId === null || !binding.sessionId.startsWith(titleId)))
       || (live.report !== old.report && reportedId(live) !== binding.sessionId)) throw new ManualError("codex_manual_stale", "The native conversation changed.");
     const proof = storeProof(live, binding.sessionId, binding.since);

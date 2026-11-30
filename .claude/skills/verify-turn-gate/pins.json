@@ -1,0 +1,10 @@
+{
+  "server/pending-input.ts#TurnGate": "d65ef27f7b02236117acf7facf0e4900eb3bb9512540a282e97b389f0d183065",
+  "server/codex-steering.ts#SEND_NOW": "96fb588dded58a23189d4f9911ed19e6503133c2136cd0634d3842199753d3da",
+  "server/completion.ts#readSnapshot": "1a06d6f189de376b17fb2b52b1683c2898a4daac15966288152f4c8b5cf6e874",
+  "server/core/input.ts#serialize": "5a19063395476d450f7b0db6b26979c7bf50fa1be2a3b733d1f54dcf5d345504",
+  "server/core/pending.ts#gate-calls": "b09db39165ce4830bdde5761e7f3b8c2747c51713b08d1ad727fa812bd270309",
+  "server/core/status.ts#gate-calls": "1210234676ad036f920a53e4ecaecc16227f556d453b9b9cf48d5a544138bdad",
+  "server/core/server-core.ts#gate-calls": "94b72807137d4d360b2d8e9607dfb7145bd991bef9e0c404e47672e7f3263a18",
+  "server/collector.ts#gate-calls": "21f6594fde2e3ba78552ced09079624edd1e9ed761f20c083eb77e325469ed9b"
+}

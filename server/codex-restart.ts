@@ -62,7 +62,7 @@ async function inspect(paneId: string, configured?: string) {
     throw new RestartError("codex_restart_unsupported", "The pane's shell cannot reopen the same Codex store. Restart this session in Terminal.");
   }
   const cwd = pane.foreground_cwd ?? pane.cwd;
-  const path = cwd ? await codexTranscriptPath(paneId, cwd, home, snapshot.panes) : null;
+  const path = cwd ? (await codexTranscriptPath(paneId, cwd, home, snapshot.panes))?.path ?? null : null;
   if (path === null) throw new RestartError("codex_session_unknown", "The current Codex conversation could not be identified. Open Terminal and check it before restarting.");
   const id = sessionId(path);
   const screen = await paneRead({ paneId, source: "recent", lines: 100, stripAnsi: true });
@@ -72,7 +72,7 @@ async function inspect(paneId: string, configured?: string) {
     if (!peerCwd) continue;
     const peerHome = await paneCodexHomePlaced(peer.pane_id);
     if (!peerHome.placed || !sameDirectory(peerHome.home, home)) continue;
-    const peerPath = await codexTranscriptPath(peer.pane_id, peerCwd, home, snapshot.panes);
+    const peerPath = (await codexTranscriptPath(peer.pane_id, peerCwd, home, snapshot.panes))?.path ?? null;
     if (peerPath !== null && (peerPath === path || basename(peerPath).includes(id))) throw new RestartError("codex_session_in_use", "Another pane is using this Codex conversation. Close that client before restarting.");
   }
   const args = codexRestartArgs(chosen.argv ?? [], id);
@@ -108,7 +108,7 @@ async function restart(expected: CodexRestartTarget, configured?: string): Promi
     if (Object.keys(current.target).some((key) => Reflect.get(current.target, key) !== Reflect.get(expected, key))) throw new RestartError("codex_restart_stale", "The pane or conversation changed. Cancel and open Restart Codex again.");
     const live = await paneGet(expected.pane_id);
     const liveCwd = live.foreground_cwd ?? live.cwd;
-    const livePath = liveCwd ? await codexTranscriptPath(expected.pane_id, liveCwd, current.home, undefined, false, false, undefined, false) : null;
+    const livePath = liveCwd ? (await codexTranscriptPath(expected.pane_id, liveCwd, current.home, undefined, false, false, undefined, false))?.path ?? null : null;
     if (live.terminal_id !== expected.terminal_id || livePath === null || sessionId(livePath) !== expected.session_id) throw new RestartError("codex_restart_stale", "The conversation changed before Codex could be restarted.");
     if (processStartedAt(expected.process_id) !== expected.process_started_at) throw new RestartError("codex_restart_stale", "The Codex process changed before it could be restarted.");
     process.kill(expected.process_id, "SIGTERM");
@@ -131,7 +131,7 @@ async function restart(expected: CodexRestartTarget, configured?: string): Promi
       try {
         const agent = await agentGet(expected.pane_id);
         const clients = (await codexProcessesOf(expected.pane_id)).list;
-        const resumed = pane.cwd ? await codexTranscriptPath(expected.pane_id, pane.foreground_cwd ?? pane.cwd, current.home) : null;
+        const resumed = pane.cwd ? (await codexTranscriptPath(expected.pane_id, pane.foreground_cwd ?? pane.cwd, current.home))?.path ?? null : null;
         if (agent.agent === "codex" && clients.some((client) => client.pid !== expected.process_id && codexRestartArgs(client.argv ?? [], expected.session_id) !== null)
           && resumed !== null && sessionId(resumed) === expected.session_id) return { pane_id: expected.pane_id, session_id: expected.session_id };
       } catch (error) {

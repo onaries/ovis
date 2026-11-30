@@ -29,8 +29,8 @@
   --bg-input: #1c1916;
   --border: #2d2924;
   --border-strong: #3e3830;
-  /* the chat's user bubble: no edge where --bg-elevated alone parts it from --bg (the dark
-     amber and charcoal palettes), --border where the two surfaces sit close */
+  /* legacy: nothing draws it since the user's bubble takes --bubble-bg and --bubble-edge (#4329);
+     kept for the frozen palette parity baseline (themes.parity.test.ts) */
   --bubble-border: transparent;
 
   /* text */
@@ -152,6 +152,8 @@
   --radius-sm: 6px;
   --radius-md: 8px;
   --radius-lg: 12px;
+  /* a full-width call to action on such a page */
+  --radius-cta: 10px;
   --radius-xl: 16px;
   --radius-2xl: 24px;
   --radius-pill: 999px;
@@ -197,21 +199,16 @@
   --pending-max-h: min(20dvh, 12rem);
   --palette-w: 640px;
   --palette-top: 12vh;
-  /* the hosted relay app (RelayShell, RelayDashboard and the components under them). Its own
-     geometry, so it never shrinks with the terminal sidebar's density: rows that carry an action,
-     the bottom tab bar, the columns and the one size of a control's or a tab's glyph */
-  --table-row-h: 44px;
-  --tabbar-h: 56px;
-  --relay-sidebar-w: 240px;
-  --relay-content-w: 1280px;
+  /* the hosted relay app (RelayShell and the components under it). Its own
+     geometry, so it never shrinks with the terminal sidebar's density */
   --relay-signin-w: 368px;
+  --relay-step-w: 440px;
+  --relay-step-h: 720px;
+  --relay-step-bar: 3px;
+  --relay-step-icon: 48px;
   --relay-sheet-w: 520px;
-  --relay-detail-w: 360px;
-  --relay-table-head-h: 36px;
   --relay-control-icon-size: 16px;
   /* floors under a compact or user-scaled size: max(floor, role) keeps a tab label and body text readable */
-  --relay-fs-min: 11px;
-  --relay-fs-body-min: 12px;
 
   /* focus */
   --ring: 2px solid var(--accent);
@@ -268,6 +265,8 @@
   --surface-raised: var(--bg-elevated);
   --surface-overlay: var(--bg-elevated);
   --bg-nav: var(--bg);
+  --bubble-bg: color-mix(in srgb, var(--accent) 9%, var(--bg));
+  --bubble-edge: color-mix(in srgb, var(--accent) 28%, var(--border));
 
   /* control edge, status & marker contrast roles >= 3:1 (G-028, G-074, G-148, G-194) */
   --border-input: color-mix(in srgb, var(--text-dim) 78%, var(--border-strong));
@@ -1655,16 +1654,8 @@
   --sidebar-w: 300px;
   --control-h: 32px;
   --row-h: 44px;
-  --table-row-h: 40px;
   --chip-h: 18px;
   --avatar-size: 26px;
-}
-
-/* after the density block on purpose: same specificity, and a finger gets a full row in either density */
-@media (pointer: coarse) {
-  :root {
-    --table-row-h: var(--touch-target);
-  }
 }
 
 /* after the density block on purpose: same specificity, and from 769px both densities share one
@@ -1745,6 +1736,18 @@ body {
   color: var(--text-dim);
   font-family: sans-serif;
   font-size: var(--fs-sm);
+}
+
+/* the hosted relay app's start (lib/relay/boot.ts): the mascot in its badge and nothing else, its
+   words read out only */
+.boot.relay-start > .visually-hidden {
+  top: auto;
+  left: auto;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  transform: none;
 }
 
 .boot-spinner {
@@ -2209,8 +2212,10 @@ button {
   white-space: nowrap;
 }
 
-.context-connection.is-reconnecting {
-  color: var(--status-reconnecting);
+/* a reconnect is not an error: the header names it in the crumb's own neutral colour */
+.context-connection.is-reconnecting,
+.context-connection.is-failed {
+  color: var(--text-dim);
 }
 
 .context-connection.is-connected {
@@ -2401,32 +2406,6 @@ button {
   height: var(--space-5);
 }
 
-/* a button, so the installed app's title-bar drag region gives it the click */
-.sidebar-brand.is-entry {
-  padding: var(--space-half) var(--space-1);
-  margin-left: calc(-1 * var(--space-1));
-  background: transparent;
-  border: 0;
-  border-radius: var(--radius-sm);
-  cursor: pointer;
-  transition: background-color var(--dur-fast) var(--ease-out);
-}
-
-@media (hover: hover) {
-  .sidebar-brand.is-entry:hover {
-    background: var(--bg-hover);
-  }
-}
-
-@media (pointer: coarse) {
-  .sidebar-brand.is-entry {
-    min-height: var(--touch-target);
-  }
-}
-
-.sidebar-brand.is-entry:active {
-  background: var(--bg-elevated);
-}
 
 .header-text-button {
   display: inline-flex;
@@ -2509,7 +2488,7 @@ button {
   padding-right: var(--space-4);
 }
 
-.header-tabs .tab-strip {
+:is(.header-tabs, .browser-tabs) .tab-strip {
   --strip-bg: var(--strip-tint);
   align-items: center;
   gap: var(--space-px-3);
@@ -2521,7 +2500,7 @@ button {
   background: var(--strip-bg);
 }
 
-.header-tabs .tab-strip-item {
+:is(.header-tabs, .browser-tabs) .tab-strip-item {
   position: relative;
   align-items: center;
   flex: 0 1 auto;
@@ -2534,18 +2513,18 @@ button {
 }
 
 @media (hover: hover) {
-  .header-tabs .tab-strip-item:hover {
+  :is(.header-tabs, .browser-tabs) .tab-strip-item:hover {
     background: var(--bg-hover);
   }
 }
 
-.header-tabs .tab-strip-item.is-active {
+:is(.header-tabs, .browser-tabs) .tab-strip-item.is-active {
   background: var(--tab-open-bg);
   border-color: var(--border);
   box-shadow: none;
 }
 
-.header-tabs .tab-strip-tab {
+:is(.header-tabs, .browser-tabs) .tab-strip-tab {
   flex: 1 1 auto;
   gap: var(--space-1);
   min-width: 0;
@@ -2559,7 +2538,7 @@ button {
   font-weight: var(--fw-regular);
 }
 
-.header-tabs .tab-strip-item.is-active .tab-strip-tab {
+:is(.header-tabs, .browser-tabs) .tab-strip-item.is-active .tab-strip-tab {
   color: var(--text-strong);
   font-weight: var(--fw-selected);
 }
@@ -2569,7 +2548,8 @@ button {
   outline-offset: var(--ring-inset-offset);
 }
 
-.pane-slot .tab-strip-tab {
+/* :where keeps the browser-tab exclusion from raising the rule's weight over the is-active padding rules */
+.pane-slot .tab-strip-tab:not(:where(.browser-tabs .tab-strip-tab)) {
   gap: var(--space-1);
   padding: 0 var(--space-2);
 }
@@ -2584,32 +2564,32 @@ button {
   }
 }
 
-.header-tabs .tab-strip-label {
+:is(.header-tabs, .browser-tabs) .tab-strip-label {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.header-tabs .tab-strip-agent.is-shell svg {
+:is(.header-tabs, .browser-tabs) .tab-strip-agent.is-shell svg {
   width: var(--icon-size-sm);
   height: var(--icon-size-sm);
   color: var(--text-dim);
 }
 
-.header-tabs .tab-strip-agent { order: 0; }
-.header-tabs .tab-strip-label { order: 1; }
+:is(.header-tabs, .browser-tabs) .tab-strip-agent { order: 0; }
+:is(.header-tabs, .browser-tabs) .tab-strip-label { order: 1; }
 
-.header-tabs .tab-strip-tab > .tab-strip-dot {
+:is(.header-tabs, .browser-tabs) .tab-strip-tab > .tab-strip-dot {
   order: 2;
   margin-left: auto;
 }
 
-.header-tabs .tab-strip-tab > .tab-strip-dot:not(.tab-strip-glyph)[data-status="working"] {
+:is(.header-tabs, .browser-tabs) .tab-strip-tab > .tab-strip-dot:not(.tab-strip-glyph)[data-status="working"] {
   width: calc(var(--dot-size) + var(--space-1));
   height: calc(var(--dot-size) + var(--space-1));
 }
 
-.header-tabs .tab-strip-menu {
+:is(.header-tabs, .browser-tabs) .tab-strip-menu {
   width: var(--pointer-target);
   height: var(--pointer-target);
   margin-inline: calc(-1 * var(--hairline));
@@ -2619,7 +2599,7 @@ button {
   display: none;
 }
 
-.header-tabs .tab-strip-item.is-active .tab-strip-close {
+:is(.header-tabs, .browser-tabs) .tab-strip-item.is-active .tab-strip-close {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2637,24 +2617,24 @@ button {
   cursor: pointer;
 }
 
-.header-tabs .tab-strip-close svg {
+:is(.header-tabs, .browser-tabs) .tab-strip-close svg {
   width: var(--icon-size-xs);
   height: var(--icon-size-xs);
 }
 
 @media (hover: hover) {
-  .header-tabs .tab-strip-close:hover {
+  :is(.header-tabs, .browser-tabs) .tab-strip-close:hover {
     background: var(--bg-hover);
     color: var(--text-strong);
   }
 }
 
-.header-tabs .tab-strip-close:active {
+:is(.header-tabs, .browser-tabs) .tab-strip-close:active {
   background: var(--bg-hover);
   color: var(--text-strong);
 }
 
-.header-tabs .tab-strip-add {
+:is(.header-tabs, .browser-tabs) .tab-strip-add {
   align-self: center;
   width: calc(var(--control-h) - var(--space-2));
   height: calc(var(--control-h) - var(--space-2));
@@ -2664,7 +2644,7 @@ button {
 }
 
 /* as wide as lib/tabOverflow.ts TAB_MORE_WIDTH reserves, with its gap */
-.header-tabs .tab-strip-more {
+:is(.header-tabs, .browser-tabs) .tab-strip-more {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -2685,37 +2665,37 @@ button {
 }
 
 @media (hover: hover) {
-  .header-tabs .tab-strip-more:hover {
+  :is(.header-tabs, .browser-tabs) .tab-strip-more:hover {
     background: var(--bg-hover);
     color: var(--text-strong);
   }
 }
 
-.header-tabs .tab-strip-more:focus-visible,
-.header-tabs .tab-strip-more:active,
-.header-tabs .tab-strip-more[aria-expanded="true"] {
+:is(.header-tabs, .browser-tabs) .tab-strip-more:focus-visible,
+:is(.header-tabs, .browser-tabs) .tab-strip-more:active,
+:is(.header-tabs, .browser-tabs) .tab-strip-more[aria-expanded="true"] {
   background: var(--bg-hover);
   color: var(--text-strong);
 }
 
-.header-tabs .tab-strip-more svg {
+:is(.header-tabs, .browser-tabs) .tab-strip-more svg {
   width: 14px;
   height: 14px;
 }
 
 @media (pointer: coarse) {
-  .header-tabs .tab-strip-item {
+  :is(.header-tabs, .browser-tabs) .tab-strip-item {
     height: 44px;
   }
 
-  .header-tabs .tab-strip-menu,
-  .header-tabs .tab-strip-item.is-active .tab-strip-close,
-  .header-tabs .tab-strip-add {
+  :is(.header-tabs, .browser-tabs) .tab-strip-menu,
+  :is(.header-tabs, .browser-tabs) .tab-strip-item.is-active .tab-strip-close,
+  :is(.header-tabs, .browser-tabs) .tab-strip-add {
     width: var(--touch-target);
     height: var(--touch-target);
   }
 
-  .header-tabs .tab-strip-item.is-active {
+  :is(.header-tabs, .browser-tabs) .tab-strip-item.is-active {
     min-width: 160px;
   }
 }
@@ -3067,6 +3047,15 @@ button {
   .app:not(.sidebar-collapsed) .header-side {
     padding-left: calc(var(--space-3) + env(titlebar-area-x, 0px));
   }
+}
+
+/* Ovis for Mac's window folds its title bar away too (app/mac/Resources/title-bar.js), and marks the
+   traffic lights' corner as an iPad window's (the rules below): the wide header takes the bar's height,
+   which the app hands in with the lights' right edge. The narrow one keeps its own, which its 44px
+   buttons need. The app moves the window from the top bars itself. */
+:root[data-mac-title-bar] {
+  --header-h-wide: var(--mac-title-bar-h);
+  --window-controls-w: calc(var(--mac-title-bar-inset) + var(--space-3));
 }
 
 /* an iPad home-screen app in a window (iPadOS 26) has the window's controls over its top-left corner
@@ -3762,7 +3751,6 @@ button {
   .error-retry,
   .input,
   .select,
-  .find-bar .find-input,
   .conversation-search .search-input,
   .agent-picker .agent-picker-trigger {
     min-height: var(--touch-target);
@@ -3877,7 +3865,6 @@ button {
     background: transparent;
   }
 
-  .pill-version,
   .pill-offline,
   .pill-stale,
   .brand-name,
@@ -3950,7 +3937,6 @@ button {
   [contenteditable],
   .header-more-path,
   .row-sheet-sub,
-  .new-session-cwd-text,
   .worktree-path,
   .machine-state-detail,
   .machine-error,
@@ -4009,6 +3995,7 @@ button {
     --border-contrast: var(--text);
     --border: var(--border-strong);
     --border-input: var(--border-contrast);
+    --bubble-edge: var(--border-contrast);
   }
 }
 
@@ -4020,10 +4007,6 @@ button {
   outline-offset: var(--ring-offset);
 }
 
-.settings-switch input:checked + .settings-switch-track::after {
-  background: var(--switch-thumb-on);
-}
-
 .status-bar,
 .context-session,
 time {
@@ -4031,7 +4014,6 @@ time {
 }
 
 .sidebar .pane-select[aria-current="true"] .workspace-name,
-.sidebar .agent-row[aria-current="true"] .agent-row-title,
 .sidebar .machine-header.is-current .machine-name,
 .pane-slot.is-active .pane-slot-title,
 .command-palette .palette-filter[aria-checked="true"] {
@@ -4039,10 +4021,6 @@ time {
 }
 
 .chat-turn .chat-time,
-.chat-tool-empty,
-.command-palette .palette-group-heading,
-.command-palette .palette-item-sub,
-.md-docs .md-docs-meta,
 .runtime-move .runtime-move-tag,
 .runtime-move .runtime-move-cwd {
   font-size: var(--fs-meta);
@@ -4088,7 +4066,7 @@ time {
     animation: none;
   }
 
-  .header-tabs .tab-strip-tab > .tab-strip-dot:not(.tab-strip-glyph)[data-status="working"],
+  :is(.header-tabs, .browser-tabs) .tab-strip-tab > .tab-strip-dot:not(.tab-strip-glyph)[data-status="working"],
   .tab-strip .tab-strip-dot:not(.tab-strip-glyph)[data-status="working"] {
     width: calc(var(--dot-size) + 3px);
     height: calc(var(--dot-size) + 3px);
@@ -4098,7 +4076,7 @@ time {
     animation: none;
   }
 
-  .header-tabs .tab-strip-tab > .tab-strip-dot:not(.tab-strip-glyph)[data-status="working"] {
+  :is(.header-tabs, .browser-tabs) .tab-strip-tab > .tab-strip-dot:not(.tab-strip-glyph)[data-status="working"] {
     width: calc(var(--dot-size) + var(--space-1));
     height: calc(var(--dot-size) + var(--space-1));
   }

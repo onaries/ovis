@@ -249,11 +249,11 @@ describe("icon cache", () => {
 
 describe("UI wording", () => {
   it("says New workspace, never New session", () => {
-    const offenders = [...scan("src/**/*.{ts,tsx}"), ...scan("site/**/*.{ts,tsx,html}"), "index.html"]
+    const offenders = [...scan("src/**/*.{ts,tsx}"), ...scan("site/**/*.{ts,tsx,html}"), "index.html", ...scan("tui/**/*.ts").filter((file) => !file.startsWith("tui/testing/"))]
       .filter((file) => !file.endsWith(".test.ts"))
       .flatMap((file) => read(file).split("\n").flatMap((line, index) =>
         /^\s*(?:\/\/|\/?\*)/.test(line) || !/\bNew [Ss]ession\b/.test(line) ? [] : [`${file}:${index + 1}: ${line.trim()}`]));
-    fail(offenders, "UI text says \"New workspace\", not \"New session\" (AGENTS.md, UI wording). Change the string and its i18n entries in src/lib/i18n.*.ts or src/lib/i18n/*.ts.");
+    fail(offenders, "UI text says \"New workspace\", not \"New session\" (AGENTS.md, UI wording). Change the string, and in src/ its i18n entries in src/lib/i18n.*.ts or src/lib/i18n/*.ts.");
   });
 });
 
@@ -270,6 +270,44 @@ describe("regular expressions", () => {
   });
 });
 
+describe("opening outside the app", () => {
+  // src/lib/externalLink.ts is the one way out: the place that will decide which browser a link opens in
+  const OWNER = "src/lib/externalLink.ts";
+  const RAW = /["'\x60]_blank["'\x60]|\bwindow\s*\.\s*open\s*(?:\?\.\s*)?\(/gi;
+
+  it("goes through src/lib/externalLink.ts, never a raw new tab or window.open", () => {
+    const offenders = scan("src/**/*.{ts,tsx}").filter((name) => name !== OWNER && !/\.test\./.test(name)).flatMap((file) => {
+      const code = stripComments(read(file));
+      return [...code.matchAll(RAW)].map((match) => `${file}:${lineOf(code, match.index)}: ${match[0]}`);
+    });
+    fail(offenders, `A link that opens outside the app is an <ExternalLink kind=...> and an address opened from code goes to openExternal(url, kind), or reserveTab() for a sign-in, all from ${OWNER}: no target="_blank" or window.open( anywhere else.`);
+  });
+
+  it("tells a raw new tab from a comment that names one", () => {
+    const found = (code: string): number => [...stripComments(code).matchAll(RAW)].length;
+    expect(found('<a href={url} target="_blank" rel="noreferrer">')).toBe(1);
+    expect(found('link.target = "_blank";')).toBe(1);
+    expect(found('const tab = window.open("about:blank", "_blank");')).toBe(2);
+    expect(found('// opens a tab (`target="_blank"`) with window.open(')).toBe(0);
+    expect(found('<a target="_BLANK" href={url}>')).toBe(1);
+    expect(found("window.open (url); window.open?.(url);")).toBe(2);
+    expect(found("const blank = isBlank(window.opener);")).toBe(0);
+  });
+});
+
+describe("the browser's offline flag", () => {
+  // a Galaxy Z Flip6's WebView said navigator.onLine === false on working Wi-Fi (#4810): the flag only starts a real ask
+  const READERS = ["src/lib/useOffline.ts", "src/lib/ws.ts"];
+
+  it("is read only by src/lib/useOffline.ts, which asks the network, and src/lib/ws.ts, whose pong does", () => {
+    const offenders = scan("src/**/*.{ts,tsx}").filter((name) => !READERS.includes(name) && !/\.test\./.test(name)).flatMap((file) => {
+      const code = stripComments(read(file));
+      return [...code.matchAll(/\bnavigator\s*\??\.\s*onLine\b/g)].map((match) => `${file}:${lineOf(code, match.index)}`);
+    });
+    fail(offenders, "Read navigator.onLine through src/lib/useOffline.ts (useOffline, confirmOffline): a WebView can say offline on a working network, and only an answer to a real ask says so.");
+  });
+});
+
 describe("popstate listeners", () => {
   // lib/useAddressBar.ts reads the entry every Back and Forward lands on, and holds the address back
   // until it has. The order of the listeners does not matter to that; a listener that stops the
@@ -280,6 +318,18 @@ describe("popstate listeners", () => {
       return /["'\x60]popstate["'\x60]/.test(source) && source.includes("stopImmediatePropagation");
     });
     fail(offenders, "A file that listens for popstate does not call stopImmediatePropagation: every popstate listener after it, lib/useAddressBar.ts's among them, must hear each Back and Forward. A listener for another event that needs the call goes in a file of its own.");
+  });
+});
+
+describe("polls that pause while the page is hidden", () => {
+  // A poll that skips its reads while the page is hidden shows what it read before it was hidden
+  // until its next turn after the page shows again, which can be after a join or a code timed out.
+  it("read again at once when the page shows", () => {
+    const offenders = scan("src/**/*.{ts,tsx}").filter((name) => !/\.test\./.test(name)).filter((file) => {
+      const code = stripComments(read(file));
+      return /\bsetInterval\(/.test(code) && /\bdocument\.hidden\b|\bvisibilityState\b/.test(code) && !/\baddEventListener\(\s*["'\x60]visibilitychange["'\x60]|\busePageVisible\(/.test(code);
+    });
+    fail(offenders, "A file that polls with setInterval and skips its reads while the page is hidden also reads at once when the page shows again: listen for visibilitychange beside the poll, or depend on usePageVisible() (src/lib/visibility.ts). A read from this PC also listens to its local socket's onBeforeReplay, as useOwnJoins does.");
   });
 });
 
@@ -338,13 +388,12 @@ describe("surfaces over the app", () => {
 });
 
 describe("terminal mount", () => {
-  // The attach stream is the only writer of the terminal and herdr owns scrollback (AGENTS.md): xterm
-  // keeps none, or the fit addon reserves a scrollbar column and the last columns go dead.
-  it("creates every xterm Terminal with scrollback: 0", () => {
+  // Only terminal-history panes opt into local history, after the server advertises it.
+  it("mounts the Ghostty terminal with local history off by default", () => {
     const options: string[] = [];
     for (const file of scan("src/**/*.{ts,tsx}").filter((name) => !/\.test\./.test(name))) {
       const source = read(file);
-      for (const match of source.matchAll(/new Terminal\(\{/g)) {
+      for (const match of source.matchAll(/new GhosttyTerminal\(\{|const termOptions = \{/g)) {
         let depth = 1;
         let end = match.index + match[0].length;
         for (; depth > 0 && end < source.length; end++) depth += source[end] === "{" ? 1 : source[end] === "}" ? -1 : 0;
@@ -353,7 +402,7 @@ describe("terminal mount", () => {
     }
     expect(options.length).toBeGreaterThan(0);
     fail(options.filter((entry) => !/\bscrollback:\s*0\b/.test(entry)).map((entry) => entry.split("\n")[0]!),
-      "Every new Terminal({...}) sets scrollback: 0: herdr owns scrollback, and xterm's own would reserve a scrollbar column (AGENTS.md).");
+      "Ghostty panes start with scrollback: 0; herdr owns scrollback unless the backend advertises terminal-history.");
   });
 
   it("mounts the terminal before the attach reset effect runs", () => {
@@ -363,5 +412,28 @@ describe("terminal mount", () => {
     expect(mount).toBeGreaterThan(-1);
     expect(reset).toBeGreaterThan(-1);
     expect(mount).toBeLessThan(reset);
+  });
+});
+
+describe("herdr focus", () => {
+  const USERS: Record<string, string> = {
+    "src/lib/api.ts": "focusPane, the request itself",
+    "src/lib/machineContext.tsx": "hands focusPane to a machine's context",
+  };
+
+  it("asks herdr to move its focus from no selection", () => {
+    const uses: string[] = [];
+    const users = new Set<string>();
+    for (const file of scan("src/**/*.{ts,tsx}").filter((name) => !/\.test\./.test(name))) {
+      const code = stripComments(read(file));
+      for (const match of code.matchAll(/\bfocusPane\b|\/api\/pane\/focus/g)) {
+        users.add(file);
+        if (!(file in USERS)) uses.push(`${file}:${lineOf(code, match.index)}: ${code.split("\n")[lineOf(code, match.index) - 1]!.trim().slice(0, 160)}`);
+      }
+    }
+    fail(uses,
+      "Selecting a pane or tab in the browser never moves herdr's own focus: nothing in the client calls focusPane for a selection. A new caller is an explicit action that needs herdr to show the pane: list its file in USERS in src/conventions.test.ts with that action.");
+    fail(Object.keys(USERS).filter((file) => !users.has(file)),
+      "These files no longer name focusPane: remove them from USERS in src/conventions.test.ts.");
   });
 });

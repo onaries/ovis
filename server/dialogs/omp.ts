@@ -2,7 +2,7 @@ import type { DialogReader } from "./registry.ts";
 import { pickerPlan } from "./interaction-plan.ts";
 import { piActiveTab } from "./pi-ask-tabs.ts";
 import { type InteractivePromptAnswer } from "../../shared/protocol.ts";
-import { ANSI_RE, KEY, type MenuRow, type ParsedPrompt, cleanLine, findLastIndex, finishPrompt, isDivider, own, keySteps, navigationKeys, nearestQuestion, normalizeText, wrapped } from "./shared.ts";
+import { ANSI_RE, KEY, type MenuRow, type ParsedPrompt, type TypedEditorAnswer, cleanLine, editorRowsMatch, findLastIndex, finishPrompt, isDivider, own, keySteps, navigationKeys, nearestQuestion, normalizeText, toggleMultiSelectKeys, wrapped } from "./shared.ts";
 
 /** the option markers: unicode, and the Nerd Font preset's icons (checkbox \uf096/\uf14a, radio \uf10c/\uf192, cursor \uf054) (#3282) */
 const OMP_MARKERS = "○●◉◯☐☑☒✓\uf096\uf14a\uf10c\uf192";
@@ -235,6 +235,33 @@ function findMenuDividers(lines: string[], hintIndex: number): [number, number] 
   return null;
 }
 
+/** Other opens a HookEditor panel in place of Ask, with the active question in its title. */
+export function ompCustomEditorMatches(screen: string, { prompt, text }: TypedEditorAnswer): boolean {
+  const lines = screen.replace(ANSI_RE, "").trimEnd().split(/\r?\n/u);
+  const tail = lines.at(-1)?.trim() ?? "";
+  if (/^(?:[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏] \S+|π) · /u.test(tail)) lines.pop();
+  while (lines.at(-1)?.trim() === "") lines.pop();
+  const bottom = lines.pop();
+  if (!bottom || !/^\s*╰─+╯\s*$/u.test(bottom)) return false;
+  const top = findLastIndex(lines, (line) => /^\s*╭/u.test(line));
+  const title = /^\s*╭─ Custom answer: (.*?) ─+╮\s*$/u.exec(lines[top] ?? "");
+  if (!title?.[1]) return false;
+  const panel = lines.slice(top + 1).map((line) => /^\s*│ (.*) │\s*$/u.exec(line)?.[1]?.trimEnd());
+  const field = panel.findIndex((line) => line === ">" || line?.startsWith("> "));
+  const hint = panel.findIndex((line, index) => index > field && /^(?:enter|⏎|\u{f0311})(?: or \S+)? submit\b/iu.test(line ?? ""));
+  if (field < 0 || hint < 0 || panel.some((line) => line === undefined)) return false;
+  const footer = panel.slice(hint).filter(Boolean).join(" ");
+  if (!/submit +(?:esc|⎋|\u{f12b7}) cancel +\S+ external editor$/iu.test(footer)
+    || !editorRowsMatch([title[1], ...panel.slice(0, field).flatMap((line) => line ? [line] : [])], normalizeText(prompt.question))) return false;
+  const first = panel[field]?.slice(2) ?? "";
+  const continuation = panel.slice(field + 1, hint);
+  if (!continuation.every((line) => line === "" || line?.startsWith("  "))) return false;
+  const rows = [first, ...continuation.map((line) => line?.slice(2) ?? "")];
+  // The default software caret adds a thin bar at the end of the last row.
+  const last = rows.pop()?.replace(/▏$/u, "") ?? "";
+  return editorRowsMatch([...rows, last], text) && !editorRowsMatch([...rows, last], "Type your answer");
+}
+
 function parseOmpQuestion(screen: string): ParsedPrompt | null {
   const lines = screen.replace(ANSI_RE, "").split(/\r?\n/);
   const clippedHintIndex = findLastIndex(lines, (_, index) => OMP_SINGLE_CLIPPED_HINT_RE.test(wrapped(lines, index)));
@@ -278,15 +305,8 @@ function parseOmpQuestion(screen: string): ParsedPrompt | null {
       ...keySteps([KEY.enter]), { text }, ...keySteps([KEY.enter]),
     ] } : {}),
     ...(currentMulti ? { multiSteps: (choices: number[]) => {
-      const desired = new Set(choices);
-      const checked = new Set(optionRows.flatMap((row, index) => row.checked ? [index] : []));
-      const toggles = optionRows.flatMap((_, index) => desired.has(index) !== checked.has(index) ? [index] : []);
-      let cursor = selectedIndex;
-      const keys: string[] = [];
-      for (const index of toggles) {
-        keys.push(...navigationKeys(index - cursor), KEY.space);
-        cursor = index;
-      }
+      const checked = optionRows.flatMap((row, index) => row.checked ? [index] : []);
+      const { keys, cursor } = toggleMultiSelectKeys(optionRows.length, selectedIndex, checked, choices);
       // Current OMP advances/finishes the active question on Enter. Tab changes
       // the active question and would make that Enter answer a different row.
       // Enter on the Other row opens its text editor instead of advancing.
@@ -322,7 +342,8 @@ function parseOmpQuestion(screen: string): ParsedPrompt | null {
  * omp cuts a detail at the panel's edge or past its length (`[…120ch elided…]`) and summarizes a multi-line one
  * (`… +2 lines in the tool call`, or 18.13's one row ending ` …`): two calls could then draw the same panel, and
  * a card read for one would answer the other. So is ast_edit's `+N more ops` (its first rewrite only): none of
- * them is a card. Not the screen above it either: omp keeps redrawing the transcript there (a running tool's
+ * them is a card, but for a shell command the approval hub holds (server/approvals/omp.ts), whose card shows the held
+ * request's command whole (`approvalHeldOnly`). Not the screen above it either: omp keeps redrawing the transcript there (a running tool's
  * elapsed time) while it waits.
  * Known limit: some tools never show their whole call (edit names only the files, lsp and debug the action and
  * target), so two calls to them draw the same panel. A card read for the first answers the second only when
@@ -406,6 +427,21 @@ export function ompComposerPromptRow(lines: string[], raw: string[]): number | n
   return ompEmptyComposer(lines, raw)?.prompt ?? null;
 }
 const OMP_CHOICE_RE = /^(?:([❯\uf054>])|  )\s?(\S.*)$/u;
+
+const OMP_BASH_TITLE = "Allow tool: bash";
+const OMP_COMMAND_PREFIX = "Command: ";
+
+/**
+ * The shell command a bash approval's details show, for the approval hub to bind a held request to (server/approvals/
+ * omp.ts): its `Command: ` row and every row under it (the expanded details wrap a long command and keep a multi-line
+ * one's lines), after the prompt's `Reason:` row when it has one. Null where omp cut it (`cut`: the compact summary of
+ * a long or multi-line command, or details that scroll); undefined for details with no command row.
+ */
+function ompBashCommand(details: string[], cut: boolean): string | null | undefined {
+  const at = details.findIndex((row) => row.startsWith(OMP_COMMAND_PREFIX));
+  if (at < 0) return undefined;
+  return cut ? null : [details[at]!.slice(OMP_COMMAND_PREFIX.length), ...details.slice(at + 1)].join("\n");
+}
 const OMP_REMEMBER_RE = /^(?:[☐☑\uf096\uf14a]|\[[ x]\]) Remember across sessions$/u;
 /** the toggle ticked: the grants under it are kept across sessions */
 const OMP_REMEMBERED_RE = /^(?:[☑\uf14a]|\[x\]) /u;
@@ -517,10 +553,13 @@ function parseOmpApprovalPanel(screen: string): ParsedPrompt | null {
   const { choices, first, approve } = menu;
   // a grant taken while the toggle is ticked outlives the session: the terminal answers that, where the box shows
   if (choices.some((choice) => choice.toggle && OMP_REMEMBERED_RE.test(choice.label))) return null;
-  if ((clipped && first >= OMP_APPROVAL_DETAIL_ROWS) || rows.slice(0, first).some((row) => OMP_DETAIL_CUT_RE.test(row))) return null;
+  const cut = (clipped !== null && first >= OMP_APPROVAL_DETAIL_ROWS) || rows.slice(0, first).some((row) => OMP_DETAIL_CUT_RE.test(row));
+  const command = title[1] === OMP_BASH_TITLE ? ompBashCommand(rows.slice(0, first), cut) : undefined;
+  if (cut && command === undefined) return null;
   const cursor = choices.findIndex((choice) => choice.cursor);
-  // the toggle answers nothing: it changes which grants the rows under it record
-  const offered = choices.flatMap((choice, row) => choice.toggle ? [] : [{ ...choice, row }]);
+  // the toggle answers nothing: it changes which grants the rows under it record. A held-only card answers through the
+  // hub alone, which takes Approve and Deny: a row it would send as keys could land on another call's dialog
+  const offered = choices.flatMap((choice, row) => choice.toggle || (cut && row !== approve && row !== choices.length - 1) ? [] : [{ ...choice, row }]);
   return finishPrompt("omp", {
     ...card, body: rows.slice(0, first).join("\n").trim() || null,
     options: offered.map((choice) => ({ label: choice.label, description: null })),
@@ -529,6 +568,8 @@ function parseOmpApprovalPanel(screen: string): ParsedPrompt | null {
     optionSteps: offered.map((choice) => choice.row === approve && plainKey ? keySteps([plainKey])
       : directDeny && choice.row === choices.length - 1 ? keySteps([directDeny])
       : keySteps([...navigationKeys(choice.row - cursor), selectKey])),
+    ...(command === undefined ? {} : { approvalCommand: command }),
+    ...(cut ? { approvalHeldOnly: true as const } : {}),
   });
 }
 

@@ -1,11 +1,10 @@
 import { expect, it, spyOn } from "bun:test";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { Terminal } from "@xterm/xterm";
+import { testTerminal } from "./ghostty/testTerminal.test-support.ts";
 import { readFileSync } from "node:fs";
 import { claudeMainAtRest } from "./compose.ts";
 import { inputRowState, readScreen, readScreenLines } from "./inputRow.ts";
-import { matchHerdrWidths } from "./terminalWidths.ts";
 import { paneStorageId } from "../../shared/machines.ts";
 import { PendingMessageStore, pendingMessages } from "./pendingMessages.ts";
 import { paneLifetimes } from "./paneLifetime.ts";
@@ -44,6 +43,139 @@ function sends(pane: string, answer: SubmitResult, shown: string[], extra: Parti
   renderToStaticMarkup(createElement(Composer));
   return actions;
 }
+
+it("an offline uncertain display dismissal sends no pending action, submit or draft restore", async () => {
+  const connected = false;
+  const saved = savedStorage();
+  const pane = `dismiss-${connected}`, owner = paneStorageId("local", pane);
+  const wire: unknown[] = [], shown: string[] = [];
+  const socket = { connected, pendingAction: (...args: unknown[]) => { wire.push(args); throw new Error("an offline dismissal must never call the backend"); } } as unknown as HerdrSocket;
+  const key = `ovis:composer-draft:${owner}`;
+  composerDrafts.set(key, "keep my existing draft", "replace");
+  const pending = { id: `display-${connected}`, request_id: 7, text: "/thinking high", state: "uncertain" as const, created_at: "2026-11-17T00:00:00Z" };
+  pendingMessages.accept(owner, pending, "scope");
+  expect(pendingMessages.read(owner)[0]!.serverOwned).toBe(true);
+  try {
+    const actions = sends(pane, { ok: true }, shown, { agent: "pi", socketRef: { current: socket }, submitComposerMessage: (...args) => { wire.push(args); return Promise.resolve({ ok: true }); } });
+    await actions.actOnPending(pending.id, "dismiss");
+    await actions.actOnPending(pending.id, "steer");
+    expect(wire).toEqual([]); expect(shown).toEqual([]);
+    expect(composerDrafts.read(key).text).toBe("keep my existing draft");
+    expect(pendingMessages.read(owner)).toEqual([]);
+    expect(new PendingMessageStore(() => saved.storage).read(owner)).toEqual([]);
+    // a connection that lists the ID again holds the bridge's record: only the bridge can settle it
+    pendingMessages.publish(owner, [pending], [], "next-scope");
+    expect(pendingMessages.read(owner)).toMatchObject([{ id: pending.id, serverOwned: true }]);
+  } finally { composerDrafts.set(key, "", "replace"); saved.restore(); }
+});
+
+it("a live owner's uncertain dismissal asks the bridge to dismiss it, never as a withdrawal, a submit or a draft restore", async () => {
+  const saved = savedStorage(), pane = "dismiss-live", owner = paneStorageId("local", pane), key = `ovis:composer-draft:${owner}`;
+  const wire: unknown[] = [], shown: string[] = [];
+  const pending = { id: "live-uncertain", request_id: 9, text: "/thinking high", state: "uncertain" as const, created_at: "2026-11-17T00:00:00Z" };
+  composerDrafts.set(key, "keep my existing draft", "replace");
+  pendingMessages.accept(owner, pending, "scope");
+  // The bridge's discard of an uncertain record is its "dismissed" outcome, which also frees the pane's queue.
+  const socket = { connected: true, on: () => () => {}, pendingAction: (...args: unknown[]) => {
+    wire.push(args);
+    pendingMessages.publish(owner, [], [{ id: pending.id, outcome: "dismissed" }], "scope");
+    return Promise.resolve({ ok: true });
+  } } as unknown as HerdrSocket;
+  try {
+    const actions = sends(pane, { ok: true }, shown, { socketRef: { current: socket }, submitComposerMessage: (...args) => { wire.push(args); return Promise.resolve({ ok: true }); } });
+    await actions.actOnPending(pending.id, "dismiss");
+    expect(wire).toEqual([[pane, pending.id, "discard", 0, false]]); expect(shown).toEqual([]);
+    expect(composerDrafts.read(key).text).toBe("keep my existing draft");
+    expect(pendingMessages.read(owner)).toEqual([]);
+  } finally { composerDrafts.set(key, "", "replace"); saved.restore(); }
+});
+
+it.each(["pending_uncertain", "pending_not_found"])("a live owner's dismissal the bridge refuses with %s hides the copy until the bridge lists that record again", async (code) => {
+  const saved = savedStorage(), pane = `dismiss-refused-${code}`, owner = paneStorageId("local", pane), wire: unknown[] = [];
+  const pending = { id: `refused-${code}`, request_id: 10, text: "question", state: "uncertain" as const, created_at: "2026-11-17T00:00:00Z" };
+  pendingMessages.accept(owner, pending, "scope");
+  const socket = { connected: true, on: () => () => {}, pendingAction: (...args: unknown[]) => { wire.push(args); return Promise.resolve({ ok: false, code, message: "refused" }); } } as unknown as HerdrSocket;
+  try {
+    await sends(pane, { ok: true }, [], { socketRef: { current: socket } }).actOnPending(pending.id, "dismiss");
+    expect(wire).toEqual([[pane, pending.id, "discard", 0, false]]);
+    expect(pendingMessages.read(owner)).toEqual([]);
+    expect(new PendingMessageStore(() => saved.storage).read(owner)).toEqual([]);
+    pendingMessages.publish(owner, [pending], [], "scope");
+    expect(pendingMessages.read(owner)).toMatchObject([{ id: pending.id, serverOwned: true }]);
+  } finally { saved.restore(); }
+});
+
+it.each(["disconnected", "not_transmitted"])("a live owner's dismissal whose connection ends before the bridge answers (%s) hides only this page's copy", async (code) => {
+  const saved = savedStorage(), pane = `dismiss-dropped-${code}`, owner = paneStorageId("local", pane), wire: unknown[] = [];
+  const pending = { id: `dropped-${code}`, request_id: 11, text: "question", state: "uncertain" as const, created_at: "2026-11-17T00:00:00Z" };
+  pendingMessages.accept(owner, pending, "scope");
+  const socket = { connected: true, on: () => () => {}, pendingAction: (...args: unknown[]) => {
+    wire.push(args);
+    pendingMessages.suspend(owner, "scope");
+    return Promise.resolve({ ok: false, code, message: "the connection dropped" });
+  } } as unknown as HerdrSocket;
+  try {
+    await sends(pane, { ok: true }, [], { socketRef: { current: socket } }).actOnPending(pending.id, "dismiss");
+    expect(wire).toEqual([[pane, pending.id, "discard", 0, false]]);
+    expect(pendingMessages.read(owner)).toEqual([]);
+    expect(new PendingMessageStore(() => saved.storage).read(owner)).toEqual([]);
+  } finally { saved.restore(); }
+});
+
+it("a dismissal whose pane moved while it waited, and whose connection then ended, hides the copy under the pane's new ID", async () => {
+  const saved = savedStorage(), pane = "dismiss-moved", owner = paneStorageId("local", pane), moved = paneStorageId("local", "dismiss-moved-to"), wire: unknown[] = [];
+  const pending = { id: "moved-uncertain", request_id: 13, text: "question", state: "uncertain" as const, created_at: "2026-11-17T00:00:00Z" };
+  pendingMessages.accept(owner, pending, "scope");
+  const socket = { connected: true, on: () => () => {}, pendingAction: (...args: unknown[]) => {
+    wire.push(args);
+    pendingMessages.move(owner, moved);
+    pendingMessages.suspend(owner, "scope");
+    return Promise.resolve({ ok: false, code: "disconnected", message: "the connection dropped" });
+  } } as unknown as HerdrSocket;
+  try {
+    await sends(pane, { ok: true }, [], { socketRef: { current: socket } }).actOnPending(pending.id, "dismiss");
+    expect(wire).toEqual([[pane, pending.id, "discard", 0, false]]);
+    expect(pendingMessages.read(owner)).toEqual([]);
+    expect(pendingMessages.read(moved)).toEqual([]);
+    expect(new PendingMessageStore(() => saved.storage).read(moved)).toEqual([]);
+  } finally { saved.restore(); }
+});
+
+it("another tab's dismissal of its uncertain copy leaves this tab's live row with Edit, Send now and Discard, and its updates", async () => {
+  const saved = savedStorage(), pane = "dismiss-other-tab", owner = paneStorageId("local", pane), wire: unknown[] = [];
+  const live = { id: "live-queued", request_id: 12, text: "run the tests", state: "queued" as const, created_at: "2026-11-17T00:00:00Z" };
+  pendingMessages.publish(owner, [live], [], "scope");
+  const otherTab = new PendingMessageStore(() => paneLifetimes.paneStorage);
+  expect(otherTab.read(owner).map((row) => row.state)).toEqual(["uncertain"]);
+  expect(otherTab.dismissCopy(owner, live.id)).toBe(true);
+  expect(otherTab.read(owner)).toEqual([]);
+  pendingMessages.refresh(owner);
+  const socket = { connected: true, on: () => () => {}, pendingAction: (...args: unknown[]) => { wire.push(args); return Promise.resolve({ ok: true }); } } as unknown as HerdrSocket;
+  try {
+    expect(pendingMessages.read(owner)).toMatchObject([{ id: live.id, state: "queued", serverOwned: true }]);
+    const actions = sends(pane, { ok: true }, [], { socketRef: { current: socket } });
+    for (const action of ["edit", "steer", "discard"] as const) await actions.actOnPending(live.id, action);
+    expect(wire).toEqual([[pane, live.id, "discard", 0, true], [pane, live.id, "steer", 0, false, expect.any(Function)], [pane, live.id, "discard", 0, false]]);
+    pendingMessages.publish(owner, [{ ...live, state: "held", error: { code: "agent_blocked", message: "waits for Send now" } }], [], "scope");
+    expect(pendingMessages.read(owner)).toMatchObject([{ id: live.id, state: "held", serverOwned: true }]);
+    otherTab.refresh(owner);
+    expect(otherTab.read(owner)).toEqual([]);
+  } finally { pendingMessages.publish(owner, [], [{ id: live.id, outcome: "discarded" }], "scope"); saved.restore(); }
+});
+
+it("display-only intent never turns into a queue discard after an uncertain row changes", async () => {
+  const saved = savedStorage(), pane = "dismiss-race", owner = paneStorageId("local", pane), wire: unknown[] = [];
+  const pending = { id: "changed-row", request_id: 8, text: "question", state: "uncertain" as const, created_at: "2026-11-17T00:00:00Z" };
+  pendingMessages.accept(owner, pending, "scope");
+  // The user's click came from an uncertain display; a publish arrived before its handler.
+  pendingMessages.accept(owner, { ...pending, state: "queued" }, "scope");
+  const socket = { connected: true, pendingAction: (...args: unknown[]) => { wire.push(args); return Promise.resolve({ ok: true }); } } as unknown as HerdrSocket;
+  try {
+    await sends(pane, { ok: true }, [], { socketRef: { current: socket } }).actOnPending(pending.id, "dismiss");
+    expect(wire).toEqual([]);
+    expect(pendingMessages.read(owner)).toMatchObject([{ id: pending.id, state: "queued" }]);
+  } finally { pendingMessages.publish(owner, [], [{ id: pending.id, outcome: "discarded" }], "scope"); saved.restore(); }
+});
 
 const waiting = "Waiting for 2 background agents to finish";
 const idleBox = ["─".repeat(40), "❯", "─".repeat(40)];
@@ -89,8 +221,7 @@ for (const autoSendQueued of [false, true]) {
     ["idle without waiting evidence", [...idleBox], false],
     ["permission dialog", [waiting, "Do you want to proceed?", "❯ 1. Yes", "  2. No", "esc to cancel"], false],
   ] as const)(`Claude %s chooses safe delivery with autoSendQueued=${autoSendQueued}`, async (_name, rows, immediate) => {
-    const term = new Terminal({ cols: 40, rows: 60, scrollback: 0, allowProposedApi: true });
-    matchHerdrWidths(term);
+    const term = await testTerminal({ cols: 40, rows: 60, scrollback: 0 });
     try {
       await new Promise<void>((resolve) => term.write(rows.join("\r\n"), resolve));
       const shown: string[] = [], deliveries: SubmitDelivery[] = [];
@@ -398,8 +529,23 @@ it("puts an edited agent-only message back in the box agent-only", async () => {
     expect(composerDrafts.read(key).text).toBe("> q\nc");
     expect(composerDrafts.isAgentOnly(key)).toBe(true);
   } finally {
-    composerDrafts.set(key, "");
+    composerDrafts.set(key, "", "replace");
     pendingMessages.removeCopy(owner, "srv-only");
     saved.restore();
   }
+});
+
+it.each([
+  ["before this connection's features are known", false, false, "hold"],
+  ["on a herdr-core server, which shows a card's wait as blocked", true, true, "hold"],
+  ["on herdr, where blocked is the agent's own reading", true, false, "immediate"],
+] as const)("sends a normal Send to a Codex shown blocked %s as %s, automatic sending off", async (_when, listed, modes, expected) => {
+  const deliveries: SubmitDelivery[] = [];
+  const actions = sends("blocked-pane", { ok: true }, [], {
+    agent: "codex", agentStatus: "blocked",
+    socketRef: { current: { connected: true, featuresListed: (): boolean => listed, typesArrows: (): boolean => modes } as unknown as HerdrSocket },
+    submitComposerMessage: (_text, delivery) => { deliveries.push(delivery); return Promise.resolve({ ok: true }); },
+  });
+  await actions.composerSend("next step");
+  expect(deliveries).toEqual([expected]);
 });

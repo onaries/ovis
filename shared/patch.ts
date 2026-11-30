@@ -3,6 +3,19 @@ import { constantTemplate, execToolCalls } from "./execSummary.ts";
 const BEGIN = "*** Begin Patch";
 const WHOLE_PATCH = /^\*\*\* Begin Patch\r?\n(?:[\s\S]*\r?\n)?\*\*\* End Patch\s*$/;
 
+/** The `"…"` or `` `…` `` literal that opens at `at`, quotes included; null when none closes. */
+function literalAt(input: string, at: number): string | null {
+  const quote = input[at];
+  if (quote !== '"' && quote !== "`") return null;
+  for (let end = input.indexOf(quote, at + 1); end >= 0; end = input.indexOf(quote, end + 1)) {
+    let slash = end;
+    while (input[slash - 1] === "\\") slash--;
+    // An odd run of backslashes escapes this quote; an even one is escaped pairs.
+    if ((end - slash) % 2 === 0) return input.slice(at, end + 1);
+  }
+  return null;
+}
+
 export function patchText(input: string): string | null {
   const trimmed = input.trimStart();
   if (trimmed.startsWith(BEGIN)) return WHOLE_PATCH.test(trimmed) ? trimmed : null;
@@ -10,9 +23,11 @@ export function patchText(input: string): string | null {
   let bindings: string | undefined;
   for (const tool of execToolCalls(input)) {
     if (tool.name !== "apply_patch") continue;
-    const direct = /^\s*("(?:[^"\\]|\\.)*"|`(?:[^`\\]|\\.)*`)\s*,?\s*\)/s.exec(input.slice(tool.argumentsAt));
-    if (direct) {
-      literal = direct[1];
+    let at = tool.argumentsAt;
+    while (/\s/.test(input[at] ?? "")) at++;
+    const direct = literalAt(input, at);
+    if (direct !== null && /^\s*,?\s*\)/.test(input.slice(at + direct.length))) {
+      literal = direct;
       const marker = /(?:text\s*\(\s*)?await\s+tools\s*\.\s*apply_patch\s*\(\s*$/.exec(input.slice(0, tool.argumentsAt));
       if (marker) bindings = input.slice(0, marker.index);
       break;

@@ -1,18 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, mkdirSync } from "node:fs";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium } from "playwright-core";
-import { buildDemoApp } from "./demo-build.ts";
-import { chromePath } from "./chrome-path.ts";
+import { withDemoBrowser } from "./demo-browser.ts";
 
-const root = mkdtempSync(join(tmpdir(), "ovis-skill-message-"));
 const pane = "w1J:p1";
 const text = "Please use $skill:patina to edit this";
-try {
-  await buildDemoApp(root);
-  const index = join(root, "index.html");
-  writeFileSync(index, readFileSync(index, "utf8").replace(/<script type="module"/, `<script src="./demo-transport.js"></script><script>
+await withDemoBrowser({ tempPrefix: "ovis-skill-message-", prefix: "/", afterTransport: `<script>
     (() => {
       let sent = null;
       const original = window.fetch;
@@ -43,23 +35,15 @@ try {
         }
         return original(input, init);
       };
-    })();</script><script type="module"`));
-  const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
-    const file = new URL(request.url).pathname.slice(1) || "index.html";
-    if (file.split("/").includes("..")) return new Response("bad path", { status: 400 });
-    return new Response(Bun.file(join(root, file)));
-  } });
-  try {
-    const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
-    try {
+    })();</script>` }, async ({ newContext, origin, evidence }) => {
       for (const width of [390, 1440]) {
-        const context = await browser.newContext({ viewport: { width, height: 900 } });
+        const context = await newContext({ viewport: { width, height: 900 } });
         try {
           await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", alertsOn: false, defaultView: "chat" })));
           const page = await context.newPage();
           page.setDefaultTimeout(15_000);
           page.on("pageerror", (error) => console.error(error.message));
-          await page.goto(`http://127.0.0.1:${server.port}/?pane=${encodeURIComponent(pane)}`);
+          await page.goto(`${origin}/?pane=${encodeURIComponent(pane)}`);
           const scope = page.locator(`[data-layout-pane="${pane}"].is-current`);
           const box = scope.locator(".composer-text");
           await box.fill(text);
@@ -77,11 +61,8 @@ try {
           });
           assert.equal(await scope.locator(".chat-turn-waiting").count(), 0);
           assert.equal(await scope.locator(".chat-turn-user").count(), 1);
-          const evidence = process.env.UI_EVIDENCE_DIR;
-          if (evidence) { mkdirSync(evidence, { recursive: true }); await page.screenshot({ path: join(evidence, `skill-${width}.png`) }); }
+          if (evidence) await page.screenshot({ path: join(evidence, `skill-${width}.png`) });
           console.log(`PASS ${width}px: one skill request bubble after send, transcript and receipt`);
         } finally { await context.close(); }
       }
-    } finally { await browser.close(); }
-  } finally { await server.stop(true); }
-} finally { rmSync(root, { recursive: true, force: true }); }
+});

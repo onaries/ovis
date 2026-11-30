@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { build } from "vite";
 import { chromium } from "playwright-core";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 
 const evidence = process.env.UI_EVIDENCE_DIR || null;
@@ -22,7 +23,7 @@ const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: request => {
 const browser = await chromium.launch({ executablePath: chromePath(), headless: true, args: ["--no-sandbox"] });
 try {
   for (const width of [390, 1440]) for (const theme of ["light", "dark"]) {
-    const context = await browser.newContext({ viewport: { width, height: 700 }, isMobile: width === 390, hasTouch: width === 390 });
+    const context = await appContext(browser, { viewport: { width, height: 700 }, isMobile: width === 390, hasTouch: width === 390 });
     try {
       await context.addInitScript(theme => localStorage.setItem("ovis:settings", JSON.stringify({ language: "ko", theme })), theme);
       const page = await context.newPage();
