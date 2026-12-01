@@ -1,6 +1,6 @@
 import { tally } from "../lib/usageCounters.ts";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type FocusEvent, type KeyboardEvent, type ReactNode } from "react";
-import { Download, EyeOff, Inbox, Pencil, Plug, Plus, RefreshCw, Search, Settings, SlidersHorizontal, Trash2, Unplug, X } from "lucide-react";
+import { Download, EyeOff, Inbox, Pencil, Plug, Plus, RefreshCw, Search, Settings, Trash2, Unplug, X } from "lucide-react";
 import { OWN_UPDATE_OFFER, pairedPc, type Machine, type MachineState, type MachineUpdate, type RemoteOvis } from "../../shared/machines.ts";
 import { copyText } from "../lib/clipboard.ts";
 import { AppLayoutContext, FULL_LAYOUT, MachineContext, type LayoutOffer } from "../lib/machineContext.tsx";
@@ -19,7 +19,6 @@ import { SidebarFilterProvider, useSidebarFilter } from "../lib/sidebarFilterCon
 import { UsageMeters } from "./UsageMeters.tsx";
 import { SidebarAccountPcs } from "./SidebarAccountPcs.tsx";
 import { ShellPcs, unlistedShellPcs, useShellPcs } from "./ShellPcs.tsx";
-import { NewPcRowTag } from "./NewPcRowTag.tsx";
 import { RowMenu, rowMenuAnchor, type RowMenuItem } from "./RowMenu.tsx";
 import { ConfirmDialog } from "./ConfirmDialog.tsx";
 import { sidebarAgents } from "../lib/sidebarAgents.ts";
@@ -32,6 +31,7 @@ import { useSettings } from "../lib/settings.ts";
 import { useAnnouncedText } from "../lib/useAnnouncedText.ts";
 import { machineErrorText, saysHerdrAway, sshFailure } from "../lib/userError.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
+import { usePressMenu } from "../lib/usePressMenu.ts";
 import { SHEET_QUERY } from "../lib/sheets.ts";
 import { leavePageFromSheet } from "../lib/sheetHistory.ts";
 import { chooseAnotherPc, inNativeApp } from "../lib/nativeApp.ts";
@@ -40,7 +40,8 @@ import { canHideMachine, HIDDEN_MACHINES_MAX, setHiddenMachines, useHiddenMachin
 import { ExternalLink } from "../lib/externalLink.ts";
 import { MachineOffLine, useRecheck } from "./MachineOffLine.tsx";
 import { ProgressLine } from "./ProgressBar.tsx";
-import { outOfReachReason } from "./relayPcState.tsx";
+import { carrierLostWords, outOfReachReason } from "./relayPcState.tsx";
+import { useUnreached } from "../lib/headerConnection.ts";
 
 export const DRAWER_QUERY = "(max-width: 768px)";
 
@@ -95,7 +96,9 @@ export const STATE_WORD: Readonly<Record<MachineState, string>> = {
   error: "Connection error",
 };
 
-interface Props { machines: Machine[]; footerStart?: ReactNode; inbox?: { waiting: number; open(): void } | null; afterPcs?: ReactNode; allMachines?: Machine[]; selectedMachineId: string; selectedPaneId: string | null; activity: SidebarActivity; actions: AppActions; watching?: boolean; appLayout?: (machineId: string) => LayoutOffer; drawerOpen?: boolean; filterRequest?: number; onSelect(machineId: string, paneId: string | null): void; onNew(machineId: string): void; onSetup(machine: Machine, update?: boolean): void; onUsageLogin(paneId: string): void }
+interface Props { machines: Machine[]; footerStart?: ReactNode; inbox?: { waiting: number; open(): void } | null; afterPcs?: ReactNode; allMachines?: Machine[]; selectedMachineId: string; selectedPaneId: string | null; activity: SidebarActivity; actions: AppActions; watching?: boolean; appLayout?: (machineId: string) => LayoutOffer; drawerOpen?: boolean; filterRequest?: number; onSelect(machineId: string, paneId: string | null): void; onNew(machineId: string): void; onSetup(machine: Machine, update?: boolean): void; onUsageLogin(paneId: string): void;
+  /** the roster's reads failed on a relay carrier that stayed down (useRosterError): told beside this PC's own row */
+  carrierLost?: { at: number; retry(): void } | null }
 export function MachineSidebar(props: Props) {
   const t = useT();
   const activity = props.activity;
@@ -125,7 +128,8 @@ export function MachineSidebar(props: Props) {
   // the account's rows stand in for this device's own links while those PCs are added: they open them as the links do
   const ownLinks = useMemo(() => new Set(pagePcs.pcs.map((pc) => pc.server_id)), [pagePcs.pcs]);
   // the lone host goes unnamed only while it is drawn without its header: beside other PCs its name is shown, and found
-  const headerless = loneHost !== null && shellPcs.pcs.length === 0;
+  // a lost carrier is told on the PC's row, so the lone PC keeps it while it lasts
+  const headerless = loneHost !== null && shellPcs.pcs.length === 0 && !props.carrierLost;
   const unnamed = useMemo(() => new Set(headerless ? [loneHost] : []), [headerless, loneHost]);
   const filter = useMemo(() => sidebarFilter(query, props.machines, { machineId: props.selectedMachineId, paneId: props.selectedPaneId }, t, branchLabels, unnamed), [query, props.machines, props.selectedMachineId, props.selectedPaneId, t, branchLabels, unnamed]);
   const filterView = useMemo(() => ({ filter, reportBranches }), [filter, reportBranches]);
@@ -341,11 +345,6 @@ export function machineDotState(machine: Machine): string {
 
 export type ManageAction = "rename" | "toggle" | "setup" | "update" | "hide" | "remove";
 
-/** Settings → Devices and PCs offers Remove for a PC added here that is not connected (herdr's own and herdr-core's stay). */
-export function removablePc(machine: Pick<Machine, "kind" | "state" | "herdr_profile_id">): boolean {
-  return machine.state !== "connected" && machine.herdr_profile_id === undefined && (machine.kind === "ssh" || pairedPc(machine));
-}
-
 export function manageActions(machine: Pick<Machine, "kind" | "herdr_profile_id" | "enabled" | "target" | "action_required">, { busy, canHide }: { busy: boolean; canHide: boolean }): { id: ManageAction; disabled: boolean }[] {
   const own = !machine.herdr_profile_id && machine.kind !== "hc";
   const reachable = machine.enabled && Boolean(machine.target);
@@ -366,8 +365,14 @@ function MachineGroup({ machine, headerless = false, canHide, onHide, ...props }
   const drawer = useMediaQuery(DRAWER_QUERY);
   const sheet = useMediaQuery(SHEET_QUERY);
   const [collapsed, toggleCollapsed] = useMachineFold(machine.id);
-  const [menu, setMenu] = useState<HTMLElement | null>(null);
-  const manageButton = useRef<HTMLButtonElement>(null);
+  const [menu, setMenu] = useState<{ anchor: HTMLElement; point: { x: number; y: number } | undefined } | null>(null);
+  const pressMenu = usePressMenu((anchor, point) => setMenu({ anchor, point }));
+  const found = useUnreached();
+  const lost = machine.id === "local" ? props.carrierLost ?? null : null;
+  const lostWords = lost === null ? null : carrierLostWords(found, lost.at, t);
+  const [lostMenu, setLostMenu] = useState<HTMLElement | null>(null);
+  const closeLostMenu = useCallback(() => setLostMenu(null), []);
+  useEffect(() => { if (lost === null) closeLostMenu(); }, [lost === null, closeLostMenu]);
   const titleButton = useRef<HTMLButtonElement>(null);
   const [renaming, setRenaming] = useState(false);
   const [name, setName] = useState(machine.name);
@@ -396,7 +401,7 @@ function MachineGroup({ machine, headerless = false, canHide, onHide, ...props }
     // the relay's own words: #4230's reasons for it name the viewing device's network, and this is this server's
     : machineErrorText(machine.error!, t);
   const nextStep = !noticed && machine.kind === "local" && machine.error !== null && saysHerdrAway(machine.error) ? t("Start herdr on this PC, or check HERDR_SOCKET.")
-    : ssh !== null ? t("Reconnect or change its address from Manage PC, the sliders beside its name.") : null;
+    : ssh !== null ? t("Reconnect or change its address from its menu: right-click its name, or press and hold it.") : null;
   // one request at a time: a double-clicked Disconnect/Connect can otherwise race and leave this
   // UI's idea of the state opposite the server's until the next refetch
   const [busy, setBusy] = useState(false);
@@ -431,7 +436,9 @@ function MachineGroup({ machine, headerless = false, canHide, onHide, ...props }
     if (save && typed !== "" && typed !== machine.name) void mutate("PATCH", { name: typed });
   };
   const stateWords = machine.action_required === "setup" ? t("Setup needed") : asksWhatToConnect(machine) ? t("Choose what to connect to") : t(STATE_WORD[machine.state]);
-  const stateLine = machine.kind === "hc" ? stateWords : `${stateWords} · ${machine.kind === "relay" ? t("through the relay") : machine.kind === "address" ? t("by its address") : t("over SSH")}`;
+  const wayLine = machine.kind === "relay" ? machine.route !== "direct" ? t("through the relay") : machine.direct_via === "tailscale" ? t("Tailscale, direct") : machine.direct_via === "lan" ? t("Same Wi-Fi, direct") : t("Direct connection")
+    : machine.kind === "address" ? t("by its address") : t("over SSH");
+  const stateLine = machine.kind === "hc" || machine.kind === "local" ? stateWords : `${stateWords} · ${wayLine}`;
   const manageNote = machine.kind === "hc" ? t("A machine of herdr-core. Add, rename or remove it with hc machine or in the Herdr app.") : machine.herdr_profile_id ? t("Managed by herdr. Rename, disable or remove it there.") : null;
   const manageItems = (): RowMenuItem[] => manageActions(machine, { busy, canHide }).map(({ id, disabled }): RowMenuItem => {
     switch (id) {
@@ -443,6 +450,10 @@ function MachineGroup({ machine, headerless = false, canHide, onHide, ...props }
       case "remove": return { id, disabled, label: t("Remove PC…"), icon: Trash2, danger: true, divider: true, run: () => setConfirmRemove(true) };
     }
   });
+  const menuItems = (): RowMenuItem[] => [
+    { id: "new", disabled: !canCreate, label: createTitle, icon: Plus, run: () => props.onNew(machine.id) },
+    ...(machine.kind === "local" ? [] : manageItems().map((item, index) => index === 0 ? { ...item, divider: true } : item)),
+  ];
   const actions: AppActions = { ...props.actions, selectPane: (id) => props.onSelect(machine.id, id), openNewSession: () => props.onNew(machine.id) };
   const { filter } = useSidebarFilter();
   const filtered = machineFilter(filter, machine.id);
@@ -459,7 +470,7 @@ function MachineGroup({ machine, headerless = false, canHide, onHide, ...props }
   };
   const agentCount = useMemo(() => sidebarAgents(machine.snapshot).length, [machine.snapshot]);
   const current = props.selectedMachineId === machine.id;
-  // a watching device is refused a new workspace (G-040): the + stays where it is, disabled, and says why
+  // a watching device is refused a new workspace (G-040): its menu item stays, disabled, and says why
   const canCreate = online && !props.watching;
   const createTitle = props.watching ? `${t("New workspace")} · ${t("View only")}` : t("New workspace");
   const renameField = renaming ? <input
@@ -478,19 +489,18 @@ function MachineGroup({ machine, headerless = false, canHide, onHide, ...props }
             if (event.key !== "Enter" && event.key !== "Escape") return;
             event.preventDefault();
             endRename(event.key === "Enter");
-            manageButton.current?.focus({ preventScroll: true });
+            window.requestAnimationFrame(() => titleButton.current?.focus({ preventScroll: true }));
           }}
     /> : undefined;
-  return <section className={`machine-group${current ? " is-current" : ""}${online ? "" : " is-offline"}${context ? " is-filter-context" : ""}${headerless ? " is-headerless" : ""}${folded ? " is-folded" : ""}${compact ? "" : " is-two-line"}`} hidden={hidden} aria-label={t("PC {name}", { name: machine.name })}>
+  return <section className={`machine-group${current ? " is-current" : ""}${online ? "" : " is-offline"}${context ? " is-filter-context" : ""}${headerless ? " is-headerless" : ""}${folded ? " is-folded" : ""}${compact ? "" : " is-two-line"}`} hidden={hidden && lostWords === null} aria-label={t("PC {name}", { name: machine.name })}>
     {!headerless && <MachineHeader machine={machine} folded={folded} onToggle={toggle} compact={compact} current={current} name={renameField} titleRef={titleButton}
       agents={online && agentCount > 0 ? { count: agentCount, words: agentCount === 1 ? t("1 agent") : t("{n} agents", { n: agentCount }) } : null}
-      dot={online ? null : { state: machineDotState(machine), title: quiet ? dotWords : stateWords }}
-      actions={machine.kind !== "local" && <button ref={manageButton} type="button" className="sidebar-row-action machine-manage" aria-label={t("Manage {name}", { name: machine.name })} title={t("Manage PC")} aria-haspopup={sheet ? "dialog" : "menu"} aria-expanded={menu !== null} onClick={(event) => setMenu(menu === null ? event.currentTarget : null)}><SlidersHorizontal aria-hidden="true" /></button>}
-      end={<button className="sidebar-row-action machine-new" disabled={!canCreate} aria-label={t("New workspace on {name}", { name: machine.name })} title={createTitle} onClick={() => props.onNew(machine.id)}><Plus aria-hidden="true" /></button>} />}
-    {/* C3 pin 2 (#16): the hosted app's own PC, new in the account: its tag and one-tap removal on the row itself */}
-    {machine.kind === "local" && <NewPcRowTag serverId={machine.server_id ?? undefined} />}
+      dot={online || lostWords !== null ? null : { state: machineDotState(machine), title: quiet ? dotWords : stateWords }}
+      actions={lostWords !== null ? <button type="button" className="sidebar-row-action machine-lost" aria-label={lostWords.word} title={lostWords.word} aria-haspopup={sheet ? "dialog" : "menu"} aria-expanded={lostMenu !== null} onClick={(event) => setLostMenu(lostMenu === null ? event.currentTarget : null)}><span className="machine-dot is-error" aria-hidden="true" /></button> : null}
+      menu={{ handlers: pressMenu, open: menu !== null, sheet, onOpen: (anchor) => setMenu({ anchor, point: undefined }) }} />}
     {noticed && <MachineActionNotice machine={machine} onSetup={props.onSetup} />}
-    {away !== null && !quiet ? <MachineOffLine state={away === "off" ? "off" : "unreachable"} reason={awayReason} title={awayReason ?? machineErrorText(machine.error!, t)} checking={recheck.checking} failure={recheck.failure} onCheck={props.watching || machine.kind === "relay" ? undefined : recheck.check} returnFocus={() => titleButton.current} />
+    {lostWords !== null ? <p className="machine-state visually-hidden" role="status">{lostWords.word}</p>
+    : away !== null && !quiet ? <MachineOffLine state={away === "off" ? "off" : "unreachable"} reason={awayReason} title={awayReason ?? machineErrorText(machine.error!, t)} checking={recheck.checking} failure={recheck.failure} onCheck={props.watching || machine.kind === "relay" ? undefined : recheck.check} returnFocus={() => titleButton.current} />
     : quiet ? <p className="machine-state visually-hidden" role="status">{online ? null : dotWords}</p>
     : <p className={`machine-state is-${machine.state}${online || stateWord === null ? " visually-hidden" : ""}`} role={machine.state === "error" ? "alert" : "status"} title={noticed || machine.error === null ? undefined : machineErrorText(machine.error, t)}>
       <span className="machine-state-word">{stateWord}</span>
@@ -498,13 +508,18 @@ function MachineGroup({ machine, headerless = false, canHide, onHide, ...props }
       {sshWords !== null && <code className="machine-state-raw">{machine.error}</code>}
       {nextStep !== null && <span className="machine-state-next">{nextStep}</span>}
     </p>}
-    {menu && <RowMenu anchor={menu} title={machine.name} items={manageItems()} onClose={closeMenu} header={<span className="machine-menu-head">
+    {menu && <RowMenu anchor={menu.anchor} point={menu.point} restoreFocusTo={titleButton.current} title={machine.name} items={menuItems()} onClose={closeMenu} header={<span className="machine-menu-head">
       <span className="machine-menu-name">{machine.name}</span>
       <span className="machine-menu-state">{stateLine}</span>
       {machine.runtime && <span className="machine-menu-note">{t("Runtime: {runtime}", { runtime: machine.runtime })}</span>}
       {manageNote !== null && <span className="machine-menu-note">{manageNote}</span>}
     </span>} />}
-    {confirmRemove && <ConfirmDialog title={t("Remove PC {name}?", { name: machine.name })} body={t(pairedPc(machine) ? "Removes this PC here. To end its access too, revoke it under Phone & devices on that PC." : "Removes this registration. Remote sessions keep running.")} confirmLabel={t("Remove PC")}
+    {lostMenu && lost !== null && lostWords !== null && <RowMenu anchor={lostMenu} title={machine.name} onClose={closeLostMenu} items={[{ id: "retry", label: t("Retry"), icon: RefreshCw, run: lost.retry }]} header={<span className="machine-menu-head">
+      <span className="machine-menu-name">{machine.name}</span>
+      <span className="machine-menu-state">{lostWords.word}</span>
+      {lostWords.reason !== null && <span className="machine-menu-note">{lostWords.reason}</span>}
+    </span>} />}
+    {confirmRemove && <ConfirmDialog title={t("Remove PC {name}?", { name: machine.name })} body={t(pairedPc(machine) ? "Removes this PC here. To end its access too, revoke it under Settings → PCs & devices on that PC." : "Removes this registration. Remote sessions keep running.")} confirmLabel={t("Remove PC")}
       onConfirm={async () => { await mutate("DELETE", undefined, true); setConfirmRemove(false); }} onClose={() => setConfirmRemove(false)} />}
     {error && <p className="machine-error" role="alert">{error}</p>}
     {!quiet && !folded && !online && !machine.snapshot && (machine.state === "disconnected" || machine.state === "error") && <p className="tree-state machine-empty" role="status">{t("No saved sessions")}</p>}

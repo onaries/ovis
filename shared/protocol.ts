@@ -39,6 +39,8 @@ export interface AccountMoveRequest {
   readonly into: string;
   readonly stage?: "prepare" | "cancel";
   readonly provider?: SignInMethod;
+  /** an automatic move names the account it saw gone: it moves the PC out of that account alone */
+  readonly from?: string;
 }
 export type AccountMoveAnswer =
   | { readonly state: "prepare"; readonly pc: { readonly server_id: string; readonly public_key: string; readonly relay: string; readonly name?: string } }
@@ -93,7 +95,9 @@ export type PaneContext = { used: number; window: number | null };
  * agent waits for (`permission`, `question`, `auth`), its message in its own words (never
  * translated), and how far it is, 0 to 100.
  */
-export type HerdrPane = PaneInfo & {
+/** Display hint only: a confirmed terminal send has not yet received an hc report. */
+export interface SidebarWorkHint { fap_working?: true }
+export type HerdrPane = PaneInfo & SidebarWorkHint & {
   /** Latest verified Copilot UI activity sample, for badges only. */
   copilot_processing?: boolean;
   background_tasks?: number; background_wait?: true; plan?: PlanSummary; context?: PaneContext;
@@ -404,10 +408,12 @@ export type { DevicePairedEvent, DevicePairedSeenEvent, DeviceRemovedEvent, Pair
  *         on that side, prefix+shift+hjkl, or an explicit pane; exactly one destination is required;
  *         changed false names no_neighbor, same_pane, cross_tab or not_found)
  *  POST   /api/pane/move   { pane_id, target_pane_id, side: left|right|up|down } -> PaneMoved { ok: true, changed, reason }
- *         (pane.move: the pane goes to that side of another pane of its own tab, its terminal and ID kept;
- *         herdr 0.9.5 moves none within a tab, so it passes through a tab of its own, and a swap puts
+ *         (pane.move: the pane goes to that side of another pane, its terminal kept: of its own tab, its ID
+ *         kept, or of another tab, which it joins in one herdr move (herdr gives a pane from another
+ *         workspace a new ID, and closes a tab or workspace it leaves empty); herdr 0.9.5 moves none
+ *         within a tab, so it passes through a tab of its own, and a swap puts
  *         it left of or above the target; herdr's focus stays where it was; changed false names
- *         same_pane or cross_tab, an unknown pane answers pane_not_found; a pane herdr will not
+ *         same_pane, or cross_tab from a bridge that moves no pane between tabs, an unknown pane answers pane_not_found; a pane herdr will not
  *         bring back beside its target goes back into its tab, beside the target or another pane,
  *         and the error says so, or says it waits in a tab of its own; changed true with a reason:
  *         the swap was refused or failed, so the pane stays right of or below its target)
@@ -441,6 +447,12 @@ export type { DevicePairedEvent, DevicePairedSeenEvent, DeviceRemovedEvent, Pair
  *  GET    /api/pane/btw?pane_id=        -> OmpBtwHistory (the side conversations an OMP pane's session
  *         saved with /btw, newest first, under hard caps; `more` when a cap left some out; empty for any
  *         other pane or one without any)
+ *  GET    /api/pane/model?pane_id=      -> PaneModelState (shared/pane-model.ts: the models and reasoning efforts
+ *         the pane's agent offers and runs, read from it as data: an ACP child, a Codex on Ovis's own server, an
+ *         OmO terminal; 404 no_model_control for any other pane)
+ *  POST   /api/pane/model { pane_id, model } | { pane_id, effort } -> PaneModelChanged (one of the choices the
+ *         GET listed, else 400 invalid_model_choice; what the agent reports after it; 409 model_change_failed when
+ *         the agent refused it or did not answer)
  *  GET    /api/pane/plan?pane_id=       -> PanePlan (the plan the pane's Claude Code, Codex or OmO session
  *         keeps: its task list or checklist, read from the transcript; null when it keeps none)
  *  GET    /api/pane/files?pane_id=&q=&limit=  -> { files: string[] } (paths relative to the pane
@@ -1307,7 +1319,11 @@ export type ClientRole = "interact" | "observe";
 
 /** A pending message's outcome. `resumed`: replayed after a reconnect, only to the device and browser
  * (`receipt_resume_id`) that sent it, for its exact id; it settles a saved copy and never sends input. */
-export interface PendingRemoval { id: string; outcome: "sent" | "discarded" | "consumed" | "dismissed"; resumed?: true }
+export interface PendingRemoval {
+  id: string; outcome: "sent" | "discarded" | "consumed" | "dismissed"; resumed?: true;
+  /** a message sent from the queue: the FAP turn it became and its receipt, as a message typed at once gets in `submit-result` */
+  turn_id?: string; receipt?: Record<string, unknown>;
+}
 
 /** A follow-up accepted by this bridge, scoped to the connection that submitted it. */
 export interface PendingMessage {
@@ -1344,6 +1360,11 @@ export type ClientMessage =
    * (the pane closed, or its screen could not be read 10 times in a row); at most 32 per connection
    * (`too_many_prompt_watches`). GET /api/pane/prompt stays authoritative. */
   | { type: "prompt-watch"; pane_id: string; enabled: boolean }
+  /**
+   * FAP's events on this connection (servers listing "fap-events"): every session's facts, never text, as the agent tool's
+   * stream gives them (docs/harness-contract.md). `after` is the last `{epoch, seq}` seen, for what was missed since.
+   */
+  | { type: "fap-events"; enabled: boolean; after?: { epoch: string; seq: number } }
   /** a pane another web bridge holds (`attach_held`): take herdr's attach slot from it, here, now */
   | { type: "take-over"; pane_id: string }
   /** `stop`: the composer's Stop (text a lone ESC). The bridge sends it in the pane's turn, after typing
@@ -1505,7 +1526,7 @@ export interface ClientConnectionTrace {
  * table P10, P15, T57). Only then may the server send `device-notice` and `device-notice-replay`, and only then does a
  * client send `notice-seen` and `notice-answer`.
  */
-export type ServerFeature = typeof ACCOUNT_OPENS_ALL_CAPABILITY | "submit" | "pending-input" | "pending-hold" | "agent-queue" | "pending-agent-queue" | "codex-agent-queue" | "codex-capacity-retry" | "secret-input" | "input-ready" | "take-over" | "watch" | "conversation-watch" | "ping" | "terminal-insert" | "agent-only" | "machine-events" | "terminal-history" | "terminal-modes" | "input-receipt" | "conversation-search" | "conversation-watch-detached" | "prompt-watch" | "secret-prompts-2" | "secret-prompts-3";
+export type ServerFeature = typeof ACCOUNT_OPENS_ALL_CAPABILITY | "submit" | "pending-input" | "pending-hold" | "agent-queue" | "pending-agent-queue" | "codex-agent-queue" | "codex-capacity-retry" | "secret-input" | "input-ready" | "take-over" | "watch" | "conversation-watch" | "ping" | "terminal-insert" | "agent-only" | "machine-events" | "terminal-history" | "terminal-modes" | "input-receipt" | "conversation-search" | "conversation-watch-detached" | "prompt-watch" | "secret-prompts-2" | "secret-prompts-3" | "fap-events";
 
 export type ServerMessage =
   | { type: "machine-event"; event: MachineEvent }
@@ -1552,7 +1573,9 @@ export type ServerMessage =
    * `sending_at`: on an ok for a message this request typed (an immediate send, or one with
    * `typed_now`), the PC's clock (ISO 8601) before it typed anything, as a queued row's `sending_at`:
    * the message's turn is written after it on that clock. An older server never sends it. */
-  | { type: "submit-result"; id: number; pane_id: string; ok: boolean; pending?: PendingMessage; replayed?: true; typed_now?: true; sending_at?: string; code?: string; message?: string; draft?: string; box?: string }
+  | { type: "submit-result"; id: number; pane_id: string; ok: boolean; pending?: PendingMessage; replayed?: true; typed_now?: true; sending_at?: string; code?: string; message?: string; draft?: string; box?: string;
+    /** a message typed now into an agent's terminal: its FAP turn and receipt (docs/harness-contract.md), absent elsewhere */
+    turn_id?: string; receipt?: Record<string, unknown> }
   | { type: "pending-result"; id: number; pane_id: string; pending_id: string; ok: boolean; code?: string; message?: string }
   /** ok once herdr accepted the inserted bytes (`pane.send_text` answered), never that the program
    * took or ran them; a refusal names why and nothing was typed, except `insert_failed`, whose bytes
@@ -1574,11 +1597,14 @@ export type ServerMessage =
   | { type: "secret-result"; id: number; pane_id: string; ok: boolean; code?: string }
   /** agent-status push for ANY pane, attached or not (server-side status collector) */
   | { type: "pane-status"; pane_id: string; agent_status: AgentStatus; finish_id?: number; finish_epoch?: string; /** a pane's running background tasks (OmO's, or a Claude Code pane's subagents and commands), when the frame is about them: it changes no status */ background_tasks?: number; /** every frame says it: absent, the pane does not wait on its turn's background work */ background_wait?: true; /** a pane's plan, when the frame is about it (null: it keeps none now); it changes no status */ plan?: PlanSummary | null; /** a pane's context, when the frame is about it (null: none reported now); it changes no status */ context?: PaneContext | null; /** the hub's time of this status change (HerdrPane.changed_at), when the frame changes the status */ changed_at?: number }
+    & SidebarWorkHint
   /** Native transcript invalidation for an interested attached pane; signature is opaque, not a REST ETag. Refetch the existing conversation endpoint. */
   | { type: "conversation-changed"; pane_id: string; signature: string }
   /** the prompt on a watched pane's screen (`prompt-watch`) opened, closed or became another one: read GET /api/pane/prompt
    * again. The first comes with the watch's first read. `signature` is opaque, the same for the same prompt text */
   | { type: "prompt-changed"; pane_id: string; signature: string }
+  /** one line of the FAP events stream (`missed`, `event`, `heartbeat`, or a refusal), as its fap/1 envelope */
+  | { type: "fap"; line: Record<string, unknown> }
   /** a pane's process exited (pushed even when nobody is attached to it) */
   | { type: "pane-exited"; pane_id: string }
   /** session structure changed (pane created/closed): refetch /api/session */

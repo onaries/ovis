@@ -19,7 +19,7 @@ export const LOCAL_DRIVE_POSTS: readonly string[] = [
   "pane/input", "pane/keys", "pane/find", "pane/scroll", "pane/rename", "pane/close", "pane/image",
   "pane/split", "pane/zoom", "pane/swap", "pane/move", "pane/resize", "pane/clear", "pane/focus",
   "pane/prompt/answer", "layout/ratio", "workspace/create", "workspace/rename", "workspace/close",
-  "pane/turn/cancel", "pane/turn/release", "pane/turn/cancel-children",
+  "pane/turn/cancel", "pane/turn/release", "pane/turn/cancel-children", "pane/model", "fap",
   "workspace/move", "workspace/directories", "workspace/pr/merge", "worktree/create", "worktree/open",
   "worktree/remove", "tab/create", "tab/rename", "tab/close", "tab/move", "tab/move-to-workspace",
   "agent/rename", "sessions/resume", "plugin/action", "seen", "connection-diagnostics",
@@ -36,7 +36,6 @@ export const DISPATCH_MUTATIONS = {
     "/api/devices/pair", "/api/devices/pair/start", "/api/devices/pair/cancel", "/api/devices/revoke-all", "/api/devices/joins/seen",
     "/api/devices/tailnet-nodes/block", "/api/devices/tailnet-nodes/answer",
     "/api/account/link", "/api/account/enroll", "/api/account/introduce", "/api/account/records",
-    "/api/account/list/head", "/api/account/list/page", "/api/account/list/name", "/api/account/list/card",
     "/api/account/relay-account", "/api/account/one-press", "/api/account/move", "/api/account/pc-proof", "/api/account/ssh-add", "/api/alerts/webhook", "/api/alerts/webhook/test",
     "/api/push/subscribe", "/api/push/status", "/api/push/test", "/api/runtime",
     "/api/runtime/move", "/api/runtime/move/install", "/api/runtime/move/stop", "/api/runtime/move/stop-all",
@@ -48,7 +47,7 @@ export const DISPATCH_MUTATIONS = {
   ],
   PUT: ["/api/alerts/webhook", "/api/fs/text", "/api/preferences", "/api/cliproxy", "/api/voice/config"],
   PATCH: ["/api/devices/:id"],
-  DELETE: ["/api/devices/:id", "/api/alerts/webhook", "/api/push/subscribe", "/api/runtime/move",
+  DELETE: ["/api/devices/:id", "/api/alerts/webhook", "/api/agent-tools/always", "/api/push/subscribe", "/api/runtime/move",
     "/api/auth", "/api/usage/accounts", "/api/cliproxy", "/api/cliproxy/login"],
 } as const;
 
@@ -58,13 +57,13 @@ export function dispatchMutationRegistered(method: string, pathname: string): bo
 }
 
 export const DISPATCH_READS: ReadonlySet<string> = new Set([
-  "machines", "preferences", "seen", "session", "sessions/history", "health", "system", "herdr-ui", "devices", "access",
-  "account/introduction", "account/status", "account/list/witness", "push", "relay", "updates", "updates/notes", "updates/installed", "runtime/move",
+  "machines", "preferences", "seen", "session", "sessions/history", "health", "agent-tools/always", "system", "herdr-ui", "devices", "access",
+  "account/introduction", "account/status", "push", "relay", "updates", "updates/notes", "updates/installed", "runtime/move",
   "usage", "usage/statusline", "usage/login", "usage/login/prompt", "voice", "fonts", "cliproxy", "cliproxy/login", "telemetry",
-  "agents", "agent-catalog", "integrations", "memory", "plugins/actions", "plugin/action", "agent/commands",
+  "agents", "agents/models", "agent-catalog", "integrations", "memory", "plugins/actions", "plugin/action", "agent/commands",
   "pane/read", "pane/scroll", "pane/selection", "pane/commands", "pane/files", "pane/docs",
   "pane/conversation", "pane/conversation/search", "pane/conversation/image", "pane/conversation/tool-output",
-  "pane/summary", "pane/omo-tasks", "pane/background-agent", "pane/plan", "pane/artifacts", "pane/btw", "pane/prompt",
+  "pane/summary", "pane/omo-tasks", "pane/background-agent", "pane/plan", "pane/artifacts", "pane/btw", "pane/prompt", "pane/model",
   "workspace/directories", "workspace/diff/files", "workspace/diff/file", "workspace/diff/refs",
   "workspace/git/log", "workspace/git/branches", "workspace/git/show", "workspace/pr", "workspace/pr/log",
   "worktree/list", "worktree/inventory", "fs/stat", "fs/file", "fs/favicon", "fs/text",

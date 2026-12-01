@@ -24,7 +24,7 @@ const MATRIX: readonly (readonly ["en" | "ko" | "ja" | "zh", string, string, str
   ["en", "terminal font", "appearance", "typography"],
   ["en", "notifications", "alerts", "-"],
   ["en", "shortcuts", "shortcuts", "-"],
-  ["en", "phone", "devices", "-"],
+  ["en", "phone", "environments", "-"],
   ["en", "Speech recognition API", "chat", "openai-key"],
   ["en", "Return inserts a new line", "chat", "composer"],
   ["en", "Send queued messages automatically", "chat", "composer-more"],
@@ -62,7 +62,7 @@ const MATRIX: readonly (readonly ["en" | "ko" | "ja" | "zh", string, string, str
   ["zh", "显示在输入框上方", "chat", "quick-replies"],
 ];
 
-interface SearchResult { width: number; language: string; query: string; expected: { page: string; section: string }; first: string | null; page: string | null; focusedSection: string | null; sectionVisible: boolean | null; overflow: string[]; focusReturned: boolean; pass: boolean }
+interface SearchResult { width: number; language: string; query: string; expected: { page: string | null; section: string }; first: string | null; page: string | null; focusedSection: string | null; sectionVisible: boolean | null; overflow: string[]; focusReturned: boolean; pass: boolean }
 
 const focusName = (page: Page): Promise<string> => page.evaluate(() => {
   const node = document.activeElement as HTMLElement | null;
@@ -81,7 +81,7 @@ const landing = async (page: Page, label: (name: string) => string): Promise<{ p
   }
   return { page: id, section, visible };
   });
-  const ids: Record<string, string> = { Appearance: "appearance", Chat: "chat", Terminal: "terminal", Alerts: "alerts", Agents: "agents", Shortcuts: "shortcuts", "Devices and PCs": "devices", Experimental: "experimental", About: "about" };
+  const ids: Record<string, string> = { Appearance: "appearance", Chat: "chat", Terminal: "terminal", Alerts: "alerts", Shortcuts: "shortcuts", Agents: "agents", Permissions: "permissions", Models: "models", Usage: "usage", Browser: "browser", Runtime: "runtime", "PCs & devices": "environments", Experimental: "experimental", About: "about" };
   const name = PAGES.find((name) => label(name) === shown.page);
   return { ...shown, page: shown.page === null ? null : name === undefined ? `unknown: ${shown.page}` : ids[name] };
 };
@@ -111,8 +111,10 @@ async function settingsSearch(browser: import("playwright-core").Browser, url: s
           await page.locator(".settings-dialog").waitFor({ state: "detached" });
           await page.waitForFunction(() => (history.state as Record<string, unknown> | null)?.["ovis:settings"] === undefined);
         };
-        for (const [rowLanguage, query, expectedPage, expectedSection] of MATRIX) {
+        for (const [rowLanguage, query, matrixPage, expectedSection] of MATRIX) {
           if (rowLanguage !== language) continue;
+          // a phone lists no Shortcuts page, so the palette offers none
+          const expectedPage = width === 390 && matrixPage === "shortcuts" ? null : matrixPage;
           const before = await focusName(page);
           await openPalette(page, query);
           const first = page.locator(".palette-section[data-section='settings-pages'] [role='option']").first();

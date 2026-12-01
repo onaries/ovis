@@ -2,17 +2,13 @@ import { afterEach, beforeEach, describe, expect, it, jest, mock } from "bun:tes
 import { act, createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { openPage, reactProps, type Page } from "../lib/page.fixture.ts";
-import type { AccountList } from "../lib/account/accountList.ts";
-import { LIST_WRITE_WAITING_EVENT } from "../lib/account/listWrite.ts";
 import type { MyPc } from "../lib/account/myPcs.ts";
-import { setPageAccountList } from "../lib/account/pageList.ts";
 import { endPairCodeComposition, typePairCode } from "../lib/pairCodeInput.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { signInLink } from "./ConnectPhoneDialog.tsx";
 import { keyIdGroups } from "./KeyId.tsx";
 import * as AccountJoinRequestsModule from "./AccountJoinRequests.tsx";
 import { ADD_PC_FROM_KEY } from "./MachineSidebar.tsx";
-import * as NewPcNoticesModule from "./NewPcNotices.tsx";
 import { leaveAddEntry, RelayShell, type RelayShellProps } from "./RelayShell.tsx";
 import * as UnconfirmedPcNoticesModule from "./UnconfirmedPcNotices.tsx";
 
@@ -133,21 +129,6 @@ describe("the front page's account part", () => {
     // signed out the same: the saved version is this device's own word
     const out = render({ ...props({ kind: "list", devices: [outdated], account: { kind: "signed-out", error: null } }), scoped: false, onSignIn: none, pcStatus });
     expect(rowsOf(out)).toEqual([[`/s/${"a".repeat(32)}/`, "old-desk Relay Update needed"]]);
-  });
-
-  it("says of a PC that the account's list does not hold that it is not in the list yet, and of a list this device cannot read, above the rows", () => {
-    const join = { server_public_key: "k", relay: "wss://relay.example" };
-    const pcs = [{ ...pc("c".repeat(32), "desk", "needs-approval"), join, byList: true as const }, { ...pc("d".repeat(32), "old-box", "needs-approval"), join, notInList: true as const }];
-    const html = render({ ...props({ kind: "empty", account: { kind: "signed-in", provider: "github", error: null, pcs } }), scoped: false, onSignIn: none });
-    expect(rowsOf(html)).toEqual([[`/s/${"c".repeat(32)}/`, "desk Relay On"], [`/s/${"d".repeat(32)}/`, "old-box Relay Not in your account&#x27;s list yet On"]]);
-    expect(html).not.toContain("data-list-unread");
-    // a copy only a newer app reads, and one that does not read: one line each, and every row marked
-    const marked = [{ ...pc("c".repeat(32), "desk", "needs-approval"), join, notInList: true as const }, { ...pc("d".repeat(32), "old-box", "needs-approval"), join, notInList: true as const }];
-    const newer = render({ ...props({ kind: "empty", account: { kind: "signed-in", provider: "github", error: null, pcs: marked, list: "newer" } }), scoped: false, onSignIn: none });
-    expect(newer).toContain("This device cannot read your account&#x27;s list. Update the app.");
-    expect(rowsOf(newer).map(([, text]) => text)).toEqual(["desk Relay Not in your account&#x27;s list yet On", "old-box Relay Not in your account&#x27;s list yet On"]);
-    const damaged = render({ ...props({ kind: "empty", account: { kind: "signed-in", provider: "github", error: null, pcs: marked, list: "damaged" } }), scoped: false, onSignIn: none });
-    expect(damaged).toMatch(/data-list-unread="damaged"[^>]*>This device cannot read your account&#x27;s list\. Sign out and in again on this device, then allow it from another device\.</);
   });
 
   it("lists on My PCs this device's own PCs and then the account's it can open, each once, by way and state, whatever the address", () => {
@@ -297,36 +278,6 @@ describe("the hosted front page", () => {
       } });
     };
     const button = (label: string) => { const found = buttons(label); if (found.length !== 1) throw new Error(`${found.length} buttons say ${label}`); return found[0]!; };
-
-    it("puts up the card of a change that still waits when another change is refused for it, and the card acts on that request alone", async () => {
-      const first = { account: "acct", list: "5c".repeat(32), key: "member", on: { seq: 3, hash: "aa".repeat(32) }, place: { seq: 4, hash: "bb".repeat(32) }, for: "allow:k", at: 1 };
-      const calls: string[] = [];
-      let waits: typeof first | null = first;
-      setPageAccountList({
-        waiting: async () => waits, cancel: async (given: typeof first) => { calls.push(`cancel ${given.place.hash}`); },
-        sync: async () => { calls.push("sync"); throw new Error("nothing is sent in this test"); },
-        subscribe: () => () => {}, view: () => ({ account: null, reached: false, status: { at: "off" }, devices: [], pcs: [] }),
-        // Add PC's relay tab asks every page list whether this device may write it (InvitePc): this one may not
-        writer: () => null,
-      } as unknown as AccountList);
-      const cards = () => all('[data-testid="list-allow-notice"]');
-      const refusedElsewhere = async (): Promise<void> => { await act(async () => { browser.window.dispatchEvent(new browser.window.Event(LIST_WRITE_WAITING_EVENT)); await Promise.resolve(); await Promise.resolve(); }); };
-      try {
-        await mount({ ...props({ kind: "empty", account: { kind: "signed-in", provider: "google", error: null, pcs: [] } }), scoped: false, onSignIn: () => {} });
-        expect(cards()).toHaveLength(0);
-        // a Remove on this screen was refused because an earlier change still waits
-        await refusedElsewhere();
-        expect(cards().map(textOf).join("")).toContain("An earlier change is still waiting");
-        // Cancel lets go of the request the card was put up for
-        await act(async () => { button("Cancel").click(); await Promise.resolve(); await Promise.resolve(); });
-        expect([calls, cards().length]).toEqual([[`cancel ${first.place.hash}`], 0]);
-        // put up again; another change took the place meanwhile: Try again on this card sends nothing of it
-        await refusedElsewhere();
-        waits = { ...first, place: { seq: 4, hash: "cc".repeat(32) }, for: "remove-pc:x" };
-        await act(async () => { button("Try again").click(); await Promise.resolve(); await Promise.resolve(); await Promise.resolve(); });
-        expect([calls, cards().length]).toEqual([[`cancel ${first.place.hash}`], 0]);
-      } finally { setPageAccountList(null); }
-    });
 
     describe("a pairing's step frame", () => {
       const offer = { v: 1 as const, server_id: EXPECTED, server_public_key: "k", relay: "wss://relay.example", name: "Desk" };
@@ -636,22 +587,19 @@ describe("the hosted front page", () => {
       expect(view()).toBe("my-pcs");
     });
 
-    it("tells of the account's news on My PCs (a new PC with its one-tap removal, a join request, a PC to confirm), and not on Add PC's tabs", async () => {
+    it("tells of the account's news on My PCs (a join request, a PC to confirm), and not on Add PC's tabs", async () => {
       // These components can mount without any current notice to draw. Mark their real output for this test.
-      const { NewPcNotices } = NewPcNoticesModule;
       const { AccountJoinRequests } = AccountJoinRequestsModule;
       const { UnconfirmedPcNotices } = UnconfirmedPcNoticesModule;
-      await mock.module("./NewPcNotices.tsx", () => ({ NewPcNotices: () => <><span data-notice-probe="new-pc" /><NewPcNotices /></> }));
       await mock.module("./AccountJoinRequests.tsx", () => ({ AccountJoinRequests: () => <><span data-notice-probe="join-requests" /><AccountJoinRequests /></> }));
       await mock.module("./UnconfirmedPcNotices.tsx", () => ({ UnconfirmedPcNotices: (props: Parameters<typeof UnconfirmedPcNotices>[0]) => <><span data-notice-probe="unconfirmed-pc" /><UnconfirmedPcNotices {...props} /></> }));
       try {
         await mount(signedIn(four()));
-        const notices = () => ["new-pc", "join-requests", "unconfirmed-pc"].map((name) => all(`[data-notice-probe="${name}"]`).filter(shown).length);
-        expect(notices()).toEqual([1, 1, 1]);
+        const notices = () => ["join-requests", "unconfirmed-pc"].map((name) => all(`[data-notice-probe="${name}"]`).filter(shown).length);
+        expect(notices()).toEqual([1, 1]);
         await openAdd();
-        expect(notices()).toEqual([0, 0, 0]);
+        expect(notices()).toEqual([0, 0]);
       } finally {
-        await mock.module("./NewPcNotices.tsx", () => ({ NewPcNotices }));
         await mock.module("./AccountJoinRequests.tsx", () => ({ AccountJoinRequests }));
         await mock.module("./UnconfirmedPcNotices.tsx", () => ({ UnconfirmedPcNotices }));
       }
@@ -902,7 +850,7 @@ describe("the hosted front page", () => {
         const alerts = () => all('[role="alert"]').map(textOf);
         expect(alerts().join(" ")).toContain("Another app on this phone took the address the SSH PC opens on (127.0.0.1:41234)");
         await act(async () => { element<HTMLButtonElement>('button[class="relay-add-saved-pc"]').click(); });
-        expect(alerts()).toContain("desk.tail1e211e.ts.net was not found. Check the name, or open the address Ovis shows under Settings → Devices and PCs → Add a connection on the PC. This is a Tailscale address, and Tailscale may be off on this phone: turn it on in the Tailscale app.");
+        expect(alerts()).toContain("desk.tail1e211e.ts.net was not found. Check the name, or open the address Ovis shows under Settings → PCs & devices on the PC. This is a Tailscale address, and Tailscale may be off on this phone: turn it on in the Tailscale app.");
         expect(alerts()).not.toContain("unknown-host");
       } finally {
         if (capacitor) Object.defineProperty(globalThis, "Capacitor", capacitor);
@@ -2290,7 +2238,7 @@ describe("pairing with a typed code", () => {
     const html = render(props({ kind: "code-entry", failure: "no-pc" }));
     expect(html).toMatch(/<input[^>]*name="code"/);
     expect(html).not.toMatch(/<input[^>]*name="code"[^>]*value=/);
-    expect(html).toContain("Settings → Devices and PCs → Add a connection → Ovis relay");
+    expect(html).toContain("Settings → PCs &amp; devices");
     expect(html).not.toContain("older Ovis");
     expect(html).toContain("No PC shows this code");
   });

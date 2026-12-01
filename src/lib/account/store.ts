@@ -8,7 +8,6 @@
 import { exportAccountKey } from "../../../shared/account-records.ts";
 import type { UnsentBlocks } from "./unsentBlocks.ts";
 import type { AddRecord, RemoveRecord } from "../../../shared/account-records.ts";
-import type { MemberEncryptionKey } from "../../../shared/account-list-seal.ts";
 import type { RelayOffer } from "../../../shared/relay-offer.ts";
 
 export interface AccountKey {
@@ -19,7 +18,6 @@ export interface AccountKey {
 
 export const ACCOUNT_PROVIDERS = ["github", "google", "apple"] as const;
 export type AccountProvider = (typeof ACCOUNT_PROVIDERS)[number];
-export type EmailHintProvider = Exclude<AccountProvider, "apple">;
 
 export interface AccountSession {
   readonly service: string;
@@ -41,7 +39,6 @@ export interface AccountSession {
 export interface LinkSignIn {
   readonly account: string;
   readonly sign_in_id: string;
-  readonly fromHint?: true;
 }
 
 export interface ResumeAdd {
@@ -61,10 +58,6 @@ export interface PendingSignIn {
   readonly link?: LinkSignIn;
   /** The Add which asked for a new sign-in; only a return for this account may continue it. */
   readonly resume_add?: ResumeAdd;
-  readonly create?: "ask";
-  /** Add this method only after this connect sign-in succeeds. */
-  readonly then_add?: EmailHintProvider;
-  readonly connect_epoch?: string;
   /** the marked pairing this sign-in was started for (relay/shell.tsx): it goes with the sign-in, whatever its end */
   readonly pairing?: PendingPairing;
   /**
@@ -84,16 +77,8 @@ export interface PendingPairing {
 
 interface Records {
   key: AccountKey;
-  /**
-   * The key this device opens its lists' epoch keys with (account/listKeys.ts): made on first need and kept as the
-   * CryptoKey it is, which cannot be exported. Beside `key`, so that it is forgotten with it: a device with a new
-   * account key is a new member, which names a key of its own.
-   */
-  enc_key: MemberEncryptionKey;
   session: AccountSession;
   generation: string;
-  /** An empty sign-in slot reserved by Connect. Every actual change to `session` drops it. */
-  connect_epoch: string;
   /** by `state`, so a return consumes only its own sign-in and two tabs can each have one */
   pending: Readonly<Record<string, PendingSignIn>>;
   /** by record id: an `add` this device signed that some PCs' mailboxes have not taken yet (account/join.ts) */
@@ -121,11 +106,18 @@ interface Records {
   signin_key: SignInKey;
   /** by the ids of the records: Not me's signed blocks the account service has not confirmed (account/unsentBlocks.ts) */
   unsent_blocks: Readonly<Record<string, UnsentBlocks>>;
-  /**
-   * By account: every key a Not me of this device signed a block against, whatever the service answered, which the
-   * account's move never carries into its list (R-F; listMigrate.ts ownRemovals). It outlives a sign-out, as `leaving` does.
-   */
-  own_blocks: Readonly<Record<string, readonly string[]>>;
+  /** what this phone put as the doorbell of its sign-in (account/doorbell.ts), which its sign-out takes away (service.ts) */
+  doorbell: Doorbell;
+}
+
+/** A sign-in's doorbell subscription as this device put it (PUT /v1/push), recorded before the PUT goes. */
+export interface Doorbell {
+  readonly sign_in_id: string;
+  readonly endpoint: string;
+  readonly p256dh: string;
+  readonly auth: string;
+  /** the service answered the PUT: unconfirmed, it may have landed (a sign-out removes it) and the next sync puts it again */
+  readonly confirmed: boolean;
 }
 
 export interface SignInKey {
@@ -161,7 +153,7 @@ export interface AccountStore {
   update<N extends Exclude<Name, "key">>(name: N, change: (current: Records[N] | undefined) => Records[N] | undefined): Promise<void>;
   updateMany<N extends Exclude<Name, "key">>(names: readonly N[], change: (current: Many<N>) => Many<N>): Promise<void>;
   /**
-   * Forgets the key, the sign-in and every record but `leaving` and `own_blocks`, in one transaction: a new key is made
+   * Forgets the key, the sign-in and every record but `leaving`, in one transaction: a new key is made
    * on next use, which no PC knows. A sign-in `keep` accepts stays with its generation. With `only`,
    * nothing is cleared unless it accepts the sign-in and the key stored then (read in the same transaction); the records
    * `spare` names stay as `leaving` does, and so do the unsent blocks `unsent` accepts (another sign-in's, S32-1).
@@ -191,28 +183,21 @@ export function memoryAccountStore(): AccountStore {
       return making;
     },
     async get(name) { return records.get(name) as never; },
-    async set(name, value) {
-      if (name === "session") records.delete("connect_epoch");
-      if (value === undefined) records.delete(name); else records.set(name, value);
-    },
+    async set(name, value) { if (value === undefined) records.delete(name); else records.set(name, value); },
     async update(name, change) {
-      const current = records.get(name);
-      const next = change(current as never);
-      if (name === "session" && next !== current) records.delete("connect_epoch");
+      const next = change(records.get(name) as never);
       if (next === undefined) records.delete(name); else records.set(name, next);
     },
     async updateMany(names, change) {
       const next = change(Object.fromEntries(names.map((name) => [name, records.get(name)])) as never) as Record<string, Records[Name] | undefined>;
-      const sessionChanged = names.some((name) => name === "session" && next.session !== records.get(name));
       for (const name of names) {
         if (next[name] === undefined) records.delete(name); else records.set(name, next[name]);
       }
-      if (sessionChanged) records.delete("connect_epoch");
     },
     async clear(keep, options) {
       const session = records.get("session") as AccountSession | undefined;
       if (options?.only !== undefined && !options.only(session, records.get("key") as AccountKey | undefined)) return;
-      const kept = (["leaving", "own_blocks", ...options?.spare ?? []] as const).map((name) => [name, records.get(name)] as const);
+      const kept = (["leaving", ...options?.spare ?? []] as const).map((name) => [name, records.get(name)] as const);
       const generation = records.get("generation");
       const unsent = keptUnsent(records.get("unsent_blocks") as Records["unsent_blocks"] | undefined, options?.unsent);
       records.clear();
@@ -295,7 +280,6 @@ export const indexedAccountStore: AccountStore = {
   },
   set(name, value) {
     const written = transact("readwrite", (store) => {
-      if (name === "session") store.delete("connect_epoch");
       if (value === undefined) store.delete(name);
       else store.put(value, name);
       return () => undefined;
@@ -303,17 +287,20 @@ export const indexedAccountStore: AccountStore = {
     return name === "session" ? sessionWritten(written) : written;
   },
   update(name, change) {
+    let changed = false;
     const written = transact("readwrite", (store) => {
       const request = store.get(name);
       request.onsuccess = () => {
         const next = change(request.result as never);
-        if (name === "session" && next !== request.result) store.delete("connect_epoch");
+        // a change that keeps what it was given writes nothing: every read of the sign-in goes through here (service.ts, session)
+        if (next === request.result) return;
+        changed = true;
         if (next === undefined) store.delete(name);
         else store.put(next, name);
       };
       return () => undefined;
     });
-    return name === "session" ? sessionWritten(written) : written;
+    return name === "session" ? written.finally(() => { if (changed) globalThis.window?.dispatchEvent?.(new Event(ACCOUNT_SESSION_EVENT)); }) : written;
   },
   updateMany(names, change) {
     let sessionChanged = false;
@@ -332,7 +319,6 @@ export const indexedAccountStore: AccountStore = {
             if (next[each] === undefined) store.delete(each);
             else store.put(next[each], each);
           }
-          if (sessionChanged) store.delete("connect_epoch");
         };
       }
       return () => undefined;
@@ -343,7 +329,7 @@ export const indexedAccountStore: AccountStore = {
   },
   clear(keep, options) {
     return sessionWritten(transact("readwrite", (store) => {
-      const kept = (["leaving", "own_blocks", ...options?.spare ?? []] as const).map((name) => [name, store.get(name)] as const);
+      const kept = (["leaving", ...options?.spare ?? []] as const).map((name) => [name, store.get(name)] as const);
       const unsent: IDBRequest<Records["unsent_blocks"] | undefined> = store.get("unsent_blocks");
       const key: IDBRequest<AccountKey | undefined> = store.get("key");
       const generation: IDBRequest<string | undefined> = store.get("generation");

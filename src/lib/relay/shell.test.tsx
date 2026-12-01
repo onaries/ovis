@@ -1,13 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, jest } from "bun:test";
-import { createElement, type ReactElement } from "react";
-import { renderToStaticMarkup } from "react-dom/server";
+import type { ReactElement } from "react";
 
 import { exportPublicKey, generateKeyPair } from "../../../shared/relay-e2ee.ts";
 import { encodeOffer } from "../../../shared/relay-offer.ts";
 import { deriveServerId } from "../../../shared/relay-server-proof.ts";
-import { NewPcRowTag } from "../../components/NewPcRowTag.tsx";
 import { RelayShell, type RelayShellProps } from "../../components/RelayShell.tsx";
-import { SettingsProvider } from "../settings.ts";
 import { beginSignIn } from "../account/signin.ts";
 import { memoryAccountStore, newKey, type AccountStore } from "../account/store.ts";
 import { nativeTransport, setTransport } from "../transport.ts";
@@ -268,7 +265,7 @@ describe("the hosted shell's front page", () => {
     } finally { setPcNewness(null); }
   });
 
-  it("#29: a PC added before this device joined opens held but with no New PC row in the sidebar, as read and as kept for the next load", async () => {
+  it("#29: a PC added before this device joined opens held, as read and as kept for the next load (an older build's kept mark included)", async () => {
     const { server_id, server_public_key } = keyFor();
     const key = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, false, ["sign", "verify"]);
     const saved: RelayDevice = { server_id, server_public_key, relay: AP, device_id: "paired", private_key: key.privateKey, public_spki: "fixture", label: "Phone" };
@@ -276,7 +273,6 @@ describe("the hosted shell's front page", () => {
       override get server() { return { version: "1.0.0", relayProtocol: RELAY_PROTOCOL }; }
     }
     let apps = 0;
-    const row = () => renderToStaticMarkup(createElement(SettingsProvider, { children: createElement(NewPcRowTag, { serverId: server_id }) }));
     const app = { open: async (offer: Parameters<NonNullable<RelayShellMount["open"]>>[0]) => new Admitted(offer), renderApp: () => { apps++; return { render() {}, unmount() {} }; }, pendingPush: { get: async () => undefined, clear: async () => {} } };
     setPcNewness(null);
     localStorage.removeItem(`ovis-new-pc:${server_id}`);
@@ -291,13 +287,15 @@ describe("the hosted shell's front page", () => {
       await until(() => apps === 1, "the app");
       // the account's PCs were read once the window is kept here
       for (let round = 0; round < 50 && localStorage.getItem(`ovis-new-pc:${server_id}`) === null; round++) await settleSigned();
-      expect(localStorage.getItem(`ovis-new-pc:${server_id}`)).not.toBeNull();
-      expect([pcHeld(), row()]).toEqual([true, ""]);
-      // the next load opens it from the window kept in this browser, before any read
+      const kept = localStorage.getItem(`ovis-new-pc:${server_id}`);
+      expect(kept).toMatch(/^\d+$/);
+      expect(pcHeld()).toBe(true);
+      // the next load opens it from the window kept in this browser, before any read, also as an older build kept it
+      localStorage.setItem(`ovis-new-pc:${server_id}`, `${kept}:before-you`);
       setPcNewness(null);
       await mountRelayShell(mountFor({ entryUrl: `https://app.ovis.sh/s/${server_id}/`, store: deviceStore([saved]), shellVersion: "1.0.0", ...app }));
       await until(() => apps === 2, "the app again");
-      expect([pcHeld(), row()]).toEqual([true, ""]);
+      expect(pcHeld()).toBe(true);
     } finally { setPcNewness(null); }
   });
 
@@ -1097,6 +1095,33 @@ describe("the hosted shell's front page", () => {
       expect(rendered.length).toBeGreaterThan(0);
     });
 
+    it("opens the PC where a join waits, never the one opened last, when a tapped ring of the account started the app", async () => {
+      const [a, b, c] = ["a".repeat(32), "b".repeat(32), "c".repeat(32)];
+      launch();
+      localStorage.setItem("ovis-last-pc", b);
+      const went: string[] = [];
+      let ring = true;
+      // the phone app, its ring tapped (src/lib/account/doorbell.ts); its notifications are off, so it puts no doorbell
+      Object.defineProperty(globalThis, "Capacitor", { configurable: true, value: {
+        isNativePlatform: () => true, getPlatform: () => "android",
+        PluginHeaders: [{ name: "OvisPush", methods: ["checkPermissions", "subscribeAccount", "unsubscribeAccount", "takeRing"].map((name) => ({ name })) }],
+        nativePromise: async (_plugin: string, method: string, options?: Record<string, unknown>) => {
+          if (method === "checkPermissions") return { notifications: "denied" };
+          if (method === "takeRing") { const taken = ring; if (options?.keep !== true) ring = false; return { ring: taken }; }
+          return {};
+        },
+      } });
+      const joins: NonNullable<RelayShellMount["accountFetch"]> = async (input) => new URL(String(input)).pathname === "/v1/admissions"
+        ? Response.json({ admissions: [{ key: "tablet-key", label: "Tablet", server_id: c, at: new Date().toISOString() }] })
+        : directoryOf([])(input);
+      try {
+        await mountRelayShell(mountFor({ ...await registeredSignIn(), accountFetch: joins, store: deviceStore(await pcs(a, b, c)), navigate: (path) => { went.push(path); }, checkPc: answering() }));
+        await until(() => went.length > 0 && !ring, "the ring's answer");
+        await drain();
+      } finally { Reflect.deleteProperty(globalThis, "Capacitor"); }
+      expect(went).toEqual([`/s/${c}/`]);
+    });
+
     it("opens only a finished pairing, never a row still waiting for one", async () => {
       launch();
       const went: string[] = [];
@@ -1584,6 +1609,31 @@ describe("the hosted shell's front page", () => {
       expect(went).toEqual([expect.stringMatching(new RegExp(`^/s/${listed.server_id}/#offer=`))]);
     });
 
+    it("starts no join for an account PC when the page moved to another fragment during the launch's check of it", async () => {
+      launch();
+      const went: string[] = [];
+      const pair = generateKeyPair();
+      const listed = { server_id: deriveServerId(pair.publicKey), label: "Desk", added_at: new Date(Date.now() - 864e5).toISOString(), last_seen_at: new Date(Date.now() - 60_000).toISOString(), public_key: Buffer.from(pair.publicKey).toString("hex"), relay: AP };
+      const accountStore = memoryAccountStore();
+      await accountStore.set("session", { service: SERVICE, account: "acct-test", provider: "github", access_token: "access", refresh_token: "refresh", expires_at: Date.now() + 3_600_000 });
+      const checking = Promise.withResolvers<void>(), answer = Promise.withResolvers<void>();
+      let navigated = false;
+      // the mount waits on the launch, and so on the check this test holds
+      const mounted = mountRelayShell(mountFor({
+        store: deviceStore([]), navigate: (path) => { went.push(path); }, navigatedSinceEntry: () => navigated, accountStore, accountService: SERVICE, accountProviders: ["github"],
+        checkPc: async () => { checking.resolve(); await answer.promise; return { kind: "answered", route: "relay", relay: AP, rttMs: 20 }; },
+        accountFetch: async (input) => new URL(String(input)).pathname === "/v1/pcs" ? Response.json({ pcs: [listed] }) : new Response(null, { status: 404 }),
+      }));
+      await checking.promise;
+      // a fragment or Back while the check runs, which leaves the screen as it was
+      navigated = true;
+      answer.resolve();
+      await mounted;
+      await until(() => went.length > 0 || last().state.kind !== "connecting", "the check's end");
+      expect(went).toEqual([]);
+      expect(last().state).toMatchObject({ kind: "empty" });
+    });
+
     it("goes on to the join card of an account PC this device is not in yet when every saved PC is off", async () => {
       launch();
       const went: string[] = [];
@@ -1805,7 +1855,7 @@ describe("the hosted shell's front page", () => {
       expect([asked, went.includes(bare)]).toEqual([[], false]);
     });
 
-    it("C3: a launch never opens an account-only PC added before this device joined while that notice is open here, and does once it is closed", async () => {
+    it("C3: a launch never opens an account-only PC added before this device joined unless an older build's notice for it was closed here, and does once it is", async () => {
       const admitted_at = new Date(Date.now() - 3 * 864e5).toISOString();
       const row = accountRow({ admitted_at, admitted_before_you: true });
       const open = await accountOnlyLaunch(row);

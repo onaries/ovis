@@ -12,7 +12,7 @@ const SOURCE = join(ROOT, "server/pending-input.ts");
 export const RULES = ["QueueWaitsForTurnEvidence", "NoAutomaticEnterIntoQueuedTurn"] as const;
 export type Rule = (typeof RULES)[number];
 
-type St = "working" | "idle" | "done" | "blocked";
+type St = "working" | "idle" | "done" | "blocked" | "unknown";
 type Fault = { code: string; message: string };
 type Reply = { ok: boolean; code?: string; message?: string };
 type Resend = { id: string; paneId: string; fingerprint: string; reply: Promise<Reply>; settledAt: number | null; uncertain: boolean };
@@ -235,6 +235,11 @@ interface World {
    * taken as, null for a turn the queue did not start; `over`, that the agent has ended that turn
    */
   told: null | { by: string | null; over: boolean };
+  /**
+   * A queued send refused for a dialog Claude's PID record names (pending.ts waitForClaudeDialog): the pane's id, the
+   * mark the refusal read, and the status the queue had before it read the pane blocked. Its record is read again later
+   */
+  dialog: null | { id: string; lane: string; mark: number; before: St };
 }
 const NAMES = ["X", "Y", "Z", "W"];
 const IDENTITY = { agent: "agent", terminalId: "t", session: null };
@@ -282,6 +287,10 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
       const count = inst.events.get(task.lane) ?? 0;
       task.mark = task.mark !== count ? -1 : count === 0 ? 0 : 1;
       task.enterMark = task.enterMark !== count ? -1 : count === 0 ? 0 : 1;
+    }
+    if (w.dialog) {
+      const count = inst.events.get(w.dialog.lane) ?? 0;
+      w.dialog.mark = w.dialog.mark !== count ? -1 : count === 0 ? 0 : 1;
     }
     for (const pane of [...inst.events.keys()].sort()) if ((inst.events.get(pane) ?? 0) > 0) events.push([pane, 1]);
     // readings and commits keep their order, not their numbers
@@ -378,6 +387,8 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
 
   // ---- steps ------------------------------------------------------------------------------------------------
   const STATUSES: St[] = ["working", config.rest, "blocked"];
+  /** a free status event can also be herdr reading no agent in the pane (it left): `unknown` (#4144) */
+  const EVENTS: St[] = [...STATUSES, "unknown"];
   const statusOf = (w: World): St => (w.blocked ? "blocked" : w.turn !== null ? "working" : config.rest);
   const item = (inst: Inst, id: string): Rec => inst.records.get(id) ?? { owner: "", paneId: "", lease: null, identity: IDENTITY, inFlight: false, message: { id, request_id: 0, text: id, state: "gone", created_at: "" } };
   const end = (w: World, task: Task): void => { w.tasks = w.tasks.filter((other) => other !== task); };
@@ -431,7 +442,7 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
       if (tracked && w.base !== null && w.base.p === pane) w.base.stale = true;
       for (const task of w.tasks) if (task.lane === pane) { task.fresh = false; if (task.reading && tracked) { task.over = status; task.overAt = at; } }
     };
-    if (config.free) for (const status of STATUSES) out.push([`status event applied: ${status}`, (w, inst) => applied(w, inst, status, 0, w.pane)]);
+    if (config.free) for (const status of EVENTS) out.push([`status event applied: ${status}`, (w, inst) => applied(w, inst, status, 0, w.pane)]);
     // ---- the agent and herdr (described, not Ovis code) ----
     else {
       // nothing more is read of a pane that has ended: only the events already sent still arrive
@@ -460,6 +471,14 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
         if (resting(base.s) && !base.stale) inst.baseline(base.p, base.s, -1);
       }]);
     }
+
+    // ---- pending.ts waitForClaudeDialog: the dialog has closed. Unless the queue was told a status since the refusal, or its
+    // message is no longer queued, the pane is read as it was before the refusal, then drainPending ----
+    if (w0.dialog !== null) out.push(["the dialog has closed: read as before the refusal (observe at its mark)", (w, inst) => {
+      const { id, lane, mark, before } = w.dialog!;
+      w.dialog = null;
+      if (inst.records.get(id)?.message.state === "queued" && inst.mark(lane) === mark && inst.current(lane) === "blocked") inst.observe(lane, before, mark);
+    }]);
 
     // ---- Codex's own server tells the awaited turn's end, or can no longer: pending.ts behindCodexTurn, then drainPending ----
     if (w0.told !== null && live) {
@@ -638,6 +657,13 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
           add("pasted", (_w, _inst, task) => { task.pc = "pasted"; });
           add("refused before the paste: held", (w, inst, task) => { inst.settle(item(inst, task.id), F("target_changed"), false, false); end(w, task); });
           add("a prompt is on the screen: put off (observe blocked)", putOff("agent_blocked", "blocked"));
+          // composer.ts refuseClaudeDialog: Claude's record names a dialog (ClaudeDialogRefusal), and its record is read again later
+          if (config.agent === "claude") add("Claude's record names a dialog: put off (observe blocked), its record read again later", (w, inst, task) => {
+            const before = inst.current(task.lane);
+            putOff("agent_blocked", "blocked")(w, inst, task);
+            // a refusal while the wait runs is the one it answers from then on
+            if (before !== undefined && inst.current(task.lane) === "blocked") w.dialog = { id: task.id, lane: task.lane, mark: task.mark, before };
+          });
           // dispatchPendingText: Codex's own server is asked before anything is typed (sendCodexTextAsData)
           if (config.served) {
             if (told && serverAtRest(w0)) add(SENT_AS_TURN, sendAsTurn);
@@ -832,7 +858,7 @@ export async function explore(config: Config, limit = 60_000_000): Promise<Resul
   };
 
   // ---- search -----------------------------------------------------------------------------------------------
-  const init: World = { c: { records: [], statuses: [], events: [], gates: [], turns: [] }, told: null, via: 0, turn: "base", aq: [], blocked: false, h: config.rest, q: [], base: null, baselines: 0, seq: 0, pane: "p", gone: false, moved: false, tasks: [], used: 0, others: 0, blocks: 0, waits: [], expiredGate: false };
+  const init: World = { c: { records: [], statuses: [], events: [], gates: [], turns: [] }, told: null, via: 0, turn: "base", aq: [], blocked: false, h: config.rest, q: [], base: null, baselines: 0, seq: 0, pane: "p", gone: false, moved: false, tasks: [], used: 0, others: 0, blocks: 0, waits: [], expiredGate: false, dialog: null };
   const take = async (from: string, step: Step): Promise<World> => {
     const next = JSON.parse(from) as World;
     next.via = taken(next.via, step[0]);

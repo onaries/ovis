@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType } from "react";
-import { createPortal, flushSync } from "react-dom";
+import { createPortal } from "react-dom";
 import { ChevronDown, ChevronRight, Circle, CircleAlert, CircleCheck, CircleDot, CircleSlash, type LucideProps } from "lucide-react";
 
 import { legacyEditText } from "../../shared/edit-output.ts";
@@ -16,6 +16,7 @@ import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { askedQuestions } from "../../shared/askQuestions.ts";
 import { OpenFileContext } from "../lib/filePaths.ts";
 import { foldToolOutput } from "../../shared/markdown.ts";
+import { showFoldedBlock, useFindableTail } from "../lib/textFold.ts";
 import { toolPathLabel } from "../lib/workspacePath.ts";
 import { linkFilePaths } from "./FilePathLink.tsx";
 import { patchText } from "../../shared/patch.ts";
@@ -175,14 +176,16 @@ function ToolInputView({ part }: { part: ToolPartType }) {
     {item.prompt.length > 0 && <pre className="chat-tool-io chat-task-call-prompt">{item.prompt}</pre>}
   </li>)}</ol>;
   const str = (key: string): string | undefined => typeof parsed[key] === "string" ? parsed[key] : undefined;
-  const command = str("command") ?? str("cmd");
-  if (command !== undefined) return <div className="chat-tool-io"><pre>{linkFilePaths(command, open)}</pre>{(str("cwd") ?? str("description")) !== undefined && <p className="chat-tool-io-meta">{str("cwd") ?? str("description")}</p>}</div>;
-  const oldString = str("old_string");
-  const newString = str("new_string");
-  if (oldString !== undefined || newString !== undefined) return <div className="chat-tool-io">{str("file_path") !== undefined && <ToolFile path={str("file_path")!} />}<EditDiff before={oldString ?? ""} after={newString ?? ""} /></div>;
+  const filePath = str("file_path") ?? str("path") ?? str("Path") ?? str("AbsolutePath") ?? str("TargetFile");
+  const command = str("command") ?? str("cmd") ?? str("CommandLine");
+  const commandMeta = str("cwd") ?? str("description") ?? str("toolSummary");
+  if (command !== undefined) return <div className="chat-tool-io"><pre>{linkFilePaths(command, open)}</pre>{commandMeta !== undefined && <p className="chat-tool-io-meta">{commandMeta}</p>}</div>;
+  const oldString = str("old_string") ?? (str("Replacement") !== undefined ? str("Target") : undefined);
+  const newString = str("new_string") ?? (str("Target") !== undefined ? str("Replacement") : undefined);
+  if (oldString !== undefined || newString !== undefined) return <div className="chat-tool-io">{filePath !== undefined && <ToolFile path={filePath} />}<EditDiff before={oldString ?? ""} after={newString ?? ""} /></div>;
   if (Array.isArray(parsed["edits"]) && parsed["edits"].every((item) => item !== null && typeof item === "object")) {
     const edits = parsed["edits"] as Array<Record<string, unknown>>;
-    return <div className="chat-tool-io">{str("file_path") !== undefined && <ToolFile path={str("file_path")!} />}{edits.map((item, index) =>
+    return <div className="chat-tool-io">{filePath !== undefined && <ToolFile path={filePath} />}{edits.map((item, index) =>
       <EditDiff key={index} before={typeof item["old_string"] === "string" ? item["old_string"] : ""} after={typeof item["new_string"] === "string" ? item["new_string"] : ""} />)}</div>;
   }
   const sendUserFile = sendUserFileCall(parsed);
@@ -192,10 +195,15 @@ function ToolInputView({ part }: { part: ToolPartType }) {
   </div>;
   const editScript = str("input");
   if (editScript !== undefined) return <pre className="chat-tool-io chat-diff">{editScript.split("\n").map((line, index) => <span key={index} className={ompEditLineClass(line)}>{line}{"\n"}</span>)}</pre>;
-  const content = str("content");
-  if (content !== undefined) return <div className="chat-tool-io">{(str("file_path") ?? str("path")) !== undefined && <ToolFile path={(str("file_path") ?? str("path"))!} />}<pre>{content}</pre></div>;
-  const path = str("file_path") ?? str("path");
-  if (path !== undefined) return <div className="chat-tool-io"><ToolFile path={path} suffix={str("pattern") !== undefined ? ` — /${str("pattern")}/` : undefined} /></div>;
+  const content = str("content") ?? (filePath !== undefined ? str("Content") : undefined);
+  if (content !== undefined) return <div className="chat-tool-io">{filePath !== undefined && <ToolFile path={filePath} />}<pre>{content}</pre></div>;
+  if (filePath !== undefined) {
+    const startLine = typeof parsed["StartLine"] === "number" ? parsed["StartLine"] : undefined;
+    const endLine = typeof parsed["EndLine"] === "number" ? parsed["EndLine"] : undefined;
+    const lineSuffix = startLine !== undefined ? (endLine !== undefined ? `:${startLine}-${endLine}` : `:${startLine}`) : undefined;
+    const suffix = str("pattern") !== undefined ? ` — /${str("pattern")}/` : lineSuffix;
+    return <div className="chat-tool-io"><ToolFile path={filePath} suffix={suffix} /></div>;
+  }
   for (const [key, toRows] of [["list", phaseRows], ["todos", todoRows], ["plan", planRows], ["tasks", taskRows]] as const) {
     const value = parsed[key];
     if (Array.isArray(value)) {
@@ -334,21 +342,7 @@ function ToolOutputText({ stateKey, output, whole }: { stateKey: string; output:
   const [chosen, setExpanded] = useChatRowToggle(stateKey, false);
   const expanded = chosen === true;
   const folded = fold !== null && !expanded;
-  // where the browser can find hidden text (hidden=until-found), a folded output's tail stays in the
-  // page, drawn as nothing: its find reaches it and unfolds the output; elsewhere only the head is drawn
-  // (rendered without a page, as to static markup, nothing is found)
-  const findable = folded && typeof HTMLElement !== "undefined" && "onbeforematch" in HTMLElement.prototype;
-  const tail = useRef<HTMLSpanElement>(null);
-  useLayoutEffect(() => {
-    const node = tail.current;
-    if (node === null) return;
-    // React writes `hidden` only as true or false
-    node.setAttribute("hidden", "until-found");
-    // unfolded before the browser scrolls to the match, so it lands where the unfolded text puts it
-    const found = () => flushSync(() => setExpanded(true));
-    node.addEventListener("beforematch", found);
-    return () => node.removeEventListener("beforematch", found);
-  }, [folded, setExpanded]);
+  const tail = useFindableTail<HTMLSpanElement>(folded, setExpanded);
   const box = useRef<HTMLPreElement>(null);
   const more = useRef<HTMLButtonElement>(null);
   const folding = useRef(false);
@@ -359,8 +353,7 @@ function ToolOutputText({ stateKey, output, whole }: { stateKey: string; output:
     const view = node?.closest(".chat-view");
     if (folding.current) {
       folding.current = false;
-      const atEnd = view instanceof HTMLElement && view.scrollHeight - view.clientHeight - view.scrollTop <= 1;
-      if (node && view && !atEnd && node.getBoundingClientRect().top < view.getBoundingClientRect().top) node.scrollIntoView({ block: "start" });
+      showFoldedBlock(node);
     }
     if (revealing.current) {
       revealing.current = false;
@@ -370,7 +363,7 @@ function ToolOutputText({ stateKey, output, whole }: { stateKey: string; output:
   }, [expanded]);
   return <>
     {/* the head of a folded output links its paths as the whole text finds them: a path the fold cuts stays text */}
-    <pre ref={box} tabIndex={-1} className={`chat-tool-io chat-tool-result${whole ? " is-whole" : ""}`}>{linkFilePaths(output, openFile, folded ? fold.head.length : output.length)}{folded && findable && <span ref={tail} className="chat-tool-result-tail">{output.slice(fold.head.length)}</span>}</pre>
+    <pre ref={box} tabIndex={-1} className={`chat-tool-io chat-tool-result${whole ? " is-whole" : ""}`}>{linkFilePaths(output, openFile, folded ? fold.head.length : output.length)}{folded && tail.findable && <span ref={tail.ref} className="chat-tool-result-tail">{output.slice(fold.head.length)}</span>}</pre>
     {fold !== null && <button ref={more} type="button" className="markdown-code-more chat-tool-result-more" aria-expanded={expanded}
       onClick={(event) => { folding.current = expanded; revealing.current = !expanded && event.detail === 0; setExpanded(!expanded); }}>
       {expanded ? t("Show less") : fold.lines !== null ? t("Show all {n} lines", { n: fold.lines }) : t("Show all {size} characters", { size: formatTokens(output.length) })}

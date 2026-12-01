@@ -136,7 +136,9 @@ const rowsOf = (control: Locator): Promise<number> => control.evaluate((track) =
 async function everyPage(page: Page, language: Language, where: string): Promise<number> {
   const label = (name: string): string => WORDS[language][name] ?? name;
   let seen = 0;
-  for (const name of PAGES) {
+  // a touch phone lists no Shortcuts page
+  const phone = await page.evaluate(() => matchMedia("(pointer: coarse) and (max-width: 500px), (pointer: coarse) and (max-height: 500px)").matches);
+  for (const name of PAGES.filter((name) => !phone || name !== "Shortcuts")) {
     await openSettingsPage(page, label(name), label("Back to settings"));
     await page.waitForFunction((loading) => ![...document.querySelectorAll(".settings-body [role='status']")].some((node) => loading.includes(node.textContent?.trim() ?? "")), [label("Loading…")]);
     if (name === "Agents") await page.locator(".settings-body:not([hidden]) .agents-item").first().waitFor();
@@ -192,7 +194,8 @@ await withDemoBrowser({ tempPrefix: "herdr-settings-segmented-" }, async ({ brow
     const { page, errors, close } = await settingsIn(browser, url, "en", 430, PHONE);
     try {
       await openSettingsPage(page, "Terminal");
-      const control = page.locator(".settings-body:not([hidden]) .segmented").filter({ has: page.locator(":scope > button:nth-child(3)") }).first();
+      // the herdr window choice, whose long labels are the ones that need rows: Key bar layout's short ones never do
+      const control = page.locator('.settings-body:not([hidden]) .segmented[aria-label="herdr window"]');
       await control.scrollIntoViewIfNeeded();
       assert.equal(await rowsOf(control), 1, "the three-option control is one line at 430px");
       let width = 430;

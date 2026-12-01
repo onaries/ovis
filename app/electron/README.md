@@ -50,7 +50,8 @@ when the Ovis pages have it (Korean, Japanese, Chinese; `src/text.ts`), English 
   default browser. A blank window a page opens for a sign-in sends its address to the default
   browser and closes. Only the microphone (dictation, never the camera), the clipboard,
   notifications and full screen are granted, and only to the server's own pages.
-- **Browser for links** (Settings → Chat → Files, system default unless chosen): a web link the
+- **Browser for links** (Settings → Chat → Files; until one is chosen, the built-in browser while it
+  is on and the system default otherwise): a web link the
   page opens (`kind` link in `src/lib/externalLink.ts`, through the `ovisBrowsers` bridge) opens in
   the browser chosen there; sign-ins, Ovis pages and mailto stay with the default browser.
   `src/browsers.ts` lists the browsers: Linux's `.desktop` files that take https, Windows'
@@ -276,9 +277,10 @@ bun scripts/e2e.ts --update --from-tray       # the same, restarting from the tr
 ```
 
 It covers the first launch (connection screen, then Ovis), a terminal and an agent pane (a
-stand-in `claude`) in the app's core, quit and relaunch (the terminals keep running, the address
-stays), the tray's items, Browser for links on Linux (a browser of the run's own is listed, chosen
-and given a link as one argument), a killed app (the next start ends the server left behind) and, with
+stand-in `claude`) in the app's core, a lone Alt (the menu bar stays hidden and the page keeps the
+keys), quit and relaunch (the terminals keep running, the address stays), the tray's items,
+Browser for links on Linux (a browser of the run's own is listed, chosen and given a link as one
+argument), a killed app (the next start ends the server left behind) and, with
 `--update`, the app's updates: an AppImage in a folder that cannot be written keeps them off; a
 downloaded update's one notification and that notification's click, its line in the window and
 on the connection screen, a later check that leaves the held version alone, the downloaded file

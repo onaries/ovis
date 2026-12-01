@@ -1,6 +1,6 @@
 /**
- * GET /api/pane/omo-tasks: an OmO pane's background tasks and workflows, or a Claude Code or
- * OpenCode pane's subagents, read through the trackers the server core owns. The dispatcher in index.ts runs the
+ * GET /api/pane/omo-tasks: an OmO pane's background tasks and workflows, or a Claude Code,
+ * OpenCode, pi (`pi-subagents`) or agy pane's background tasks and subagents, read through the trackers the server core owns. The dispatcher in index.ts runs the
  * access gate first.
  */
 import { type ClaudeSubagentStatus, within } from "./claude-subagents.ts";
@@ -13,26 +13,33 @@ import type { CodexBackgroundTasks } from "./codex-background.ts";
 import type { SessionPlans } from "./session-plan.ts";
 import type { OmoTask } from "../shared/protocol.ts";
 import type { OpencodeSubagentStatus } from "./opencode-subagents.ts";
+import type { AgentTaskStatus } from "./agent-tasks.ts";
 
 export type TaskTrackers = {
   omo: Pick<OmoStatus, "sessionOf"> & Partial<Pick<OmoStatus, "jobsOf">>;
   claudeAgents: Pick<ClaudeSubagentStatus, "sessionOf" | "ensure">;
   opencodeAgents: Pick<OpencodeSubagentStatus, "sessionOf" | "ensure" | "tasksOf" | "beginRead">;
-  codexTasks?: Pick<CodexBackgroundTasks, "poll" | "tasksWithUsage">; plans?: Pick<SessionPlans, "ensure" | "codexPathOf"> };
+  taskAgents?: Pick<AgentTaskStatus, "track"> & Partial<Pick<AgentTaskStatus, "tasksOf" | "piTasksOf">>;
+  codexTasks?: Pick<CodexBackgroundTasks, "poll" | "tasksWithUsage">;
+  plans?: Pick<SessionPlans, "ensure" | "codexPathOf">;
+};
 
-/** The answer for the background tasks route, or null when the path is not it. */
-export async function handleTasksRequest(request: Request, url: URL, pathname: string, { omo, claudeAgents, opencodeAgents, codexTasks, plans }: TaskTrackers): Promise<Response | null> {
+export async function handleTasksRequest(request: Request, url: URL, pathname: string, { omo, claudeAgents, opencodeAgents, taskAgents, codexTasks, plans }: TaskTrackers): Promise<Response | null> {
   if (pathname === "/api/pane/omo-tasks") {
     setRequestRoute(pathname);
     if (request.method !== "GET") return badRequest("method_not_allowed", "use GET");
     const paneId = url.searchParams.get("pane_id");
     if (!paneId) return badRequest("missing_pane_id", "pane_id query parameter is required");
     const server_time = new Date().toISOString();
+    // Its transcript is found here if the background lookup has not got to it yet
+    // (for a second at most: a slow herdr answers with what is known, and the next ask has the rest)
+    const readTasks = () => taskAgents?.tasksOf?.(paneId) ?? taskAgents?.piTasksOf?.(paneId) ?? null;
+    let listed = readTasks();
     if (omo.sessionOf(paneId) === null) {
       let codex = false;
       let checked = false;
       let found: OmoTask[] = [];
-      const discover = claudeAgents.sessionOf(paneId) === null && opencodeAgents.sessionOf(paneId) === null;
+      const discover = claudeAgents.sessionOf(paneId) === null && opencodeAgents.sessionOf(paneId) === null && listed === null;
       if ((codexTasks && plans) || discover) await within(1000, (async () => {
         const begun = discover ? opencodeAgents.beginRead() : null;
         const pane = await paneGet(paneId);
@@ -48,10 +55,12 @@ export async function handleTasksRequest(request: Request, url: URL, pathname: s
         } else if (begun !== null) {
           opencodeAgents.ensure(pane, begun);
           await claudeAgents.ensure(pane);
+          if (pane.agent === "pi" || pane.agent === "agy") await taskAgents?.track(pane);
         }
       })());
       if (codex) return jsonResponse({ tasks: found, runs: [], server_time });
       if (codexTasks && plans && !checked) return jsonResponse({ tasks: [], runs: [], server_time });
+      listed = readTasks();
     }
     for (let tries = 0; tries < 3; tries++) {
       const session = omo.sessionOf(paneId);
@@ -60,6 +69,8 @@ export async function handleTasksRequest(request: Request, url: URL, pathname: s
         const running = tasks.filter((task) => task.status === "running");
         return jsonResponse({ tasks: [...running, ...tasks.filter((task) => task.status !== "running")], runs: omoRuns(session.cwd, session.sessionId), server_time });
       }
+      // a pane that runs Claude Code or OpenCode now answers for that, whatever pi or agy ran in it before
+      if (listed !== null && claudeAgents.sessionOf(paneId)?.live !== true && opencodeAgents.sessionOf(paneId)?.live !== true) return jsonResponse({ tasks: listed, runs: [], server_time });
       // an OpenCode pane's subagents are its child sessions; of a pane that ran both, the one it runs now
       const opencode = opencodeAgents.sessionOf(paneId);
       if (opencode === null || (!opencode.live && claudeAgents.sessionOf(paneId)?.live === true)) {

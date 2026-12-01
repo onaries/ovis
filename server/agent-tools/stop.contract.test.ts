@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { HARNESS_CONTRACT, HARNESS_TOOL_OFF, isRecord, type HarnessToolSetting } from "../../shared/harness-tool.ts";
+import { LEGACY_CONTRACT, HARNESS_TOOL_OFF, isRecord, type HarnessToolSetting } from "../../shared/harness-tool.ts";
 import { AcpChildren, type AcpHc } from "../acp/children.ts";
 import { FAKE_AGENT, KEEPER_BUILD, keeperBuilt, until } from "../acp/keeper.fake.ts";
 import { HcConnection } from "../herdr-core/connection.ts";
@@ -84,12 +84,12 @@ describe.skipIf(!keeperBuilt)("stopping delegated work", () => {
     { name: "the child's harness is removed", policy: { harnesses: [] }, depth: 0 },
   ] as const;
   it.each([...reductions])("a parent can discover and stop its child at an approval after $name", async ({ policy, depth }) => {
-    let setting: HarnessToolSetting = { level: "start", depth: 2, harnesses: ["agy"] };
-    const adapter = join(dir, "agy");
+    let setting: HarnessToolSetting = { level: "start", depth: 2, harnesses: ["qwen"] };
+    const adapter = join(dir, "qwen");
     const replay = join(import.meta.dir, "replay-agent.fake.ts");
-    const fixture = join(import.meta.dir, "fixtures", "agy-1.5.16-ask-write.jsonl");
-    writeFileSync(adapter, `#!/bin/sh\n[ "$1" = --version ] && exec echo 1.5.16\nexec "${process.execPath}" "${replay}" "${fixture}" "${join(dir, "replay.jsonl")}"\n`, { mode: 0o700 });
-    const hub = new AgentToolHub({ dir: join(dir, "tools"), acp, setting: () => setting, resolve: kind => kind === "agy" ? { argv: [adapter] } : null });
+    const fixture = join(import.meta.dir, "fixtures", "qwen-0.28.7-ask-write.jsonl");
+    writeFileSync(adapter, `#!/bin/sh\n[ "$1" = --version ] && exec echo 0.28.7\nexec "${process.execPath}" "${replay}" "${fixture}" "${join(dir, "replay.jsonl")}"\n`, { mode: 0o700 });
+    const hub = new AgentToolHub({ dir: join(dir, "tools"), acp, setting: () => setting, resolve: kind => kind === "qwen" ? { argv: [adapter] } : null });
     try {
       hub.listen();
       const root = hub.runs.reserve();
@@ -97,8 +97,8 @@ describe.skipIf(!keeperBuilt)("stopping delegated work", () => {
       const parent = depth === 0 ? root : hub.runs.reserve(depth);
       if (depth > 0) parent.bind({ self: "parent", harness: "fixture", depth, root: root.id, started_by: root.id });
       const token = readFileSync(parent.tokenFile, "utf8");
-      const call = (verb: string, args: object = {}) => lineCall(hub.address, { id: 1, contract: HARNESS_CONTRACT, token, verb, args }, 5000);
-      const started = await call("start", { harness: "agy", cwd: dir, task: "do the recorded action" });
+      const call = (verb: string, args: object = {}) => lineCall(hub.address, { id: 1, contract: LEGACY_CONTRACT, token, verb, args }, 5000);
+      const started = await call("start", { harness: "qwen", cwd: dir, task: "do the recorded action" });
       if (!isRecord(started) || !isRecord(started.session) || typeof started.session.address !== "string") throw new Error(JSON.stringify(started));
       const session = started.session.address;
       const child = acp.forPane(session);

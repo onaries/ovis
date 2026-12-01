@@ -6,6 +6,7 @@ import type { ClientConnectionLog } from "./client-connection-log.ts";
 import type { RequestLog } from "./request-log.ts";
 import { handlePaneRequest } from "./pane-routes.ts";
 import { CODEX_RESTART_PATH, handleCodexRestartRequest } from "./codex-restart.ts";
+import { alwaysAllowed, fapDevice, fapRunning, personHeldReceipt, revokeAlways } from "./agent-tools/launch.ts";
 import { handleIntegrationsRequest } from "./integrations-routes.ts";
 import type { OrderSequence } from "./order-sequence.ts";
 import type { HealthAuth, ObservedIngress, SecuritySummary, SessionSnapshot } from "../shared/protocol.ts";
@@ -27,6 +28,12 @@ import { handlePlanRequest } from "./plan-routes.ts";
 import { handleArtifactsRequest } from "./claude-artifacts.ts";
 import { handleBtwRequest } from "./omp-btw.ts";
 import { CODEX_MANUAL_PATH, handleCodexManualRequest } from "./codex-manual.ts";
+import { AGENT_MODELS_PATH } from "../shared/agent-models.ts";
+import { AGENT_MODEL_PROBE_MS } from "./agent-model-probe.ts";
+import { createAgentModelsHandler } from "./agent-models.ts";
+import { AGENT_CATALOG, catalogPlatform } from "../shared/agent-catalog.ts";
+import { handlePaneModelRequest, paneModelControl } from "./pane-model.ts";
+import { terminalModelReason } from "./agent-tools/drivers/terminal-model.ts";
 import { paneTranscript } from "./conversation.ts";
 import { ConversationUnavailable } from "./conversation-shared.ts";
 import type { ShellAgentLocator } from "./shell-agent.ts";
@@ -69,9 +76,6 @@ import type { AccountHolds } from "./account/holds.ts";
 import type { SafetyLog } from "./account/safety-log.ts";
 import type { CatchUpGate } from "./account/catch-up-gate.ts";
 import type { accountRowsFor } from "./account/account-devices.ts";
-import type { ListAdd } from "./account/list-add.ts";
-import type { ListFollow } from "./account/list-follow.ts";
-import type { AccountWitness } from "./account/witness.ts";
 import { accountDispatchRefusal } from "./account/dispatch-rights.ts";
 import type { AccountIntroductions } from "./account/introductions.ts";
 import type { RelayService } from "./relay/service.ts";
@@ -131,14 +135,6 @@ export interface RequestServices {
   checkAccountFreshness(): void;
   /** Step 2 (S2-25): the account-joined rows of this PC's relay identity; null with the release flag off. */
   readonly accountRows: ReturnType<typeof accountRowsFor> | null;
-  /** This PC following its account's signed list (server/account/list-follow.ts); null with the release flag off. */
-  readonly accountList: ListFollow | null;
-  /** Adding this PC to an account that keeps a signed list (server/account/list-add.ts); null with the release flag off. */
-  readonly listAdd: ListAdd | null;
-  /** For how long this PC has let each key of its account in (server/account/witness.ts); null with the release flag off. */
-  readonly accountWitness: AccountWitness | null;
-  /** On a server that follows no list (Step 2 off): looks whether another Ovis on this folder pinned the PC, and then closes this server's account part. Null on a server that follows its list itself. */
-  readonly pinWatch: (() => void) | null;
   readonly preferences: PreferenceStore;
   readonly herdrSidebar: HerdrSidebarConfig;
   /** `loginPath`: the request states a Tailscale login, so the PC's own login must be known, not merely cached as unknown */
@@ -226,9 +222,18 @@ const tailscaleCli = (ctx: ServerContext): string | null => ctx.services.tailsca
 /** The routes that read or write files and folders on this disk (or run git and gh in them) for a pane, a workspace or a picker. */
 const OTHER_MACHINE_FILES = /^\/api\/(?:fs\/|pane\/(?:files|docs|image|codex-manual)$|workspace\/(?:diff\/|git\/|directories$|pr(?:$|\/)))/;
 
+/** one handler for the server's life, so the lists it keeps outlive a request; binaries found as the agent catalog finds them */
+let agentModels: ReturnType<typeof createAgentModelsHandler> | null = null;
+function agentModelsHandler(detector: AgentDetector): ReturnType<typeof createAgentModelsHandler> {
+  const platform = catalogPlatform(process.platform);
+  agentModels ??= createAgentModelsHandler((agent, binary) => detector.executable(binary,
+    platform === null ? [] : AGENT_CATALOG.find((entry) => entry.id === agent)?.detect.install_dirs?.[platform] ?? [], platform));
+  return agentModels;
+}
+
 export async function handleRequest(request: Request, ctx: ServerContext): Promise<Response | undefined> {
   const { options, hostname, token, bridgeToken, bootId, devices, preferences, herdrSidebar, identityOf, serveOnly, portalGuards, shellAgents, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, acp, cliProxyRoutes, usageLogin, usage, voice, browserSnapshot, core, seen, piReader, orderSequence, clientConnectionLog, requestLog, portalStartupResult, portalStartup } = ctx.services;
-  const { sidecar, serialize, push, alertWebhook, logPushError, omo, claudeAgents, opencodeAgents, codexTasks, plans, clientSnapshot, machines, broadcastAll, collector, queueFirstMessage, askFirstMessage } = core;
+  const { sidecar, serialize, push, alertWebhook, logPushError, omo, claudeAgents, opencodeAgents, codexTasks, taskAgents, plans, clientSnapshot, machines, broadcastAll, collector, queueFirstMessage, askFirstMessage } = core;
   return requestLog.handle(request, async (headers) => {
   if (options.profile === "machine") wordHerdrFailures(machineFailure, machineLayoutReason);
   const startup = portalStartupResult ?? await portalStartup;
@@ -331,6 +336,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     ({ access, node: tailnetNode } = await tailnetNodeGate(access, {
       address: loopback ? (forwarded && !funnel && inTailnet(forwardedFor) ? forwardedFor : null) : inTailnet(peer) ? peer : null,
       owner: identity.owner, nodes: ctx.services.tailnetNodes, rows: devices, whois: ctx.services.whoisNode,
+      locked: () => ctx.services.safetyLog?.inForce.locked === true || devices.failsClosed,
     }));
   }
   // the lock and a log that cannot be read decide here, once, for every way in (server/lock-boundary.ts)
@@ -371,15 +377,16 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   // strict is every source the store fails closed on (the log, the admission order, removal evidence, the journal: S19)
   if (safety !== null && safety !== undefined && !askingTheScreen) {
     access = lockBoundary(access, { locked: safety.state().locked, strict: devices.failsClosed && !localDenial }, {
-      localProof: false, ownProgram: ctx.ownerSocket === true, originOf: (rowId) => devices.originOf(rowId),
+      localProof: false, ownProgram: ctx.ownerSocket === true, originOf: (rowId) => devices.lockOrigin(rowId),
     });
   }
-  const authenticated = access.level === "full" || (bridgePath && bridgeAuthorized);
+  const bridgeModelRead = pathname === AGENT_MODELS_PATH && request.method === "GET";
+  const authenticated = access.level === "full" || ((bridgePath || bridgeModelRead) && bridgeAuthorized);
   // a connection or stream on a grant a lock would refuse ends when a lock is written (T46, S24); a row ends through
   // the store, and this PC's own programs keep working
   const lockSignal = ctx.services.lockSignal;
   const survivesLock = access.level === "full" && (bridgeAuthorized || (access.device !== undefined && access.via !== "local")
-    || lockBoundary(access, { locked: true, strict: false }, { localProof: false, ownProgram: ctx.ownerSocket === true, originOf: (rowId) => devices.originOf(rowId) }).level === "full");
+    || lockBoundary(access, { locked: true, strict: false }, { localProof: false, ownProgram: ctx.ownerSocket === true, originOf: (rowId) => devices.lockOrigin(rowId) }).level === "full");
   const untilLocked = lockSignal !== undefined && !survivesLock ? untilLockFrom(lockSignal) : undefined;
   // and one that came from a tailnet node ends when that node is blocked, as a row's end with its Revoke (tailnet-nodes.ts)
   const node = tailnetNode;
@@ -456,20 +463,13 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   // a device that waits to link (it paired with a code made for a PC in no account) has the role with the fewest
   // rights, and sends one mutation: its own link, which makes it a device (server/account/routes.ts). Its relay
   // session refuses it every other call but the read of its own account status (server/relay/session.ts)
-  const ownLink = relayPeer?.provisional === true && request.method === "POST" && (pathname === "/api/account/link" || pathname === "/api/account/list/named");
-  // a member tells this PC where its account's signed list stands and hands it entries it lacks: entries prove
-  // themselves, so a device that only watches may carry them too (server/account/routes.ts)
-  // only on a PC that follows a list a person named: one that follows none answers every caller as before
-  const listGossip = request.method === "POST" && (pathname === "/api/account/list/head" || pathname === "/api/account/list/page") && (ctx.services.accountList?.peerHead() ?? null) !== null;
-  if (readOnly && (fileRead || directoryListing || repositoryDiff || pullRequest || sessionHistory || commandRows || paneFiles || pluginRun || worktreeList || pathname.endsWith("/pane/codex-restart") || pathname.endsWith("/pane/codex-manual") || pairingDigits || mutating && !ownPreferences && !ownLink && !listGossip)) {
+  const ownLink = relayPeer?.provisional === true && request.method === "POST" && pathname === "/api/account/link";
+  // a FAP call (POST /api/fap) answers a watching device its view calls itself and refuses it the rest (AgentToolHub.device)
+  const fapCall = pathname === "/api/fap";
+  // asking an agent for its models starts it on the PC: a watching device asks none, here or through this PC
+  const modelList = /^\/api\/(?:machines\/[^/]+\/)?agents\/models$/.test(pathname);
+  if (readOnly && (modelList || fileRead || directoryListing || repositoryDiff || pullRequest || sessionHistory || commandRows || paneFiles || pluginRun || worktreeList || pathname.endsWith("/pane/codex-restart") || pathname.endsWith("/pane/codex-manual") || pairingDigits || mutating && !ownPreferences && !ownLink && !fapCall)) {
     setRequestRoute("watch-refusal");
-    // A device the account's list holds only to watch, asking for the joins that wait at this pinned PC or deciding one:
-    // it is told, in a code of its own, that it is in the list and may not let a device in (relay/routes.ts says the
-    // same to a device that drives with bound power)
-    if (ctx.peer.kind === "relay" && ctx.peer.key !== "" && (pairingDigits && request.method === "GET" || pathname === "/api/relay/pairing" && request.method === "POST")
-      && ctx.services.accountList?.allowsJoins(ctx.peer.key) === false) {
-      return jsonResponse({ error: { code: "list_cannot_allow", message: "This device is in your account's list, but only a device that can add devices to the list may let one in." } }, 403);
-    }
     return jsonResponse({ error: { code: "read_only", message: "this device can only watch" } }, 403);
   }
   // a text file is edited (read for it and saved) only by a device that drives this PC, here or through it on another PC (file-edit.ts)
@@ -516,13 +516,6 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   if (pathname === "/api/account/move" && (!ownWindow || funnel)) {
     setRequestRoute("owner-refusal");
     return jsonResponse({ error: { code: "owner_only", message: "Move this PC from its own window." } }, 403);
-  }
-  // how this PC follows its account's signed list is for this PC's own window and CLI to read, and only a person at
-  // this PC names the list it pins, by its id, by the number it compares with the phone that adds it, or by the line of an invite
-  if ((pathname === "/api/account/list" || pathname === "/api/account/list/pin" || pathname === "/api/account/list/add" || pathname.startsWith("/api/account/list/add/")
-    || pathname === "/api/account/list/join" || pathname.startsWith("/api/account/list/join/")) && !ownWindow) {
-    setRequestRoute("owner-refusal");
-    return jsonResponse({ error: { code: "owner_only", message: "Read this on this PC itself." } }, 403);
   }
   // the list of waiting pairings shows their digits, so it goes only where the approval may come from
   if (access.level === "full" && (access.via === "open" || access.via === "portal") && pathname === "/api/relay/pairings") {
@@ -1073,10 +1066,31 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     return handleCodexRestartRequest(request, url, options.codexHome);
   }
 
-  const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, approvals });
+  // who acts, as FAP writes a person's device in its audit (its own call, or a pane it closed)
+  const fapWho = access.level === "full" ? access.device?.id ?? access.via : "unknown";
+  // where agent tools do not run (a machine profile) there is no FAP: the route is not found, as the keeper's turn routes
+  if (fapCall && fapRunning()) {
+    setRequestRoute(pathname);
+    if (request.method !== "POST") return badRequest("method_not_allowed", "Use POST.");
+    const body = await readJsonObject(request);
+    if (body instanceof Response) return body;
+    const who = { id: fapWho, role: readOnly ? "watch" as const : "drive" as const };
+    return jsonResponse(await fapDevice(body, who, request.signal));
+  }
+  // Settings → Agents: the owner's "Always allow" pairs for starts on other PCs; any device that gets in sees them, only the
+  // owner takes one back (a pair lets an agent start work on another PC with no card)
+  if (pathname === "/api/agent-tools/always" && fapRunning()) {
+    setRequestRoute(pathname);
+    if (request.method === "GET") return jsonResponse({ pairs: alwaysAllowed() });
+    if (request.method !== "DELETE") return badRequest("method_not_allowed", "Use GET or DELETE.");
+    const removed = revokeAlways(url.searchParams.get("id") ?? "", ownerAccess(access));
+    return removed === "removed" ? jsonResponse({ ok: true }) : removed === "owner_only"
+      ? jsonResponse({ error: { code: "owner_only", message: "Only the owner can take back an Always allow." } }, 403) : jsonResponse({ error: { code: "not_found", message: "No such pair." } }, 404);
+  }
+  const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, approvals, closer: fapWho });
   if (paneResponse) return paneResponse;
 
-  const tasksResponse = await handleTasksRequest(request, url, pathname, { omo, claudeAgents, opencodeAgents, codexTasks, plans });
+  const tasksResponse = await handleTasksRequest(request, url, pathname, { omo, claudeAgents, opencodeAgents, taskAgents, codexTasks, plans });
   if (tasksResponse) return tasksResponse;
 
   // a GET a watching device may make on purpose: a subagent's prose and tool-call arguments (which can carry file
@@ -1144,15 +1158,28 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     const cancel = pathname.endsWith("/cancel");
     if (!cancel && (body.child_id !== child.id || !Number.isSafeInteger(body.generation))) return badRequest("hold_changed", "The child and hold generation are required.");
     try {
-      if (cancel) return jsonResponse({ ok: true, child_id: child.id, generation: await child.client.hold(child.client.session) });
+      if (cancel) {
+        const generation = await child.client.hold(child.client.session);
+        const receipt = personHeldReceipt(body.pane_id, access.level === "full" ? access.device?.id ?? access.via : "unknown");
+        return jsonResponse({ ok: true, child_id: child.id, generation, ...(receipt && { receipt }) });
+      }
       const receipt = await child.client.request("_keeper/release", { sessionId: child.client.session, generation: body.generation });
       if (!receipt || typeof receipt !== "object" || !("released" in receipt && receipt.released === true)) return badRequest("unavailable", "No keeper receipt.");
       return jsonResponse({ ok: true, child_id: child.id, ...receipt });
     } catch { return badRequest("hold_changed", "The keeper could not confirm that operation."); }
   }
+  const modelResponse = await handlePaneModelRequest(request, url, pathname, { control: (paneId) => paneModelControl(paneId, acp), readOnly,
+    inTerminal: (paneId) => acp?.forPane(paneId) ? Promise.resolve(null) : terminalModelReason(paneId) });
+  if (modelResponse) return modelResponse;
+
+  if (pathname === AGENT_MODELS_PATH) {
+    ctx.timeout(request, AGENT_MODEL_PROBE_MS / 1_000 + 5);
+    return agentModelsHandler(agentDetector)(request, url);
+  }
+
   if (pathname.startsWith("/api/pane/prompt")) {
     try {
-      const response = await handlePromptRequest(request, url, { serialize, codexHome: options.codexHome, claudeTranscript: (paneId) => claudeAgents.sessionOf(paneId)?.path ?? null, readOnly, openCodeStateDir: options.openCodeStateDir, openCodeState, approvals, ...(acp ? { acp } : {}), ...(options.telemetry ? { onAnswering: (paneId: string) => options.telemetry!.answering(paneId) } : {}) });
+      const response = await handlePromptRequest(request, url, { serialize, codexHome: options.codexHome, claudeTranscript: (paneId) => claudeAgents.sessionOf(paneId)?.path ?? null, readOnly, openCodeStateDir: options.openCodeStateDir, openCodeState, approvals, ...(acp ? { acp } : {}), ...(ownerAccess(access) && access.level === "full" ? { answeredBy: access.device?.id ?? access.via } : {}), ...(options.telemetry ? { onAnswering: (paneId: string) => options.telemetry!.answering(paneId) } : {}) });
       if (response) return response;
     } catch (error) {
       return errorResponse(error);

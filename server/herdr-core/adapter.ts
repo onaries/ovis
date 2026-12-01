@@ -21,7 +21,7 @@ import { EVENT_LINE_BYTES, openEventStream } from "./event-stream.ts";
 import { AdapterError } from "./errors.ts";
 import { layoutCalls, LayoutStore, moveBesideEdit, newLayoutId, ownsLayout, ratioEdit, readCore, RESIZE_STEP, resizeEdit, swapEdit, zoomEdit } from "./layout-ops.ts";
 import { checkoutHolding, defaultCheckoutPath, factsOf, git, gitDirIdentity, labeledWorktree, realPath, type Checkout, type Repository, repositoryOf, type RepositoryReads, WORKTREE_LABEL, WorktreeError, worktreeFolder, worktreeLabel } from "./worktrees.ts";
-import type { SessionSnapshot, WorkspaceWorktreeInfo } from "../../shared/herdr-api.generated.ts";
+import type { PaneInfo, SessionSnapshot, WorkspaceWorktreeInfo } from "../../shared/herdr-api.generated.ts";
 import type { WorktreeInfo } from "../herdr/worktree-info.ts";
 import type { HerdrWorkspaceWorktree } from "../../shared/protocol.ts";
 
@@ -503,7 +503,7 @@ function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (liv
   const programsUnseen = platform === "win32" && options.otherMachine === true;
   const agentNames = new AgentNames(hc, !options.otherMachine && (platform === "linux" || platform === "darwin"));
   /** Where a shell starts in place of `folder`: hc refuses a folder since removed (a deleted worktree) with `spawn_failed`, so this PC's home instead; another machine's folders are not on this disk, so they go as they are. */
-  const startFolder = (folder: string | undefined): string | undefined => !folder || options.otherMachine || existsSync(folder) ? folder : homedir();
+  const startFolder = (folder: string | undefined): string | undefined => options.otherMachine ? folder : (folder && existsSync(folder) ? folder : homedir());
 
   const terminal = async (address: string, missing = "pane_not_found"): Promise<HcTerminal> => {
     const found = await hc.call("terminal.get", { terminal: address }).catch((error: unknown) => {
@@ -972,6 +972,11 @@ function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (liv
       // a launcher Ovis wrote for this start (server/approvals/codex.ts) runs in place of the command, which it starts
       const program = params["program"];
       if (program !== undefined && (typeof program !== "string" || !isAbsolute(program) || /[\u0000-\u001f\u007f]/.test(program))) throw new AdapterError("invalid_params", "program must be an absolute path");
+      // the agent's own file in place of its name, run with its args: one only an alias of the user's shell names, which
+      // the quoted name below would not expand to (agent-launch.ts)
+      const agentProgram = params["agent_program"];
+      if (agentProgram !== undefined && (typeof agentProgram !== "string" || !isAbsolute(agentProgram) || /[\u0000-\u001f\u007f]/.test(agentProgram))) throw new AdapterError("invalid_params", "agent_program must be an absolute path");
+      const run = program ?? agentProgram ?? command;
       // only into the pane's own shell, once hc has seen it in front: a running program would take
       // the line as its input (agent-launch.ts retries a busy pane while a new shell comes up). The
       // pane's input turn is held for the check and the typing only, so nothing typed after waits on the start.
@@ -994,8 +999,8 @@ function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (liv
         const door = socket !== undefined || tokenFile !== undefined;
         if (door && (platform === "win32" || typeof socket !== "string" || typeof tokenFile !== "string" || !isAbsolute(socket) || !isAbsolute(tokenFile)
           || /[\u0000-\u001f\u007f\\]/.test(socket + tokenFile))) throw new AdapterError("invalid_params", "invalid agent tool paths");
-        const line = door ? startLine(shell, "/usr/bin/env", [`OVIS_AGENT_SOCKET=${socket}`, `OVIS_AGENT_TOKEN_FILE=${tokenFile}`, program ?? command, ...agentArgs])
-          : startLine(shell, program ?? command, agentArgs);
+        const line = door ? startLine(shell, "/usr/bin/env", [`OVIS_AGENT_SOCKET=${socket}`, `OVIS_AGENT_TOKEN_FILE=${tokenFile}`, run, ...agentArgs])
+          : startLine(shell, run, agentArgs);
         // and a plain shell in front now: a program it runs, or one it `exec`ed (same pid, `exec bash -c …` too), would take the line
         if (!ready.pid || front?.pid !== ready.pid || startShellOf(frontArgv, platform) === null) throw new AdapterError("agent_pane_busy", `pane ${paneId} has no idle shell in front`);
         // on Windows the shell is in front whatever it runs: what it runs is below it
@@ -1011,19 +1016,25 @@ function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (liv
       // `node …/claude-code/cli.js`, `codex-x86_64-…`, `claude.exe`). Not any program: a shell's
       // command-not-found handler runs in front too, and then the shell is back
       const deadline = Date.now() + AGENT_START_MS;
+      const runName = basename(run);
       let left = false;
       for (;;) {
         // a table that could not be read answers neither way
         const record = await terminal(paneId);
         const programs = await running(record, Math.max(500, deadline - Date.now()));
         if (programs?.length) {
-          left = true;
           const installedHermes = kind === "hermes" && platform !== "win32" && isHermesInstalledLauncher(record.foreground?.argv ?? []);
           const front = record.foreground;
           const started = kind === "cmd"
             ? !!front && isCmdProcess(front.argv?.length ? front.argv : [front.name])
             : installedHermes || programs.flat().some((part) => part === command || part.startsWith(`${command}-`) || part.startsWith(`${command}.`));
           if (started) return { type: "agent_started", pane_id: paneId };
+          // a shell still reading its rc files puts programs of its own in front (conda, brew, a prompt's git) before
+          // it reads the typed line (#5061): only one the line ran, or a command-not-found handler named for it
+          // (`… -- amp`, `command not found: amp`), ends the start. A word naming the kind whole (`claude`,
+          // `claude.exe`), not one only starting with it (`claude-tools`)
+          left ||= platform === "win32" || [front?.name ?? "", ...(front?.argv ?? [])].some((word) => word === run
+            || word.split(/[\\/\s:]/).some((part) => part === runName || part.toLowerCase() === command || part.toLowerCase().startsWith(`${command}.`)));
         } else if (programs && left) throw new AdapterError("agent_start_failed", `${kind} did not start in pane ${paneId}`);
         if (Date.now() > deadline) throw new AdapterError("agent_start_failed", `${kind} did not come up in pane ${paneId}`);
         await Bun.sleep(100);
@@ -1081,8 +1092,9 @@ function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (liv
       return { type: "ok" };
     },
     // A new workspace or tab is a shell hc starts, labeled into place (LayoutStore `createWorkspace`, `createTab`).
+    // A workspace given no folder starts at home, as herdr's does: hc would start it where this server runs (its install folder).
     async "workspace.create"(params) {
-      const pane = await layouts.createWorkspace({ name: shellName(params), cwd: cwdOf(params), env: envOf(params), labels: moveLabel(params) });
+      const pane = await layouts.createWorkspace({ name: shellName(params), cwd: cwdOf(params) ?? startFolder(undefined), env: envOf(params), labels: moveLabel(params) });
       return { type: "workspace_created", ...pane };
     },
     async "tab.create"(params) {
@@ -1203,33 +1215,38 @@ function createAnswers(hc: HcConnection, firstTurn: FirstTurn, forgetTurns: (liv
       return { type: "ok" };
     },
     // A pane goes to a new tab of another workspace by its labels alone (LayoutStore `moveToNewTab`), or
-    // beside another pane of its own tab in one edit of the document (moveBesideEdit), where herdr moves
-    // only into another tab (client.ts `paneMoveBeside`). `new_tab` and that are the destinations Ovis asks for.
+    // beside another pane: of its own tab in one edit of the document (moveBesideEdit), where herdr moves
+    // only into another tab (client.ts `paneMoveBeside`), and of another tab by its labels, then that edit
+    // (LayoutStore `moveIntoTab`). `new_tab` and `tab` are the destinations Ovis asks for.
     async "pane.move"(params) {
       const paneId = paneIdOf(params);
       const destination = params["destination"];
+      /** the tab and workspace the pane left (`left`, as it was before) when they are gone after its move */
+      const closed = (after: SessionSnapshot, left: PaneInfo | null) => ({
+        closed_tab_id: left && !after.tabs.some((tab) => tab.tab_id === left.tab_id) ? left.tab_id : null,
+        closed_workspace_id: left && !after.workspaces.some((candidate) => candidate.workspace_id === left.workspace_id) ? left.workspace_id : null,
+      });
       if (isRecord(destination) && destination["type"] === "tab") {
         const targetId = paneIdOf(destination, "target_pane_id");
         const split = destination["split"];
         if (split !== "right" && split !== "down") throw new AdapterError("invalid_params", "split must be right or down");
-        const tabId = typeof destination["tab_id"] === "string" ? destination["tab_id"] : undefined;
-        const { changed, reason } = await layouts.edit(moveBesideEdit(paneId, tabId, targetId, split));
-        const moved = (await snapshot()).panes.find((candidate) => candidate.pane_id === paneId);
+        const tabId = paneIdOf(destination, "tab_id");
+        const within = await layouts.edit(moveBesideEdit(paneId, tabId, targetId, split));
+        const left = within.reason === "cross_tab" ? await layouts.moveIntoTab(paneId, tabId, targetId, split) : null;
+        const after = await snapshot();
+        const moved = after.panes.find((candidate) => candidate.pane_id === paneId);
         if (!moved) throw new AdapterError("pane_not_found", `pane ${paneId} not found`);
-        return { move_result: { changed, reason: changed ? null : reason, pane: moved, closed_tab_id: null, closed_workspace_id: null } };
+        const changed = within.changed || left !== null;
+        return { move_result: { changed, reason: changed ? null : within.reason, pane: moved, ...closed(after, left) } };
       }
-      if (!isRecord(destination) || destination["type"] !== "new_tab") throw new AdapterError("unsupported", "herdr-core moves a pane only to a new tab or beside a pane of its own tab");
+      if (!isRecord(destination) || destination["type"] !== "new_tab") throw new AdapterError("unsupported", "herdr-core moves a pane only to a new tab or beside another pane");
       const workspaceId = paneIdOf(destination, "workspace_id");
       const tabName = typeof destination["label"] === "string" ? destination["label"] : "";
       const pane = await layouts.moveToNewTab(paneId, workspaceId, tabName);
       const after = await snapshot();
       const moved = after.panes.find((candidate) => candidate.pane_id === paneId);
       if (!moved) throw new AdapterError("internal", `hc relabeled ${paneId}, but it is not in the snapshot`);
-      return { move_result: {
-        pane: moved,
-        closed_tab_id: after.tabs.some((tab) => tab.tab_id === pane.tab_id) ? null : pane.tab_id,
-        closed_workspace_id: after.workspaces.some((candidate) => candidate.workspace_id === pane.workspace_id) ? null : pane.workspace_id,
-      } };
+      return { move_result: { pane: moved, ...closed(after, pane) } };
     },
   };
 

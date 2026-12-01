@@ -1,4 +1,4 @@
-/** One OmO task, Claude or Codex subagent, or OpenCode subagent or background command (GET /api/pane/omo-tasks). */
+/** One background task or subagent from OmO, Claude Code, Codex, OpenCode, Pi, or Antigravity (GET /api/pane/omo-tasks). */
 export interface OmoTask {
   id: string;
   /** the task's summary, else its description or name */

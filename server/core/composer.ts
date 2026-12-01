@@ -6,7 +6,7 @@ import { AGENT_INPUT_DRAFT_MESSAGE, CLAUDE_FOLDED_DRAFT_MESSAGE, FALLBACK_ENTER_
 import { agentPrompt, HerdrError, paneGet, paneProcessInfo, paneRead, paneScrollInfo, paneSendKeys, paneSendText, type ProcessInfo, faultOf, type HerdrFailureView } from "../herdr/client.ts";
 import { mirrorInput } from "../mirror-input.ts";
 import { paneAgentOf, resolveAgent, typingRoots } from "../pane-context.ts";
-import { paneProcessRoots } from "../conversation.ts";
+import { claudeProcesses, paneProcessRoots } from "../conversation.ts";
 import { claudeRestoredPaste } from "../claude-store.ts";
 import type { CommandSend } from "../outcome.ts";
 import { commandDataRoute, sendCodexTextAsData, sendCommandAsData } from "../command-data-send.ts";
@@ -355,13 +355,48 @@ export async function claudeBoxReads(paneId: string): Promise<[string, string | 
 
 /**
  * Refuses a send to a screen that shows no Claude input box while Claude's PID record says it waits on a dialog. A
- * lookup that fails says nothing: the send goes on as it did without this check, and no write was tried.
+ * lookup that fails says nothing: the send goes on as it did without this check, and no write was tried. herdr's
+ * detection read of a short pane reaches up into the history above the live screen (herdr 0.9.5): a box drawn there,
+ * not within the viewport's rows from the bottom, is an older one, and the record is read.
  */
 async function refuseClaudeDialog(paneId: string, screen: string): Promise<void> {
-  if (claudeInputBoxContent(screen) !== null) return;
-  const waiting = await paneProcessInfo(paneId).then((info) => claudeForegroundWaiting(info?.foreground_processes ?? []), () => null);
-  if (waiting !== null) throw new HerdrError("agent_blocked", `Claude Code is waiting in the terminal (${waiting}); answer or close it there, then send`);
+  if (await claudeBoxLive(paneId, screen)) return;
+  const waiting = await claudeProcesses(paneId).then((processes) => claudeForegroundWaiting(processes), () => null);
+  if (waiting !== null) throw new ClaudeDialogRefusal(`Claude Code is waiting in the terminal (${waiting}); answer or close it there, then send`);
 }
+
+/** Whether `screen` shows Claude's input box within the viewport's rows from the bottom (refuseClaudeDialog). */
+async function claudeBoxLive(paneId: string, screen: string): Promise<boolean> {
+  if (claudeInputBoxContent(screen) === null) return false;
+  const rows = (await paneScrollInfo(paneId).catch(() => null))?.viewport_rows;
+  // claudeBoxRows counts to the last row with text: the blank rows under it are on the live screen too
+  const lines = stripVTControlCharacters(screen).split(/\r?\n/);
+  let blank = 0;
+  while (blank < lines.length && lines[lines.length - 1 - blank]!.trim() === "") blank++;
+  return rows === undefined || (claudeBoxRows(screen) ?? 0) + blank <= rows;
+}
+
+/**
+ * Whether the dialog a send was refused for (ClaudeDialogRefusal) has closed: Claude draws its input box at the live
+ * bottom again, where the dialog was, and a send goes on whatever the PID record says. A record that names no dialog is
+ * no proof: one that cannot be read says so too. Rejects when the screen cannot be read.
+ */
+export async function claudeDialogClosed(paneId: string): Promise<boolean> {
+  return claudeBoxLive(paneId, (await paneRead({ paneId, source: "detection", format: "text" })).text);
+}
+
+/**
+ * `agent_blocked` for a dialog Claude's PID record names (refuseClaudeDialog). herdr reports Claude at rest under it and
+ * says nothing when it closes, so a queued message refused for it is tried again once the dialog has closed.
+ */
+export class ClaudeDialogRefusal extends HerdrError {
+  constructor(message: string) { super("agent_blocked", message); }
+}
+
+/** How often a queued message refused for a Claude dialog reads the screen again. */
+export const CLAUDE_DIALOG_POLL_MS = 2_000;
+/** How long that message reads it before it is left to the pane's next status event. */
+export const CLAUDE_DIALOG_WAIT_MS = 10 * 60_000;
 
 /**
  * Claude puts the chat's last message back as typed text when the send right after it is cancelled.
@@ -371,15 +406,16 @@ async function refuseClaudeDialog(paneId: string, screen: string): Promise<void>
  * `authorize` throws once the sender may no longer send: it is asked before each Esc, and again
  * right before herdr is written to. A send with less than RESTORED_CLEAR_RESERVE_MS left before its
  * `deadline` clears nothing: it would erase the copy, then time out without sending.
+ * `sent` is the last message the sender itself typed there: the chat's own by default, a FAP turn's when its driver asks.
  */
-export async function freeClaudeBox(paneId: string, working: boolean, authorize: () => void, deadline: number, automatic = false): Promise<void> {
+export async function freeClaudeBox(paneId: string, working: boolean, authorize: () => void, deadline: number, automatic = false, sent = lastChatSubmitted(paneId)): Promise<void> {
   let refused: unknown;
   const allowed = (): boolean => { try { authorize(); return true; } catch (error) { refused = error; return false; } };
   const refusal = (error: unknown): never => { throw refused ?? error; };
   const [live, colors] = await claudeBoxReads(paneId);
   if (!claudeInputDraft(live, colors)) return;
-  const typed = claudeRestoredDraft(live, colors, lastChatSubmitted(paneId)) !== null;
-  if (working || automatic || (!typed && !await restoredPaste(paneId, live))) {
+  const typed = claudeRestoredDraft(live, colors, sent) !== null;
+  if (working || automatic || (!typed && !await restoredPaste(paneId, live, sent))) {
     throw new InputDraftError(claudeClearableDraft(live, colors), undefined, claudeSendAnywayBox(live), claudeRefusalMessage(live));
   }
   // Claude's records were read meanwhile: the box they were checked for must still be the one the Esc presses clear
@@ -402,8 +438,7 @@ export async function freeClaudeBox(paneId: string, working: boolean, authorize:
 }
 
 /** The chat's own last message, which Claude put back folded into one paste placeholder, by Claude's own records (#3563). */
-async function restoredPaste(paneId: string, live: string): Promise<boolean> {
-  const sent = lastChatSubmitted(paneId);
+async function restoredPaste(paneId: string, live: string, sent: string | null): Promise<boolean> {
   const box = claudeInputBoxContent(live);
   if (sent === null || box === null || !foldedPlaceholder(box, true)) return false;
   return claudeRestoredPaste((await paneProcessRoots(paneId, "claude")).processes?.foreground_processes ?? [], box, sent);

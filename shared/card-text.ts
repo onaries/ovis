@@ -81,9 +81,21 @@ const CARD_TEXT = [
   "Edit {file}",
   "Fetch {url}",
   "Access a folder outside the project",
+  "Folder access",
+  "Trust this folder?",
+  "Trust this folder",
+  "Cancel (exit)",
   "Use the tool {tool}",
   "Allows every {action} request in this project from now on",
   "Allows these in this project from now on: {patterns}",
+  "Start an agent on another PC",
+  "Start {harness} on {pc}?",
+  "Always allow this agent on {pc}",
+  "Asked by: {caller}\nPC: {pc} ({reach})\nAgent: {harness}\nFolder: {folder}\nTask: {task}\n\nAllowing opens one session there; what the agent sends it later needs no card.",
+  "its own Ovis runs it",
+  "no Ovis there: the terminal only",
+  "the PC's home folder",
+  "(none)",
 ] as const;
 
 export type CardTextKey = (typeof CARD_TEXT)[number];

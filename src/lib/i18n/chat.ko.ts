@@ -58,6 +58,7 @@ export const CHAT_KO: Record<string, string> = {
   "Arguments omitted (too large)": "인자가 너무 커서 생략됨",
   "thinking": "생각",
   "Working…": "작업 중…",
+  "Waiting for background tasks…": "백그라운드 작업을 기다리는 중…",
   "Worked": "작업함",
   "Copy as markdown": "마크다운으로 복사",
   "Copy as plain text": "일반 텍스트로 복사",
@@ -278,4 +279,5 @@ export const CHAT_KO: Record<string, string> = {
   "Searched the whole conversation.": "대화 전체를 검색했습니다.",
   "This message is no longer in the conversation.": "이 메시지는 더 이상 대화에 없습니다.",
   "Couldn't load the earlier messages.": "이전 메시지를 불러오지 못했습니다.",
+  "Waiting for the PC…": "PC 응답 기다리는 중…",
 };

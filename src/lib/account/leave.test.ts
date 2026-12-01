@@ -59,18 +59,6 @@ it("clears the account store only while it holds the key that left: a sign-in an
   expect((await accountStore.key()).public_spki).toBe(replacement!);
 });
 
-it("keeps the account key where another account's saved list still holds it, and ends only this sign-in", async () => {
-  const accountStore = memoryAccountStore();
-  const key = await accountStore.key();
-  const from = session("a");
-  await accountStore.set("session", from);
-  let asked: string | undefined;
-  await leaveAccount({ service: serviceListing([]), accountStore, relayStore: new MemoryDeviceStore(), session: from, keeps: async (held) => { asked = held; return true; } });
-  expect(asked).toBe(key.public_spki);
-  expect((await accountStore.key()).public_spki).toBe(key.public_spki);
-  expect(await accountStore.get("session")).toBeUndefined();
-});
-
 it("CodeRabbit #4637: leaving clears nothing of a sign-in another tab made meanwhile with the same key: its records stay whole", async () => {
   const accountStore = memoryAccountStore();
   const key = await accountStore.key();
@@ -93,7 +81,20 @@ it("CodeRabbit #4637: a deletion the service confirmed finishes here when the ke
   await store.set("session", from);
   const accountStore = { ...store, key: async () => { throw new DOMException("The store did not open", "UnknownError"); } };
   const service = { forSignIn: () => ({ deleteAccount: async () => {} }) } as unknown as AccountService;
-  await deleteAccount({ service, accountStore, session: from, keeps: async () => false });
+  await deleteAccount({ service, accountStore, session: from });
   expect(await store.get("session")).toBeUndefined();
 });
 
+it("names a PC whose pairing's link with the leaving key is still pending, and keeps that pairing: the PC may hold either key", async () => {
+  const accountStore = memoryAccountStore();
+  const key = await accountStore.key();
+  const from = session("a");
+  await accountStore.set("session", from);
+  const older = await newKey();
+  const relayStore = new MemoryDeviceStore();
+  // an older account key's pairing, a member of this account then; a link of the current key was sent and not answered
+  await relayStore.update(PC, () => ({ ...pairing(older, "row"), pending_key: { private_key: key.private_key, public_spki: key.public_spki } }));
+  const { unconfirmed } = await leaveAccount({ service: serviceListing([PC]), accountStore, relayStore, session: from });
+  expect(unconfirmed).toEqual([PC]);
+  expect((await relayStore.get(PC))?.device_id).toBe("row");
+});

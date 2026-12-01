@@ -12,6 +12,7 @@ import { commandInvocations, commandOutcome, CommandReservations, dialogSettling
 import { codexTranscriptPath, paneCodexHomePlaced, unansweredCodexQuestions } from "./codex.ts";
 import { HerdrError, paneGet, paneProcessInfo, paneRead, paneScrollInfo, paneSendKeys, paneSendText, type ProcessInfo } from "./herdr/client.ts";
 import { isKiroChatProcess, kiroRecordStillOpenInFile } from "./kiro.ts";
+import { plainPosixShell } from "./shell-agent.ts";
 import { kiroRecord } from "./dialogs/kiro-record.ts";
 import { isPiProcess, piTranscriptPath } from "./pi.ts";
 import { heldOmoProcess } from "./omo.ts";
@@ -26,6 +27,7 @@ import { heldQuestionAnswer, showsHeldQuestion } from "./claude-question.ts";
 import { heldBody, type ApprovalDialog, type ApprovalHub, type CommandEvent } from "./approvals/hub.ts";
 import { acpPrompt, answerAcpPrompt, type AcpCards } from "./approvals/acp.ts";
 import { answerCmdCard, cmdCard, cmdPending } from "./approvals/cmd-card.ts";
+import { crossPcCard, crossPcCards } from "./agent-tools/cards.ts";
 import { listPendingPermissions, listPendingQuestionForms, openCodePermissionsRead, openCodeService, replyOpenCodeForm, replyOpenCodePermission, withShellInput } from "./opencode-service.ts";
 import { opencodeSessionId } from "./opencode.ts";
 import { agentPickerWaits, registry, SCREEN_READ_AGENTS } from "./dialogs/registry.ts";
@@ -737,6 +739,8 @@ function contentId(prompt: InteractivePrompt | null): string | undefined {
 
 const formsAnswered = new Map<string, number>();
 const FORM_SETTLE_MS = 3_000;
+/** each pane's folder trust last answered, and when: drawn a moment more after its keys, it is not asked again */
+const trustsAnswered = new Map<string, { content: string; at: number }>();
 /** each pane's OpenCode session whose permission request or form a read last saw go, and when */
 const openCodeClosed = new Map<string, { sessionID: string; at: number }>();
 
@@ -868,6 +872,8 @@ async function fallbackCard(paneId: string, agent: string, status: string | unde
   if ((agent === "codex" && (codexQuestionsCollapsed(screen) || codexRuntimeError(screen) !== null || codexInputFrame(screen) !== null)) || registry.waits(agent, screen)
     || (agent === "omp" && ompFormOnScreen(screen))
     || (agent === "claude" && claudeInputBoxEndsScreen(screen))) return { prompt: null, screen };
+  // nor the keys of a dialog Antigravity or Devin left above the shell they exited to
+  if ((agent === "agy" || agent === "devin") && (await idleShellHoldsInput(paneId))) return { prompt: null, screen };
   const fallback = parseFallbackPrompt(agent, screen);
   if (agent === "gjc" && parsedByPublicPrompt.get(fallback)?.responder === "fallback-gjc-menu") {
     return { prompt: await withGjcFallback(paneId, fallback, screen, true), screen };
@@ -958,6 +964,19 @@ async function kiroOwnsInput(paneId: string): Promise<boolean> {
   if (process.platform === "win32") return true;
   const info = await paneProcessInfo(paneId).catch(() => null);
   return (info?.foreground_processes ?? []).some((entry) => Array.isArray(entry.argv) && isKiroChatProcess(entry.argv));
+}
+
+/**
+ * Whether an idle shell holds the pane's input: Antigravity or Devin exited or was suspended, and its last dialog can
+ * stay above a shell row shaped like its own last row, where a key answered would go to the shell. The test of an idle
+ * shell in front that a typed command makes (shell-agent.ts): an agy the terminal started as its first program is its
+ * own group's leader too, so the group alone does not tell. An unknown answer (Windows, a failed read) keeps the card.
+ */
+async function idleShellHoldsInput(paneId: string): Promise<boolean> {
+  const info = await paneProcessInfo(paneId).catch(() => null);
+  const processes = info?.foreground_processes ?? [];
+  return typeof info?.shell_pid === "number" && info.foreground_process_group_id === info.shell_pid
+    && processes.length === 1 && processes[0]!.pid === info.shell_pid && plainPosixShell(processes[0]!.argv ?? []);
 }
 
 /**
@@ -1260,12 +1279,12 @@ async function readKnownPrompt(
     return { prompt: publicPrompt(parsed) };
   }
 
-  // Antigravity's question and Kiro V3's tool approval have readers (dialogs/agy.ts, dialogs/kiro.ts); their other
-  // screens (agy's folder trust at start, Kiro V2's approval rows) stay with the fallback card and the picker guard, so
-  // they are named here and not in SCREEN_READ_AGENTS; dsh-tui's ask_user_question has a reader too (dialogs/dsh.ts),
-  // read only while herdr says the pane waits on the user, as its fallback card is: a panel's text on the screen of a
-  // dsh that is not asking takes no Enter
-  if (!SCREEN_READ_AGENTS.has(agent) && agent !== "agy" && agent !== "kiro" && !(agent === "dsh-tui" && pane.agent_status === "blocked")) return { prompt: null };
+  // Antigravity's question, approval and folder trust, Devin's folder trust and Kiro V3's tool approval have readers
+  // (dialogs/agy.ts, dialogs/devin.ts, dialogs/kiro.ts); their other screens (agy's first-start menus, Kiro V2's
+  // approval rows) stay with the fallback card and the picker guard, so they are named here and not in
+  // SCREEN_READ_AGENTS; dsh-tui's ask_user_question has a reader too (dialogs/dsh.ts), read only while herdr says the
+  // pane waits on the user, as its fallback card is: a panel's text on the screen of a dsh that is not asking takes no Enter
+  if (!SCREEN_READ_AGENTS.has(agent) && agent !== "agy" && agent !== "devin" && agent !== "kiro" && !(agent === "dsh-tui" && pane.agent_status === "blocked")) return { prompt: null };
   const piTranscript = agent === "pi" ? await piTranscriptPath(paneId).catch(() => null) : null;
   // pi-ask's ask_user form, as the web UI's pi extension reports it: answered through pi-ask, never keys
   if (piTranscript && "path" in piTranscript) {
@@ -1351,7 +1370,7 @@ async function readKnownPrompt(
     return heldOnly(parsed) && !approvalHub?.held(paneId).length ? null : parsed;
   };
   let prompt = piNative ? publicPrompt(piNative) : parseDrawn(screen);
-  if ((agent === "letta" || agent === "agy" || agent === "kiro") && prompt && !parsedByPublicPrompt.get(prompt)?.responder.startsWith(`${agent}-`)) prompt = null;
+  if ((agent === "letta" || agent === "agy" || agent === "devin" || agent === "kiro") && prompt && !parsedByPublicPrompt.get(prompt)?.responder.startsWith(`${agent}-`)) prompt = null;
   let rebind = (card: InteractivePrompt): InteractivePrompt | null => card;
   if (prompt && agent === "omp") {
     const read = await withOmpMarkdown(paneId, pane.cwd ?? "", prompt, markdown === true, ompBindings);
@@ -1387,9 +1406,30 @@ async function readKnownPrompt(
   if (agent === "kiro" && prompt !== null && parsedByPublicPrompt.get(prompt)?.responder === "kiro-approval" && !(await kiroOwnsInput(paneId))) {
     return { prompt: null, screen, suppressFallback: true };
   }
+  const answeredTrust = trustsAnswered.get(paneId);
+  if (prompt !== null && answeredTrust !== undefined && answeredTrust.content === contentId(prompt) && Date.now() - answeredTrust.at < FORM_SETTLE_MS) {
+    return { prompt: null, screen, suppressFallback: true };
+  }
+  // redrawn since, or long enough: the same trust drawn again is asked again
+  if (answeredTrust !== undefined) trustsAnswered.delete(paneId);
+  // Antigravity's and Devin's cards answer by keys too: not offered while an idle shell holds the input
+  if ((agent === "agy" || agent === "devin") && prompt !== null && (await idleShellHoldsInput(paneId))) {
+    return { prompt: null, screen, suppressFallback: true };
+  }
   // Kiro V3's tool approval, with the verbatim command its session record holds when the dialog shows it whole (record-cards.ts)
   const kiroApproval = agent === "kiro" && prompt !== null ? parsedByPublicPrompt.get(prompt) : undefined;
   if (kiroApproval?.responder === "kiro-approval") {
+    const request = await recordRequest(paneId, agent);
+    const bound = (card: InteractivePrompt): InteractivePrompt => {
+      const parsed = parsedByPublicPrompt.get(card);
+      return parsed ? publicPrompt(withRecord(parsed, request, screen, recordFor(agent)!)) : card;
+    };
+    prompt = bound(prompt!);
+    rebind = bound;
+  }
+  // Antigravity's tool approval, with the verbatim command its conversation database holds when the dialog shows it whole (record-cards.ts)
+  const agyApproval = agent === "agy" && prompt !== null ? parsedByPublicPrompt.get(prompt) : undefined;
+  if (agyApproval?.responder === "agy-approval") {
     const request = await recordRequest(paneId, agent);
     const bound = (card: InteractivePrompt): InteractivePrompt => {
       const parsed = parsedByPublicPrompt.get(card);
@@ -1603,6 +1643,8 @@ export interface PromptRequestOptions {
   approvals?: ApprovalHub;
   /** the ACP children this server runs: a child's pane gets its keeper's cards, never a read of its screen */
   acp?: AcpCards;
+  /** the owner who answers (the paired device, else how he got in), absent for anyone else: only he answers a start on another PC */
+  answeredBy?: string;
   answerDeadlineMs?: number;
   beforeKey?: (paneId: string, agent: string, deadline: AbortSignal) => Promise<void>;
 }
@@ -1676,6 +1718,8 @@ export async function currentPrompt(paneId: string, options: { codexHome?: strin
  * an answer stands on.
  */
 export async function shownPromptText(pane: HerdrPane, panes: HerdrPane[], options: { codexHome?: string; openCodeStateDir?: string; openCodeState: OpenCodePromptState; ompLookups: OmpLookups; answers?: OpenCodePromptState }): Promise<string | null | undefined> {
+  const card = crossPcCards.shown(pane.pane_id);
+  if (card) return card.id;
   const cmd = cmdPending(approvalHub, pane.pane_id);
   if (cmd) return cmd.id;
   const agent = labelledAgent(pane.agent) ?? "";
@@ -1696,7 +1740,7 @@ export async function shownPromptText(pane: HerdrPane, panes: HerdrPane[], optio
 const WAITING_RESPONDERS: ReadonlySet<string> = new Set([
   "claude-approval", "claude-confirm", "claude-plan", "claude-question", "claude-submit", "cmd-question",
   "codex-approval", "codex-question", "codex-async-question", "codex-queued-question", "codex-menu",
-  "agy-question", "hermes-approval", "hermes-question", "hermes-input", "kiro-approval", "omo-question", "omo-review", "omo-pending",
+  "agy-question", "agy-approval", "agy-trust", "devin-trust", "hermes-approval", "hermes-question", "hermes-input", "kiro-approval", "omo-question", "omo-review", "omo-pending",
   "omp-approval", "omp-form", "omp-question", "omp-submit", "opencode-v1-question", "opencode-question", "opencode-permission",
 ]);
 
@@ -1714,6 +1758,8 @@ export function waitingKindOf(prompt: InteractivePrompt): "permission" | "questi
  * ends no asking.
  */
 export async function waitingCard(pane: HerdrPane, panes: HerdrPane[], options: { codexHome?: string; openCodeStateDir?: string; openCodeState: OpenCodePromptState; ompLookups: OmpLookups }): Promise<{ kind: "permission" | "question" | null; id: string } | null | undefined> {
+  const card = crossPcCards.shown(pane.pane_id);
+  if (card) return { kind: "permission", id: card.id };
   const cmd = cmdPending(approvalHub, pane.pane_id);
   if (cmd) return { kind: cmd.question ? "question" : "permission", id: cmd.id };
   const agent = pane.agent;
@@ -1766,6 +1812,9 @@ export async function handlePromptRequest(request: Request, url: URL, options: P
       if (request.method !== "GET") return badRequest("method_not_allowed", "GET is required.");
       const paneId = url.searchParams.get("pane_id")?.trim();
       if (!paneId) return badRequest("missing_pane_id", "pane_id is required.");
+      // a start on another PC an agent of this pane asks for waits on this card before anything the pane shows
+      const card = crossPcCards.shown(paneId);
+      if (card) return jsonResponse({ prompt: crossPcCard(card), suggestion: null, restored: null } satisfies PanePromptResponse);
       const acpChild = options.acp?.forPane(paneId);
       if (acpChild) return jsonResponse({ prompt: acpPrompt(acpChild), suggestion: null, restored: null } satisfies PanePromptResponse);
       const cmd = cmdPending(options.approvals, paneId);
@@ -1825,6 +1874,13 @@ export async function handlePromptRequest(request: Request, url: URL, options: P
     if (typeof body.pane_id !== "string" || !body.pane_id.trim()) return badRequest("missing_pane_id", "pane_id is required.");
     if (typeof body.prompt_id !== "string" || !body.prompt_id) return badRequest("invalid_answer", "prompt_id is required.");
     answerEnded = options.onAnswering?.(body.pane_id);
+    if (body.prompt_id.startsWith("fap-on.")) {
+      // a start on another PC is the owner's to allow: not an open install's visitor, a Portal guest or a watching device
+      if (options.answeredBy === undefined) { endAnswer(null); return jsonResponse({ error: { code: "owner_only", message: "Only the owner may answer this card." } }, 403); }
+      const result = request.signal.aborted ? "changed" : crossPcCards.answer(body, options.answeredBy);
+      endAnswer(result === "answered" ? "native" : null);
+      return result === "changed" ? promptChanged() : result === "invalid" ? badRequest("invalid_answer", "Choose an answer from the card.") : jsonResponse({ ok: true });
+    }
     if (body.prompt_id.startsWith("cmd.") || cmdPending(options.approvals, body.pane_id)) {
       const result = request.signal.aborted ? "changed" : answerCmdCard(options.approvals, body);
       endAnswer(result === "answered" ? "native" : null);
@@ -2728,6 +2784,10 @@ export async function handlePromptRequest(request: Request, url: URL, options: P
           if (asking) asking.picked = lettaPick(answeredCard);
         }
         if (committed && parsedByPublicPrompt.get(target)?.responder === "claude-held") heldCandidates.delete(body.pane_id);
+        if (committed && (answeredCard?.responder === "agy-trust" || answeredCard?.responder === "devin-trust")) {
+          trustsAnswered.set(body.pane_id, { content: answeredCard.id, at: Date.now() });
+          if (trustsAnswered.size > 64) trustsAnswered.delete(trustsAnswered.keys().next().value!);
+        }
       }
       // answered from the chat, the queue closes again: the next question waits collapsed, and
       // the main prompt (where a message typed in the chat goes) has the input back

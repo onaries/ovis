@@ -27,9 +27,11 @@ import { writeStateDocument } from "../server/state-document.ts";
 import { defaultStateDir } from "../server/update-state.ts";
 import { fleetPreview } from "../server/preview.ts";
 import { stateDirRefusal } from "../server/machine-profile.ts";
-import { COMPILED, entryCommand, ROOT as SERVER_ROOT } from "../server/entries.ts";
+import { COMPILED, ENTRIES, entryCommand, ROOT as SERVER_ROOT } from "../server/entries.ts";
+import { launcherPaths, ovisLauncherBin } from "../server/launcher-bin.ts";
+import { compareVersions } from "../server/release-notes.ts";
 import { version as builtVersion } from "../package.json";
-import { spawn, spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { appendFileSync, chmodSync, closeSync, constants, copyFileSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname, platform, uptime } from "node:os";
 import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
@@ -40,7 +42,7 @@ import { DEFAULT_PORT } from "../shared/protocol.ts";
 import type { RemoteAccess } from "../shared/protocol.ts";
 import { canServe, FALLBACK_PORTS, freePort, originOf, savedPort, settledPort } from "./plugin-port.ts";
 import type { OwnJoin, WaitingDevice } from "./plugin-link.ts";
-import { activePluginScript } from "./plugin-runtime.ts";
+import { activePluginScript, releaseCheckout } from "./plugin-runtime.ts";
 import { isBareTui, runBareTui, runTui } from "./plugin-tui.ts";
 import { parseCommand, shortAccount, unknownCommand, type CliContext } from "./plugin-cli.ts";
 import { discardTyped } from "./libc.ts";
@@ -48,7 +50,7 @@ import { desktopCommandRecord, ENV_FILES, LEGACY_PLUGIN_ID, ownDir, PLUGIN_ID, p
 import { accountServiceOrigin, DEFAULT_ACCOUNT_SERVICE } from "../server/static.ts";
 import { herdrStateDir } from "./plugin-state.ts";
 import { HTTPS_PORT_VARIABLE, HTTPS_PORTS, httpsPorts, parseTailscale, parseTailscaleIp, parseTailscaleOwner, readTailscale, tailscaleBinary } from "../server/tailscale.ts";
-import { descendantProcesses, windowsArgv, windowsProcessTable } from "../server/windows-processes.ts";
+import { descendantProcesses, terminateWindowsTree, windowsArgv, windowsProcessTable } from "../server/windows-processes.ts";
 
 // `ovis tui` comes first: the screen needs nothing of this install's state, so it starts before the work below reads the
 // state dirs or copies an old install's settings (adoptLegacyConfig).
@@ -419,8 +421,12 @@ function recordedServer(pid: number): "ours" | "replaced" | "unrecorded" {
   const birth = parseBirth(owner.birth);
   if (birth !== null && birth.platform === process.platform) return now.state === "unknown" || now.birth.value === birth.value ? "ours" : "replaced";
   if (owner.birth_unknown !== true) return "unrecorded";
-  if (recordedAt < Date.now() - uptime() * 1000 - 1000) return "replaced";
-  return now.state === "identified" && startedAfter(now.birth.value, recordedAt) ? "replaced" : "ours";
+  return birthlessReplaced(recordedAt, now.state === "identified" && startedAfter(now.birth.value, recordedAt)) ? "replaced" : "ours";
+}
+
+/** A record start wrote without a birth names another process now: it is from before this boot, or that process started after it. */
+function birthlessReplaced(recordedAt: number, startedAfterRecord: boolean): boolean {
+  return recordedAt < Date.now() - uptime() * 1000 - 1000 || startedAfterRecord;
 }
 
 /**
@@ -609,14 +615,18 @@ async function start(): Promise<number> {
   }
 }
 
-async function startInTurn(): Promise<number> {
-  if (!portSet) {
-    const kept = savedPort(PORT_FILE) ?? DEFAULT_PORT;
-    if (kept !== port) {
-      port = kept;
-      origin = originOf(host, port);
-    }
+/** The port a start chose and saved (a fallback when the default was taken), unless PORT sets one. */
+function followSavedPort(): void {
+  if (portSet) return;
+  const kept = savedPort(PORT_FILE) ?? DEFAULT_PORT;
+  if (kept !== port) {
+    port = kept;
+    origin = originOf(host, port);
   }
+}
+
+async function startInTurn(): Promise<number> {
+  followSavedPort();
   if (await health()) {
     process.stdout.write(`Ovis already running at ${origin}\n`);
     return 0;
@@ -643,8 +653,24 @@ async function startInTurn(): Promise<number> {
   keepPreviousLog();
   const log = openSync(LOG_FILE, "a+");
   const logged = fstatSync(log).size;
-  const [runtime, managed] = entryCommand("managed", ROOT);
-  const child = spawn(runtime, [managed], {
+  const managed = entryCommand("managed", ROOT);
+  // a compiled server keeps its launcher beside itself, a checkout in its own bin/ (scripts/pty-sidecar.ts install)
+  const launcher = ovisLauncherBin(env, launcherPaths(COMPILED ? SERVER_ROOT : ROOT));
+  // the Rust launcher (crates/ovis-launcher) first: one that stops before Ovis answers hands over to the TypeScript one
+  const forms = launcher === null ? [managed] : [[launcher, ...entryCommand("launch-plan", ROOT)], managed];
+  for (const [index, [program, ...args]] of forms.entries()) {
+    const outcome = await startForm(program!, args, log, logged, index < forms.length - 1);
+    if (outcome !== "fall back") return outcome;
+    const message = `the Rust launcher ${launcher} stopped before Ovis answered; starting the TypeScript launcher instead`;
+    process.stdout.write(`${message}\n`);
+    appendFileSync(log, `start: ${message}\n`);
+  }
+  return 1;
+}
+
+/** One form of the server's launcher, started, recorded and waited for: "fall back" when it stopped before it answered and another form follows. */
+async function startForm(program: string, args: string[], log: number, logged: number, fallback: boolean): Promise<number | "fall back"> {
+  const child = spawn(program, args, {
     cwd: ROOT,
     detached: true,
     windowsHide: true,
@@ -660,7 +686,10 @@ async function startInTurn(): Promise<number> {
     },
   });
   child.unref();
+  // a program that cannot be started reports it here as well as by having no pid: the pid is what is read
+  child.once("error", () => {});
   if (child.pid === undefined) {
+    if (fallback) return "fall back";
     process.stderr.write("could not spawn the server\n");
     return 1;
   }
@@ -676,7 +705,8 @@ async function startInTurn(): Promise<number> {
   }
 
   const deadline = Date.now() + READY_TIMEOUT_MS;
-  while (Date.now() < deadline && child.exitCode === null) {
+  const ended = () => child.exitCode !== null || child.signalCode !== null;
+  while (Date.now() < deadline && !ended()) {
     if (await health()) {
       process.stdout.write(`Ovis listening at ${origin}\n`);
       if ((env["OVIS_TOKEN"] ?? "") === "") {
@@ -686,10 +716,100 @@ async function startInTurn(): Promise<number> {
     }
     await Bun.sleep(250);
   }
-  const why = child.exitCode === null
+  if (fallback && ended()) {
+    forgetServer(child.pid);
+    return "fall back";
+  }
+  const why = !ended()
     ? `server did not answer ${origin}/api/health within ${READY_TIMEOUT_MS / 1000}s`
-    : `the server stopped (exit ${child.exitCode}) before it answered ${origin}/api/health`;
+    : `the server stopped (exit ${child.exitCode ?? child.signalCode}) before it answered ${origin}/api/health`;
   return failStart(why, `; ${LOG_FILE} ends with:\n${logSince(log, logged)}`, log);
+}
+
+/**
+ * `launcher-handover <pid>`: run by a release's supervisor (server/supervisor.ts) that the TypeScript launcher of a
+ * plugin checkout from before the Rust launcher started. That checkout's own `start` and `stop` stay its version's until
+ * herdr moves the checkout, so every start of an install updated in Settings comes through its managed.ts. This starts
+ * the release's Rust launcher in its place and, once Ovis answers, records it where the start recorded `pid` (that
+ * managed.ts), by the pid and birth the old `stop` identifies a server by; the old chain then exits. Exit 0 once the
+ * launcher runs and is recorded; any other exit leaves nothing of it running, and the supervisor runs Ovis as before.
+ */
+async function launcherHandover(args: readonly string[]): Promise<number> {
+  const former = Number(args[0]);
+  if (args.length !== 1 || !Number.isInteger(former) || former <= 0) {
+    process.stderr.write("usage: plugin.ts launcher-handover <pid of the launcher it replaces>\n");
+    return 2;
+  }
+  // this release's own launcher: the checkout's (plugin start's launcherPaths) is that version's, which had none
+  const launcher = ovisLauncherBin(env, launcherPaths(SERVER_ROOT));
+  if (launcher === null) return 1;
+  // a Windows stop before 0.5.4 knows the server only as Bun running managed.ts, not by the birth recorded here
+  const checkout = env["OVIS_SOURCE_ROOT"] ?? ROOT;
+  if (process.platform === "win32") {
+    let version = "";
+    try { version = String((JSON.parse(readFileSync(join(checkout, "package.json"), "utf8")) as { version?: unknown }).version); } catch {}
+    if ((compareVersions(version, "0.5.4") ?? -1) < 0) return 1;
+  }
+  // a stop of the old launcher before the new one is recorded ends this process with it: the new one goes too, since
+  // that stop cannot find it. Listened for before the spawn: a signal with no listener would end this process at once
+  let child: ReturnType<typeof spawn> | undefined;
+  let recorded = false;
+  let abandoned = false;
+  const abandon = () => {
+    if (recorded || abandoned) return;
+    abandoned = true;
+    void (child ? stopSpawned(child) : Promise.resolve()).finally(() => process.exit(1));
+  };
+  for (const signal of ["SIGTERM", "SIGHUP", "SIGINT"] as const) process.once(signal, abandon);
+  // OVIS_LAUNCHER_RELEASE: the launcher runs this release only (server/launch-plan.ts), and its updates keep it
+  child = spawn(launcher, entryCommand("launch-plan", SERVER_ROOT), {
+    cwd: checkout, detached: true, windowsHide: true, stdio: ["ignore", "inherit", "inherit"], env: { ...env, OVIS_LAUNCHER_RELEASE: SERVER_ROOT },
+  });
+  child.unref();
+  child.once("error", () => {});
+  if (child.pid === undefined || abandoned) return 1;
+  const launcherPid = child.pid;
+  const ended = () => child.exitCode !== null || child.signalCode !== null;
+  const deadline = Date.now() + READY_TIMEOUT_MS;
+  let answered = false;
+  while (!answered && Date.now() < deadline && !ended()) {
+    answered = await health();
+    if (!answered) await Bun.sleep(250);
+  }
+  const giveUp = async (why: string): Promise<number> => {
+    await stopSpawned(child);
+    process.stderr.write(`The Rust launcher ${launcher} did not take over (${why}); the TypeScript launcher keeps running Ovis.\n`);
+    return 1;
+  };
+  if (!answered || ended()) return await giveUp(ended() ? `it stopped (exit ${child.exitCode ?? child.signalCode})` : `Ovis did not answer ${origin}/api/health within ${READY_TIMEOUT_MS / 1000}s`);
+  // the start that ran the old launcher holds the turn until Ovis answers, and records that launcher before then (on
+  // Windows only after a slow query for its birth): its record is read, and the new one written, once the turn is had
+  const turn = await takeTurn();
+  if (typeof turn === "string") return await giveUp(turn);
+  let owner: string | null = null;
+  try {
+    settleStateDir();
+    // a launcher nothing records could not be stopped: it only ever takes a recorded server's place
+    if (recordedPid() !== former || recordedServer(former) !== "ours") return await giveUp(`pid ${former} is not the Ovis server ${PID_FILE} records`);
+    // a signal's cleanup is stopping it already: never record what it stops
+    if (abandoned) return 1;
+    const birth = readProcessBirth(launcherPid);
+    if (ended() || birth.state === "absent") return await giveUp(`it stopped (exit ${child.exitCode ?? child.signalCode}) while this waited for its turn`);
+    // the old stop signals only a server whose recorded birth it can match
+    if (birth.state !== "identified") return await giveUp("its start time could not be read");
+    owner = readFileSync(OWNER_FILE, "utf8");
+    writeRecord(OWNER_FILE, `${JSON.stringify({ pid: launcherPid, birth: birth.birth })}\n`);
+    writeRecord(PID_FILE, `${launcherPid}\n`);
+    recorded = true;
+  } catch (error) {
+    // the pid file still names the old launcher: its owner record must name it again, or its stop refuses
+    if (owner !== null) try { writeRecord(OWNER_FILE, owner); } catch {}
+    return await giveUp(`it could not be recorded: ${(error as Error).message}`);
+  } finally {
+    turn.release();
+  }
+  process.stdout.write(`The Rust launcher (pid ${launcherPid}) runs Ovis in place of the TypeScript launcher (pid ${former}).\n`);
+  return 0;
 }
 
 /** Written whole or not at all, and flushed before it replaces the old one: a reader never finds half a record, nor an empty one after a power cut. */
@@ -753,7 +873,8 @@ type StopDependencies = {
   readonly isWindows: boolean;
   readonly processTable: typeof windowsProcessTable;
   readonly isAlive: (pid: number) => boolean;
-  readonly terminateTree: (pid: number) => { status: number | null; error: Error | undefined; stderr: string };
+  /** `started`: the creation time the stop verified, which the process must still have when it is ended */
+  readonly terminateTree: (pid: number, started?: number) => { status: number | null; error: Error | undefined; stderr: string };
 };
 
 const stopDependencies: StopDependencies = {
@@ -763,38 +884,42 @@ const stopDependencies: StopDependencies = {
     try { process.kill(pid, 0); return true; }
     catch (error) { return (error as NodeJS.ErrnoException).code !== "ESRCH"; }
   },
-  terminateTree(pid) {
-    const result = spawnSync("taskkill", ["/pid", String(pid), "/t", "/f"], { windowsHide: true, encoding: "utf8" });
-    return {
-      status: result.status,
-      error: result.error,
-      stderr: result.stderr?.trim() ?? "",
-    };
-  },
+  terminateTree: terminateWindowsTree,
 };
 
 /**
  * Whether a process (its executable and argv) is this plugin's server in either of the forms it runs in: the form this
  * process would start, Bun running the plugin checkout's server/managed.ts (from source, as before the compiled server),
  * or the checkout's installed ovis-server(.exe) running its managed entry (scripts/plugin-launch.ts). So a stop run by
- * one form finds the server the other started, as after herdr plugin update moved the plugin to the binary.
+ * one form finds the server the other started, as after herdr plugin update moved the plugin to the binary. The Rust
+ * launcher (crates/ovis-launcher) counts in each of those forms too: it runs the launch-plan entry, as the form named
+ * by what follows its own path.
  */
 export function startedByThisPlugin(path: string, argv: string[], env: Record<string, string | undefined> = process.env): boolean {
+  if (/^ovis-launcher(\.exe)?$/i.test(basename(path))) return argv.length >= 3 && startsEntry(argv[1]!, argv.slice(1), "launch-plan", env);
+  return startsEntry(path, argv, "managed", env);
+}
+
+function startsEntry(path: string, argv: string[], name: "managed" | "launch-plan", env: Record<string, string | undefined>): boolean {
   const same = (left: string | undefined, right: string) => left?.toLowerCase() === right.toLowerCase();
-  if (same(path, process.execPath) && same(argv[1], entryCommand("managed", ROOT)[1])) return true;
+  if (same(path, process.execPath) && same(argv[1], entryCommand(name, ROOT)[1])) return true;
   const checkout = env["OVIS_PLUGIN_CHECKOUT"] ?? env["HERDR_PLUGIN_ROOT"];
   if (!checkout) return false;
-  if (same(argv[1], join(checkout, "server", "managed.ts")) && /^bun(\.exe)?$/i.test(basename(path))) return true;
+  if (same(argv[1], join(checkout, ...ENTRIES[name].split("/"))) && /^bun(\.exe)?$/i.test(basename(path))) return true;
   const installed = `${join(checkout, ".ovis", "server").toLowerCase()}${sep}`;
-  return argv[1] === "managed" && path.toLowerCase().startsWith(installed) && /^ovis-server(\.exe)?$/i.test(basename(path));
+  return argv[1] === name && path.toLowerCase().startsWith(installed) && /^ovis-server(\.exe)?$/i.test(basename(path));
 }
 
 /**
  * Returns once the server is gone. It stops answering at once, but its supervisor holds the
  * checkout's lock until the bridge under it exits, and a `start` before then finds that lock,
  * gives up, and leaves nothing running.
+ *
+ * `ifDown` (Ovis for Windows' Start, which stops a recorded server its status read as down): a start
+ * may hold the lifecycle turn while its server comes up, so the server is asked again once this stop
+ * has the turn, and one that answers by then is left running.
  */
-export async function stop(dependencies: StopDependencies = stopDependencies): Promise<number> {
+export async function stop(dependencies: StopDependencies = stopDependencies, { ifDown = false } = {}): Promise<number> {
   if (!existsSync(REQUESTED_STATE_DIR) && recordedPid() === null) {
     process.stdout.write("Ovis is not running\n");
     return 0;
@@ -807,17 +932,34 @@ export async function stop(dependencies: StopDependencies = stopDependencies): P
   }
   try {
     settleStateDir();
+    if (ifDown) {
+      followSavedPort();
+      // the bridge's own answer, as the full one needs herdr: with herdr down the server still runs, and answers again once herdr is back
+      if (await health() || await appOnPort()) {
+        process.stdout.write(`Ovis already running at ${origin}\n`);
+        return 0;
+      }
+    }
     return await stopInTurn(dependencies);
   } finally {
     turn.release();
   }
 }
 
-function recordedWindowsBirth(pid: number): number | null {
+/** Ovis for Windows' Start goes on to start after this line (exit 0); it reports every stop that exits nonzero. */
+function pidReused(pid: number): number {
+  forgetServer(pid);
+  process.stdout.write(`Ovis is not running (pid ${pid} now belongs to another process)\n`);
+  return 0;
+}
+
+/** The owner record start wrote for `pid` on Windows: its creation time, or that it has none, and when it was written. */
+function recordedWindowsOwner(pid: number): { birth: number | null; birthless: boolean; recordedAt: number } | null {
   try {
-    const owner = JSON.parse(readFileSync(OWNER_FILE, "utf8")) as { pid?: unknown; birth?: unknown };
+    const owner = JSON.parse(readFileSync(OWNER_FILE, "utf8")) as { pid?: unknown; birth?: unknown; birth_unknown?: unknown };
+    if (owner.pid !== pid) return null;
     const birth = parseBirth(owner.birth);
-    return owner.pid === pid && birth?.platform === "win32" ? Number(birth.value) : null;
+    return { birth: birth?.platform === "win32" ? Number(birth.value) : null, birthless: owner.birth_unknown === true, recordedAt: statSync(OWNER_FILE).mtimeMs };
   } catch { return null; }
 }
 
@@ -836,10 +978,17 @@ async function stopInTurn(dependencies: StopDependencies): Promise<number> {
     const owner = processes.find(row => row.pid === pid);
     // The identity start recorded (the pid and the creation time Windows gives it) decides, whichever installation
     // folder runs this stop: herdr plugin update builds the new version in a new one while the old server runs on.
-    const birth = recordedWindowsBirth(pid);
+    const record = recordedWindowsOwner(pid);
+    const birth = record?.birth ?? null;
     const identified = owner?.started !== undefined && (birth !== null
       ? owner.started === birth
       : owner.started <= recordedAt && startedByThisPlugin(owner.path ?? "", windowsArgv(owner.commandLine ?? "")));
+    // what recordedServer calls replaced, where the start goes on: a creation time recorded and read that differ, or a
+    // record without one that is from before this boot or older than the process that holds the pid. An unread table proves nothing
+    const reused = birth !== null
+      ? owner?.started !== undefined && owner.started !== birth
+      : record?.birthless === true && owner?.started !== undefined && birthlessReplaced(record.recordedAt, owner.started > record.recordedAt);
+    if (reused) return pidReused(pid);
     if (!owner || !identified
       || !existsSync(PID_FILE) || statSync(PID_FILE).mtimeMs !== recordedAt
       || Number(readFileSync(PID_FILE, "utf8").trim()) !== pid) {
@@ -851,7 +1000,9 @@ async function stopInTurn(dependencies: StopDependencies): Promise<number> {
       return member ? [member] : [];
     })];
     // Windows has no Unix process groups or graceful SIGTERM: include the supervisor and bridge.
-    const killed = dependencies.terminateTree(pid);
+    // a handle whose creation time is not the table's ends nothing and fails the stop, keeping the record: the table's time
+    // (CIM, through local time) can be an hour off the handle's around the end of daylight saving time
+    const killed = dependencies.terminateTree(pid, owner.started);
     if (killed.status !== 0 && recordedPid() !== null) {
       process.stderr.write(`could not stop Ovis: ${killed.error?.message ?? killed.stderr.trim()}\n`);
       return 1;
@@ -884,11 +1035,7 @@ async function stopInTurn(dependencies: StopDependencies): Promise<number> {
     return 0;
   } else {
     // the recorded server is gone and its pid is someone else's now: nothing of ours to signal.
-    if (recordedServer(pid) === "replaced") {
-      forgetServer(pid);
-      process.stdout.write(`Ovis is not running (pid ${pid} now belongs to another process)\n`);
-      return 0;
-    }
+    if (recordedServer(pid) === "replaced") return pidReused(pid);
     if (!provenServer(pid)) {
       if ((liveProcess(pid) ?? dependencies.isAlive(pid)) === false) {
         forgetServer(pid);
@@ -1000,7 +1147,7 @@ async function pair(args: readonly string[], parts?: Awaited<ReturnType<typeof p
         if (!decodeOffer(offer.url)) throw new Error("invalid relay offer URL");
         out.push("", "Ovis relay", link(offer.url), "", qr(offer.url));
       } else {
-        out.push("To turn on Ovis relay: Settings -> Devices and PCs -> Ovis relay.");
+        out.push("To turn on Ovis relay: Settings -> PCs & devices -> Ovis relay.");
       }
     }
   } catch (error) {
@@ -1107,7 +1254,7 @@ async function approvePairings(): Promise<number> {
 /**
  * Runs the release Settings → Updates installed (its scripts/plugin.ts, `active`) with `args` in this terminal, and gives
  * back its exit code: the checkout survives in-app updates, and the release that runs has the command that fits its
- * server. A SIGINT, SIGTERM or SIGHUP sent to this process is passed on, and this process waits for the release, which
+ * server. A start or stop run from that release goes the other way, to its checkout's (releaseCheckout). A SIGINT, SIGTERM or SIGHUP sent to this process is passed on, and this process waits for the release, which
  * ends with it and takes back what it handed out (link's code). A Ctrl+C on the terminal they share reaches the release
  * itself too, so it gets that SIGINT twice: every release ends at the first or catches each (link). On Windows a SIGINT
  * is not passed on: there Bun ends a child outright for any signal it is sent, without the clean-up the release's own
@@ -1116,7 +1263,7 @@ async function approvePairings(): Promise<number> {
  * release left running: Bun runs the listener from the event loop, after `child` is set. A release that could not be
  * started has nothing to pass one on to, and the listeners go on every way out.
  */
-async function handOn(active: string, args: readonly string[]): Promise<number> {
+async function handOn(active: string, args: readonly string[], rebind: Record<string, string> = {}): Promise<number> {
   let child: Bun.Subprocess | undefined;
   const pass = (signal: NodeJS.Signals) => () => { child?.kill(signal); };
   const handlers = { SIGINT: process.platform === "win32" ? () => undefined : pass("SIGINT"), SIGTERM: pass("SIGTERM"), SIGHUP: pass("SIGHUP") } as const;
@@ -1124,7 +1271,7 @@ async function handOn(active: string, args: readonly string[]): Promise<number> 
   try {
     // the merged environment as it is (the release may not find a settings file named by a relative path), and the folder
     // this command was run with apart, to name both where it finds no machine profile (stateDirWayOut)
-    child = Bun.spawn([process.execPath, active, ...args], { cwd: ROOT, windowsHide: true, env: { ...env, [GIVEN_STATE_DIR_VARIABLE]: GIVEN_STATE_DIR }, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
+    child = Bun.spawn([process.execPath, active, ...args], { cwd: ROOT, windowsHide: true, env: { ...env, [GIVEN_STATE_DIR_VARIABLE]: GIVEN_STATE_DIR, ...rebind }, stdin: "inherit", stdout: "inherit", stderr: "inherit" });
     return await child.exited;
   } finally {
     for (const [signal, handler] of Object.entries(handlers)) process.off(signal, handler);
@@ -1379,30 +1526,21 @@ const deviceLine = (title: string, devices: readonly ShownDevice[]): string => {
   return `${title}: ${devices.length === 0 ? "none" : devices.map((device) => `${plain(device.label)} (${plain(device.id)})`).join(", ")}\n`;
 };
 
-/** What a PC pinned to its account's signed list says of it (GET /api/account/status `list`): the list, where the PC stands in it, and why it lets nobody in when it does not. */
-interface ListSummary { readonly pinned_list: string; readonly standing: string | null; readonly reason: string | null }
-
-const listSummaryOf = (value: unknown): ListSummary | null => {
-  const { pinned_list, standing, reason } = (typeof value === "object" && value !== null ? value : {}) as Record<string, unknown>;
-  return typeof pinned_list === "string" && (standing === null || typeof standing === "string") && (reason === null || typeof reason === "string") ? { pinned_list, standing, reason } : null;
-};
-
 /**
  * This PC's account as `GET /api/account/status` tells its owner; null where that does not answer. `problem`: the PC
  * answered that it cannot read its own account state, and said what (a file, a folder): it then tells nothing else.
  */
-async function accountTold(): Promise<{ readonly account: string | null; readonly members: number; readonly waiting: boolean | null; readonly list: ListSummary | null; readonly scale: number | null } | { readonly problem: string } | null> {
+async function accountTold(): Promise<{ readonly account: string | null; readonly members: number; readonly waiting: boolean | null } | { readonly problem: string } | null> {
   try {
     const response = await serverFetch("/api/account/status", { signal: AbortSignal.timeout(1500) });
     if (!response.ok) {
       const refused = await response.json().catch(() => null) as { error?: { code?: unknown; reason?: unknown } } | null;
       return refused?.error?.code === "strict" && typeof refused.error.reason === "string" ? { problem: refused.error.reason } : null;
     }
-    const body = await response.json() as { account?: unknown; members?: unknown; waiting_for_add?: unknown; list?: unknown; migrate_time_scale?: unknown };
+    const body = await response.json() as { account?: unknown; members?: unknown; waiting_for_add?: unknown };
     if (!(typeof body.account === "string" || body.account === null) || !Number.isSafeInteger(body.members)) return null;
     // null from a server from before the field
-    return { account: body.account, members: body.members as number, waiting: typeof body.waiting_for_add === "boolean" ? body.waiting_for_add : null, list: listSummaryOf(body.list),
-      scale: Number.isSafeInteger(body.migrate_time_scale) && (body.migrate_time_scale as number) > 1 ? body.migrate_time_scale as number : null };
+    return { account: body.account, members: body.members as number, waiting: typeof body.waiting_for_add === "boolean" ? body.waiting_for_add : null };
   } catch { return null; }
 }
 
@@ -1439,12 +1577,8 @@ async function statusJson(): Promise<number> {
     account: account?.account ?? null,
     account_known: account !== null,
     waiting_for_add: account?.waiting ?? null,
-    // a PC pinned to its account's signed list: the list, where the PC stands in it, and why it lets nobody in when it does not
-    list: account?.list ?? null,
     // the PC cannot read its own account state, and lets only itself in: what it cannot read
     problem: told !== null && "problem" in told ? told.problem : null,
-    // a staging run that turned the waits of a move onto the account's list down (OVIS_LIST_MIGRATE_TIME_SCALE)
-    ...(account?.scale ? { migrate_time_scale: account.scale } : {}),
   })}\n`);
   return 0;
 }
@@ -1571,6 +1705,8 @@ const cliContext = (): CliContext => ({ account: accountOpensAll(), tui: platfor
 // checkout that knows a command from one that predates it: keep each of them named here
 export async function runPlugin(): Promise<void> {
   const words = process.argv.slice(2);
+  // internal (server/supervisor.ts), so it is no command of the CLI's
+  if (words[0] === "launcher-handover") process.exit(await launcherHandover(words.slice(1)));
   if (isBareTui(words)) process.exit(await status());
   const parsed = parseCommand(words, cliContext());
   if (parsed.kind === "help") {
@@ -1592,10 +1728,15 @@ export async function runPlugin(): Promise<void> {
     process.exit(2);
   }
   const { command, args } = parsed;
+  // run from the release Settings → Updates installed: its checkout starts and stops it, as herdr's Start does, so the
+  // server runs and updates that checkout rather than taking the release's folder for it
+  const checkout = command === "start" || command === "stop" ? releaseCheckout(ROOT, port, APP_STATE_DIR) : null;
+  // a HERDR_PLUGIN_ROOT naming the release would make the checkout's run take the release for its root again
+  if (checkout !== null) process.exit(await handOn(join(checkout, "scripts", "plugin.ts"), words, process.env["HERDR_PLUGIN_ROOT"] === undefined ? {} : { HERDR_PLUGIN_ROOT: checkout }));
   switch (command) {
     case "agent": process.exit(await (await import("./plugin-agent.ts")).runAgent(args));
     case "start": process.exit(await start());
-    case "stop": process.exit(await stop());
+    case "stop": process.exit(await stop(stopDependencies, { ifDown: args.includes("--if-down") }));
     case "status": process.exit(await status(args));
     case "pair": process.exit(await pair(args));
     case "link": process.exit(await linkCommand(args));

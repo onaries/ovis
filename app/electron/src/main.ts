@@ -1,5 +1,5 @@
 /** The core and its terminals keep running, as for every hc client. */
-import { app, autoUpdater as squirrel, BrowserWindow, ipcMain, Menu, nativeImage, Notification, powerMonitor, powerSaveBlocker, session, shell, Tray, type MenuItemConstructorOptions } from "electron";
+import { app, autoUpdater as squirrel, BrowserWindow, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, session, shell, Tray, type MenuItemConstructorOptions } from "electron";
 import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readFileSync, rmSync, watch, type FSWatcher, type WriteStream } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,10 +12,11 @@ import { awakeLabel, DESKTOP_ACTIVITY_FILE, holdAwake, readAwakeSettings, readWo
 import { appUpdateState, checkFeeds, checkForUpdates, debInstallCommand, downloadsUpdate, nextOffer, NO_OFFER, readUpdateNotices, stillHeld, UPDATE_CHECK_INTERVAL_MS, updateChannel, updateNotice, updatePlan, writeUpdateNotices, type AppCheck, type AppUpdateState, type CheckOutcome, type FeedSource, type HeldUpdate, type UpdateNotices, type UpdateOffer, type UpdaterEvent } from "./updates.ts";
 import { extractedAppDir, othersRunFrom } from "./appimage.ts";
 import { desktopLocale, desktopText } from "./text.ts";
+import { desktopIconPath, desktopIconTone, isTemplateTrayIcon, latestRefresh, parseWindowsSystemLightTheme, trayIconSize, type DesktopIconTone } from "./desktopIcon.ts";
 import { hideWindow } from "./windowClose.ts";
 import { argvLinkQuery, LINK_SCHEME, openLinkQuery, tellsLink } from "./openLink.ts";
 import { openOutside } from "./openOutside.ts";
-import { choosableLinkBrowser, findBrowsers, linkBrowserChoices, readLinkBrowser, webAddress, writeLinkBrowser, type FoundBrowsers, type LinkBrowser } from "./browsers.ts";
+import { choosableLinkBrowser, findBrowsers, linkBrowserChoices, linkBrowserFor, readLinkBrowser, webAddress, writeLinkBrowser, type FoundBrowsers, type LinkBrowser } from "./browsers.ts";
 import { BrowserTabs, type BrowserBounds } from "./browserTabs.ts";
 import { debuggingSwitch, ownAddresses, readBrowserState } from "./browserState.ts";
 import { homedir, networkInterfaces } from "node:os";
@@ -61,7 +62,32 @@ const stateDir = process.env["OVIS_STATE_DIR"] || join(app.getPath("userData"), 
 const connectPage = join(app.getAppPath(), "renderer", "connect.html");
 const connectPageUrl = pathToFileURL(connectPage).href;
 const preload = join(app.getAppPath(), "out", "preload.js");
-const iconPath = app.isPackaged ? join(process.resourcesPath, "icon.png") : join(app.getAppPath(), "..", "assets", "icon-only.png");
+let iconTone: DesktopIconTone = process.platform === "darwin" ? "dark" : "light";
+
+function currentIconPath(tone: DesktopIconTone = iconTone): string {
+  return desktopIconPath({ packaged: app.isPackaged, resourcesPath: process.resourcesPath, appPath: app.getAppPath(), tone });
+}
+
+function trayIconImage(tone: DesktopIconTone = iconTone): Electron.NativeImage {
+  const size = trayIconSize(process.platform);
+  const image = nativeImage.createFromPath(currentIconPath(tone)).resize({ width: size, height: size });
+  if (isTemplateTrayIcon(process.platform)) image.setTemplateImage(true);
+  return image;
+}
+
+async function readWindowsSystemLightTheme(): Promise<boolean | null> {
+  if (process.platform !== "win32") return null;
+  const { code, out } = await programOutput("reg.exe", ["query", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", "/v", "SystemUsesLightTheme"], 3_000);
+  return code === 0 ? parseWindowsSystemLightTheme(out) : null;
+}
+
+const refreshDesktopIcon = latestRefresh(readWindowsSystemLightTheme, (systemLightTheme) => {
+  const next = desktopIconTone({ platform: process.platform, systemLightTheme, shouldUseDarkColors: nativeTheme.shouldUseDarkColors });
+  if (next === iconTone) return;
+  iconTone = next;
+  tray?.setImage(trayIconImage(next));
+  if (process.platform !== "darwin") window?.setIcon(nativeImage.createFromPath(currentIconPath(next)));
+});
 
 let window: BrowserWindow | null = null;
 let cancelHide: (() => void) | null = null;
@@ -88,7 +114,9 @@ let awake = readAwakeSettings(awakePath);
 let awakeBlocker: number | null = null;
 let awakeWorking = 0;
 const linkBrowserPath = join(app.getPath("userData"), "link-browser.json");
-let linkBrowser = readLinkBrowser(linkBrowserPath);
+let savedLinkBrowser = readLinkBrowser(linkBrowserPath);
+/** the browser web links open in now: turning the built-in browser on makes it that browser until Settings chooses another */
+const linkBrowser = () => linkBrowserFor(savedLinkBrowser, browser !== null);
 let browsersFound: Promise<FoundBrowsers> | null = null;
 let text = desktopText("en");
 /** the pane an `ovis://open` link names (openLink.ts), as its query: told to the server's page once it shows */
@@ -360,9 +388,10 @@ function createWindow(): void {
     backgroundColor: "#12100e",
     autoHideMenuBar: true,
     show: false,
-    ...(process.platform === "linux" ? { icon: iconPath } : {}),
+    ...(process.platform !== "darwin" ? { icon: currentIconPath() } : {}),
     webPreferences: { preload, contextIsolation: true, sandbox: true, nodeIntegration: false },
   });
+  keepMenuBarHidden(window);
   window.once("ready-to-show", () => window?.show());
   window.on("close", (event) => {
     if (quitting) return;
@@ -390,13 +419,25 @@ function guard(contents: Electron.WebContents, blank?: BrowserWindow): void {
     openOutside(url);
     return { action: "deny" };
   });
-  contents.on("did-create-window", (child, { url }) => guard(child.webContents, url === "about:blank" ? child : undefined));
+  contents.on("did-create-window", (child, { url }) => {
+    keepMenuBarHidden(child);
+    guard(child.webContents, url === "about:blank" ? child : undefined);
+  });
   contents.on("will-navigate", (event, url) => {
     if (ours(url) || url === connectPageUrl) return;
     event.preventDefault();
     openOutside(url);
     blank?.close();
   });
+}
+
+/**
+ * Linux and Windows: the window starts with its menu bar hidden (autoHideMenuBar), and a lone Alt
+ * would then show it and give it the keys that follow, which a terminal's Alt chords need. Its
+ * items keep their shortcuts, and Open in Browser and Quit are in the tray.
+ */
+function keepMenuBarHidden(win: BrowserWindow): void {
+  win.setAutoHideMenuBar(false);
 }
 
 /** the browsers as last found, or found now: Settings finds them again each time it lists them */
@@ -411,7 +452,7 @@ function browsers(again = false): Promise<FoundBrowsers> {
  */
 async function openWebLink(url: string): Promise<void> {
   const address = webAddress(url);
-  const chosen = linkBrowser;
+  const chosen = linkBrowser();
   if (address === null || chosen === null) return openOutside(url);
   if (chosen === BUILT_IN_LINK_BROWSER) return openInBuiltIn(address);
   const browser = (await browsers()).browsers.find((found) => found.id === chosen);
@@ -463,7 +504,7 @@ async function showBuiltInLink(address: string, stillAllowed = () => true): Prom
 
 function openInstead(browser: LinkBrowser | null, address: string): void {
   openOutside(address);
-  updateLog(`The browser chosen for links (${browser?.name ?? linkBrowser}) could not open a link: the system browser opened it.`);
+  updateLog(`The browser chosen for links (${browser?.name ?? linkBrowser()}) could not open a link: the system browser opened it.`);
   if (!Notification.isSupported()) return;
   new Notification({ title: text("The link opened in the system browser"), body: browser ? text("{name} could not open it.", { name: browser.name }) : text("The browser chosen for links is no longer on this computer."), silent: true }).show();
 }
@@ -515,8 +556,7 @@ function rebuildTrayMenu(): void {
 }
 
 function createTray(): void {
-  const image = nativeImage.createFromPath(iconPath).resize({ width: process.platform === "darwin" ? 18 : 24 });
-  tray = new Tray(image);
+  tray = new Tray(trayIconImage());
   tray.setToolTip("Ovis");
   tray.on("click", showWindow);
   rebuildTrayMenu();
@@ -628,7 +668,7 @@ function announceUpdate(): void {
     body: text("Restart to update."),
     silent: true,
     // a Linux desktop draws the app's own icon only for an installed package
-    ...(process.platform === "linux" ? { icon: nativeImage.createFromPath(iconPath).resize({ width: 128 }) } : {}),
+    ...(process.platform === "linux" ? { icon: nativeImage.createFromPath(currentIconPath()).resize({ width: 128 }) } : {}),
   });
   updateNotification?.close();
   updateNotification = notification;
@@ -853,20 +893,20 @@ if (!app.requestSingleInstanceLock()) {
   ipcMain.handle("ovis:browsers", async (event) => {
     if (!serverPage(event.senderFrame)) return null;
     const found = await browsers(true);
-    return { browsers: linkBrowserChoices(found.browsers, browser !== null), systemDefault: found.systemDefault, chosen: linkBrowser };
+    return { browsers: linkBrowserChoices(found.browsers, browser !== null), systemDefault: found.systemDefault, chosen: linkBrowser() };
   });
   ipcMain.handle("ovis:browser-choose", async (event, id: unknown) => {
     if (!serverPage(event.senderFrame)) throw new Error("Choosing a browser is not offered here");
     if (!choosableLinkBrowser(id, (await browsers()).browsers, browser !== null)) throw new Error("That browser is not on this computer");
     writeLinkBrowser(linkBrowserPath, id);
-    linkBrowser = id;
+    savedLinkBrowser = id;
   });
   ipcMain.on("ovis:browser-open", (event, url: unknown) => {
     if (serverPage(event.senderFrame) && typeof url === "string") void openWebLink(url);
   });
   // Only our own desktop window can forward a link, and only into the separate browser profile.
   const canForward = (event: Electron.IpcMainEvent | Electron.IpcMainInvokeEvent) => event.sender === window?.webContents
-    && serverPage(event.senderFrame) && linkBrowser === BUILT_IN_LINK_BROWSER && browser !== null && tabsShowable;
+    && serverPage(event.senderFrame) && linkBrowser() === BUILT_IN_LINK_BROWSER && browser !== null && tabsShowable;
   ipcMain.on("ovis:browser-can-forward", (event) => { event.returnValue = canForward(event); });
   ipcMain.handle("ovis:browser-open-forwarded", async (event, url: unknown) => {
     if (!canForward(event) || typeof url !== "string") return false;
@@ -923,6 +963,18 @@ if (!app.requestSingleInstanceLock()) {
     const tab = tabId(id);
     if (tab !== null && typeof held === "boolean") browserFor(event)?.hold(tab, held);
   });
+  ipcMain.handle("ovis:tabs-pick", (event, id: unknown) => {
+    const tabs = browserFor(event), tab = tabId(id);
+    if (!tabs || tab === null || !steered(tabs, tab)) return null;
+    return tabs.pick(tab);
+  });
+  ipcMain.on("ovis:tabs-pick-cancel", (event, id: unknown) => {
+    const tabs = browserFor(event);
+    if (!tabs) return;
+    const tab = id === undefined ? undefined : tabId(id);
+    if (id !== undefined && tab === null) return;
+    tabs.cancelPick(tab ?? undefined);
+  });
   app.on("before-quit", (event) => {
     if (stopped) return;
     event.preventDefault();
@@ -958,11 +1010,14 @@ if (!app.requestSingleInstanceLock()) {
     pendingLink ??= argvLinkQuery(process.argv);
     writeCommand();
     // found before the first link: on Windows that takes several registry reads
-    if (linkBrowser !== null) void browsers();
+    if (savedLinkBrowser) void browsers();
     allowPermissions();
+    iconTone = desktopIconTone({ platform: process.platform, systemLightTheme: null, shouldUseDarkColors: nativeTheme.shouldUseDarkColors });
     createMenu();
     createWindow();
     createTray();
+    void refreshDesktopIcon();
+    nativeTheme.on("updated", () => void refreshDesktopIcon());
     setInterval(updateAwake, 5_000);
     powerMonitor.on("on-ac", updateAwake);
     powerMonitor.on("on-battery", updateAwake);

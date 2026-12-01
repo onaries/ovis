@@ -5,12 +5,22 @@ import { ChevronDown, ChevronRight, Minus, Plus, RotateCcw, type LucideIcon } fr
 import { DEFAULT_SETTINGS, useSettings, type Settings } from "../lib/settings.ts";
 import { useT } from "../lib/i18n.ts";
 import { focusInOtherModal } from "../lib/useFocusTrap.ts";
+import { useMediaQuery } from "../lib/useMediaQuery.ts";
 
 import "./SettingsControls.css";
 
 export const SettingsQuery = createContext<readonly string[]>([]);
 
 export const SettingsBare = createContext<boolean | "rows">(false);
+
+/**
+ * A touch screen with a phone's short side (500px or less; the smallest tablet's is 744), in either orientation:
+ * no wheel, no keyboard, no large screen.
+ */
+const TOUCH_PHONE_QUERY = "(pointer: coarse) and (max-width: 500px), (pointer: coarse) and (max-height: 500px)";
+
+/** Settings a phone cannot use are left out there, without a word about why. */
+export const useTouchPhone = (): boolean => useMediaQuery(TOUCH_PHONE_QUERY);
 
 const folded = (text: string): string => text.normalize("NFKC").toLocaleLowerCase();
 
@@ -328,6 +338,10 @@ function RowSentence({ row, drawn, children }: { row: HTMLElement; drawn: RefObj
       window.removeEventListener("resize", place);
     };
   }, [row, drawn]);
+  // a copy made while its sentence is already scrolled starts where the sentence is, not at its top
+  useLayoutEffect(() => {
+    if (copy.current && box.current) copy.current.scrollTop = box.current.scrollTop;
+  }, [at]);
   const cut = at === null || at.holes.length === 0 ? undefined
     : `path(evenodd, "M0 0H${at.width}V${at.height}H0Z${at.holes.map((hole) => ` M${hole.left} ${hole.top}H${hole.right}V${hole.bottom}H${hole.left}Z`).join("")}")`;
   return createPortal(
@@ -355,10 +369,12 @@ function describedByRow(children: ReactNode, sentence: string | undefined): Reac
   });
 }
 
-export function SettingsRow({ label, description, keywords, held = false, htmlFor, wide = false, reset, onReset, resetAlso, icon: Icon, preview, condition, children }: { label: string; description?: ReactNode; keywords?: string; held?: boolean; htmlFor?: string; wide?: boolean; reset?: readonly (keyof Settings)[];
+export function SettingsRow({ label, description, keywords, held = false, htmlFor, wide = false, reset, onReset, resetAlso, icon: Icon, mark, preview, condition, children }: { label: string; description?: ReactNode; keywords?: string; held?: boolean; htmlFor?: string; wide?: boolean; reset?: readonly (keyof Settings)[];
   onReset?: () => void;
   resetAlso?: { changed: boolean; restore: () => void };
   icon?: LucideIcon;
+  /** an agent's own mark in the icon's place (Settings → Permissions, Models, Browser) */
+  mark?: ReactNode;
   preview?: ReactNode;
   condition?: ReactNode;
   children: ReactNode }) {
@@ -381,10 +397,10 @@ export function SettingsRow({ label, description, keywords, held = false, htmlFo
   const label_ = htmlFor !== undefined ? <label className="settings-label" htmlFor={htmlFor}>{label}</label> : <span className="settings-label">{label}</span>;
   return (
     <div ref={sentence.row} className={`settings-row${wide ? " is-wide" : ""}${sentence.opened ? " is-explained" : ""}`} data-setting="" {...sentence.rowEvents}>
-      <div className={`settings-row-text${Icon !== undefined ? " has-icon" : ""}`}>
-        {changed || Icon !== undefined ? (
+      <div className={`settings-row-text${Icon !== undefined || mark !== undefined ? " has-icon" : ""}`}>
+        {changed || Icon !== undefined || mark !== undefined ? (
           <span className="settings-label-line">
-            {Icon !== undefined && <Icon className="settings-row-icon" aria-hidden="true" />}
+            {mark !== undefined ? <span className="settings-row-icon settings-row-mark" aria-hidden="true">{mark}</span> : Icon !== undefined && <Icon className="settings-row-icon" aria-hidden="true" />}
             {label_}
             {changed && <button type="button" className="settings-reset" title={t("Restore defaults")} aria-label={`${t("Restore defaults")}: ${label}`} onClick={(event) => {
               event.currentTarget.closest(".settings-row")?.querySelector<HTMLElement>("input:not(:disabled), select:not(:disabled), [role='radio'], button:not(.settings-reset):not(:disabled)")?.focus();

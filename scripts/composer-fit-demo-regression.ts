@@ -2,11 +2,119 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium } from "playwright-core";
+import { chromium, type Page } from "playwright-core";
 import panes from "../site/demo/fixtures/panes.json";
 import { composerFitDemo, draft, drawn, LONG_MODEL, measure, upload, type Case, type Draw } from "./composer-fit-harness.ts";
 import { openSettingsPage } from "./settings-page.ts";
 import { chromePath } from "./chrome-path.ts";
+
+/** Count the composer's height-measure body: scrollHeight reads on the hidden measure field, and
+ *  the textarea's height writes. The body reads scrollHeight (a property, not a method) and never
+ *  calls getBoundingClientRect on the textarea, so the count is taken at the read and the write. */
+const countMeasures = (page: Page) => page.evaluate(() => {
+  const measure = document.querySelector<HTMLTextAreaElement>(".composer-measure")!;
+  const text = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+  const counts = { reads: 0, writes: 0 };
+  Object.assign(window, { fitMeasureCounts: counts });
+  let proto: object | null = measure;
+  let descriptor: PropertyDescriptor | undefined;
+  while (proto !== null && (descriptor = Object.getOwnPropertyDescriptor(proto, "scrollHeight")) === undefined) proto = Object.getPrototypeOf(proto);
+  if (descriptor === undefined || descriptor.get === undefined) throw new Error("scrollHeight is not an accessor");
+  const read = descriptor.get;
+  Object.defineProperty(proto!, "scrollHeight", { configurable: true, get(this: Element) {
+    if (this === measure) counts.reads++;
+    return read.call(this);
+  } });
+  const style = CSSStyleDeclaration.prototype;
+  const height = Object.getOwnPropertyDescriptor(style, "height");
+  const get = height?.get ?? function(this: CSSStyleDeclaration) { return this.getPropertyValue("height"); };
+  const set = height?.set ?? function(this: CSSStyleDeclaration, value: string) { this.setProperty("height", value); };
+  Object.defineProperty(style, "height", { configurable: true, get, set(this: CSSStyleDeclaration, value: string) {
+    set.call(this, value);
+    if (this === text.style) counts.writes++;
+  } });
+});
+
+type Box = { left: number; top: number; right: number; bottom: number };
+
+/** Where an element's `::before` or `::after` is drawn (no DOM call measures a pseudo-element), in viewport px; null while it draws none. */
+const pseudoBox = async (page: Page, selector: string, part: "before" | "after"): Promise<Box | null> => {
+  const cdp = await page.context().newCDPSession(page);
+  try {
+    const { root } = await cdp.send("DOM.getDocument", { depth: 0 });
+    const { nodeId } = await cdp.send("DOM.querySelector", { nodeId: root.nodeId, selector });
+    const { node } = await cdp.send("DOM.describeNode", { nodeId, depth: 1 });
+    const drawn = node.pseudoElements?.find((pseudo) => pseudo.pseudoType === part);
+    if (drawn === undefined) return null;
+    const { model } = await cdp.send("DOM.getBoxModel", { backendNodeId: drawn.backendNodeId });
+    const [left = 0, top = 0, right = 0, , , bottom = 0] = model.border;
+    return { left, top, right, bottom };
+  } finally {
+    await cdp.detach();
+  }
+};
+
+/** The context ring's number, which is its `::after`. */
+const ringNumberBox = (page: Page): Promise<Box | null> => pseudoBox(page, ".composer-context", "after");
+
+/**
+ * A tap on a phone's context ring, with a draft written (#5020). A touch screen has no hover and no focus to read the
+ * number by: the tap opens it over the ring's row and inside the card, takes no room in the row and leaves the focus
+ * where it is, so the keyboard stays up. A tap outside the ring then only takes the number away: Send, under that tap,
+ * sends nothing.
+ */
+const ringTap = async (page: Page, what: string): Promise<void> => {
+  const ring = page.locator(".composer-context");
+  const text = page.getByRole("textbox", { name: "Message", exact: true });
+  const sends = (): Promise<number> => page.evaluate(() => (window as unknown as { fitSubmitCount?: number }).fitSubmitCount ?? 0);
+  const row = await measure(page);
+  await ring.tap();
+  await page.locator('.composer-context[aria-expanded="true"]').waitFor();
+  assert.deepEqual(await ring.evaluate((node) => [getComputedStyle(node, "::after").content === JSON.stringify(node.getAttribute("data-tooltip")), document.activeElement?.classList.contains("composer-text") === true]),
+    [true, true], `${what}: a tap draws the ring's number and leaves the focus in the message box`);
+  assert.equal(await ring.evaluate((node) => {
+    for (let box: Element | null = node; box && !box.classList.contains("composer-surface"); box = box.parentElement) if (getComputedStyle(box).position !== "static") return false;
+    return true;
+  }), true, `${what}: the card places the number: neither the ring nor a box between them is positioned, so none of them clips it or bounds its width`);
+  const [number, glyph, card] = [await ringNumberBox(page), await ring.boundingBox(), await page.locator(".composer-surface").boundingBox()];
+  assert.ok(number && glyph && card && number.left >= card.x && number.right <= card.x + card.width && number.top >= card.y && number.bottom <= glyph.y,
+    `${what}: the number stands over the ring's row and inside the card: ${JSON.stringify({ number, glyph, card })}`);
+  const open = await measure(page);
+  assert.equal(open.draw, row.draw, `${what}: the open number leaves the row as drawn`);
+  assert.equal(open.card.height, row.card.height);
+  const held = [await text.inputValue(), await sends()];
+  await page.locator(".composer-send").tap();
+  await page.locator('.composer-context[aria-expanded="false"]').waitFor();
+  assert.equal(await ringNumberBox(page), null, `${what}: a tap outside the ring takes its number away`);
+  assert.deepEqual([await text.inputValue(), await sends()], held, `${what}: and does nothing else: Send, under that tap, sent nothing`);
+};
+
+/**
+ * A phone's model switch and its context ring, side by side in one pill, with a draft written (#5020). Each answers its
+ * own tap: one on the model's name opens the picker and no number, one on the ring shows its number and no picker. What
+ * a finger reaches of each is its `::before`, drawn no larger than the control: the two share no point, the ring's none
+ * with Send either, and each is as tall as Send, the row's touch target.
+ */
+const modelAndRingTaps = async (page: Page, what: string): Promise<void> => {
+  const ring = page.locator(".composer-context");
+  const picker = page.locator(".composer-model-menu");
+  await page.locator(".composer-model-switch").waitFor();
+  await drawn(page, (await measure(page)).draw as Draw, `${what}, a model to pick`);
+  await page.locator(".composer-model").tap({ timeout: 5_000 });
+  await picker.waitFor({ timeout: 5_000 }).catch(async () => assert.fail(`${what}: a tap on the model's name opens no picker; the ring's number is ${await ring.getAttribute("aria-expanded") === "true" ? "shown" : "not shown"}`));
+  assert.equal(await ring.getAttribute("aria-expanded"), "false", `${what}: a tap on the model's name opens the picker and no number`);
+  await page.keyboard.press("Escape");
+  await picker.waitFor({ state: "detached" });
+  await ring.tap({ timeout: 5_000 });
+  await page.locator('.composer-context[aria-expanded="true"]').waitFor({ timeout: 5_000 }).catch(async () => assert.fail(`${what}: a tap on the ring shows no number; the picker is ${await picker.count() > 0 ? "open" : "closed"}`));
+  assert.equal(await picker.count(), 0, `${what}: a tap on the ring shows its number and opens no picker`);
+  const [model, context, send] = [await pseudoBox(page, ".composer-model-switch", "before"), await pseudoBox(page, ".composer-context", "before"), await page.locator(".composer-send").boundingBox()];
+  assert.ok(model && context && send, `${what}: the model switch and the ring each draw a hit area, beside Send: ${JSON.stringify({ model, context, send })}`);
+  const shared = (one: Box, other: Box): boolean => Math.min(one.right, other.right) - Math.max(one.left, other.left) > 0.5 && Math.min(one.bottom, other.bottom) - Math.max(one.top, other.top) > 0.5;
+  assert.equal(shared(model, context), false, `${what}: the model switch's hit area and the ring's share no point: ${JSON.stringify({ model, context })}`);
+  assert.equal(shared(context, { left: send.x, top: send.y, right: send.x + send.width, bottom: send.y + send.height }), false, `${what}: nor do the ring's and Send: ${JSON.stringify({ context, send })}`);
+  assert.ok(model.bottom - model.top >= send.height - 0.5 && context.bottom - context.top >= send.height - 0.5, `${what}: each hit area is as tall as Send: ${JSON.stringify({ model, context, send })}`);
+};
 
 const repo = join(import.meta.dir, "..");
 const app = mkdtempSync(join(tmpdir(), "herdr-composer-fit-demo-"));
@@ -25,6 +133,110 @@ try {
         await page.evaluate(() => (window as any).fitReply(true));
         await page.locator(".composer-stop").waitFor();
       });
+      // A burst of characters within one frame is measured once, not once per keystroke: the composer
+      // coalesces the text-driven measure into a single requestAnimationFrame. The measure body reads
+      // scrollHeight on the hidden measurement field (it never calls getBoundingClientRect on the
+      // textarea), so the count is taken there, with the textarea's height write as a cross-check.
+      for (const width of [390, 1440]) await withCard(browser, width, { model: LONG_MODEL }, async (page) => {
+        const box = page.getByRole("textbox", { name: "Message", exact: true });
+        // start non-empty: the empty↔non-empty transition is a rare path (the placeholder dep) and is
+        // measured synchronously by design, so the burst must be incremental typing
+        await box.fill("seed");
+        await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+        await countMeasures(page);
+        // ten characters in one task, inside one frame: no inter-input wait, so a burst spread across
+        // frames cannot pass this
+        await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => {
+          const text = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+          const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+          const base = text.value;
+          for (let i = 1; i <= 10; i++) {
+            set.call(text, base + "x".repeat(i));
+            text.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "x" }));
+          }
+          done();
+        })));
+        await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+        const counts = await page.evaluate(() => (window as unknown as { fitMeasureCounts: { reads: number; writes: number } }).fitMeasureCounts);
+        assert.equal(counts.reads, 1, `${width}px: a ten-character burst measures the composer once, not once per keystroke`);
+        assert.equal(counts.writes, 1, `${width}px: and writes the textarea's height once`);
+        // the final height is the one the un-coalesced code would produce: a fresh measure of the final text
+        const final = await page.evaluate(() => {
+          const text = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+          const measure = document.querySelector<HTMLTextAreaElement>(".composer-measure")!;
+          const clone = measure.cloneNode(true) as HTMLTextAreaElement;
+          clone.value = text.value;
+          measure.parentElement!.appendChild(clone);
+          const height = clone.scrollHeight;
+          clone.remove();
+          return { style: text.style.height, manual: `${height}px`, value: text.value };
+        });
+        assert.ok(final.style !== "", `${width}px: the burst leaves a height on the textarea`);
+        assert.equal(final.style, final.manual, `${width}px: the burst's final height is a fresh measure of its text`);
+        // the id is cleared inside the frame's own callback, so the next keystroke re-arms
+        await page.evaluate(() => {
+          const text = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+          const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+          set.call(text, text.value + "y");
+          text.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "y" }));
+        });
+        await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+        const after = await page.evaluate(() => (window as unknown as { fitMeasureCounts: { reads: number } }).fitMeasureCounts);
+        assert.equal(after.reads, 2, `${width}px: a keystroke after the frame re-arms the coalesced measure`);
+      });
+      console.log("PASS a keystroke burst is measured once per frame, its final height is a fresh measure, and the next keystroke re-arms");
+
+      // The rare paths stay synchronous: a placeholder change (the empty box's suggestion) writes the
+      // height in the commit's layout phase, before the next frame, not through the coalesced frame.
+      await withCard(browser, 390, { model: LONG_MODEL, suggestion: null }, async (page) => {
+        const box = page.getByRole("textbox", { name: "Message", exact: true });
+        await box.fill("");
+        await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+        await page.evaluate(() => {
+          const text = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+          const measure = document.querySelector<HTMLTextAreaElement>(".composer-measure")!;
+          const writes: string[] = [];
+          Object.assign(window, { fitPlaceholderWrites: writes, fitPlaceholderSync: -1 });
+          const style = CSSStyleDeclaration.prototype;
+          const height = Object.getOwnPropertyDescriptor(style, "height");
+          const get = height?.get ?? function(this: CSSStyleDeclaration) { return this.getPropertyValue("height"); };
+          const set = height?.set ?? function(this: CSSStyleDeclaration, value: string) { this.setProperty("height", value); };
+          Object.defineProperty(style, "height", { configurable: true, get, set(this: CSSStyleDeclaration, value: string) {
+            set.call(this, value);
+            if (this === text.style) writes.push(value);
+          } });
+          // the observer's callback is a microtask after the placeholder mutation and before the next
+          // frame: a write it can already see was made in the commit's layout phase
+          new MutationObserver(() => { (window as unknown as { fitPlaceholderSync: number }).fitPlaceholderSync = writes.length; })
+            .observe(measure, { attributes: true, attributeFilter: ["placeholder"] });
+        });
+        await page.evaluate(() => { (window as unknown as { fitCase: Case }).fitCase.suggestion = "A much longer suggestion that wraps onto more than one line in the composer box"; });
+        await page.waitForFunction(() => document.querySelector<HTMLTextAreaElement>(".composer-measure")?.placeholder.startsWith("A much longer"), undefined, { timeout: 5_000 });
+        const sync = await page.evaluate(() => (window as unknown as { fitPlaceholderSync: number }).fitPlaceholderSync);
+        assert.ok(sync >= 1, `a placeholder change writes the height synchronously, in the commit's layout phase: ${sync}`);
+      });
+      console.log("PASS a placeholder change resizes the composer synchronously, not through the coalesced frame");
+
+      // A synchronous rare path drops a pending coalesced frame: the empty→non-empty transition changes
+      // the placeholder dep, so the rare effect measures once and cancels the frame the text effect
+      // scheduled. Without the cancel the frame would measure a second time.
+      await withCard(browser, 390, { model: LONG_MODEL }, async (page) => {
+        const box = page.getByRole("textbox", { name: "Message", exact: true });
+        await box.fill("");
+        await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+        await countMeasures(page);
+        await page.evaluate(() => {
+          const text = document.querySelector<HTMLTextAreaElement>(".composer-text")!;
+          const set = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+          set.call(text, "x");
+          text.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: "x" }));
+        });
+        await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+        const reads = await page.evaluate(() => (window as unknown as { fitMeasureCounts: { reads: number } }).fitMeasureCounts.reads);
+        assert.equal(reads, 1, "the empty→non-empty rare path measures once and cancels the pending coalesced frame");
+      });
+      console.log("PASS a synchronous rare path cancels the pending coalesced frame instead of measuring twice");
+
       // plan mode is the one mode drawn: on a phone an icon named for it, on a desktop its name in words, whole in the row
       // at every width, with or without the plan chip, also with the chip's step in progress (which steps out where the
       // mode needs its room); every other mode draws nothing
@@ -173,9 +385,10 @@ try {
       for (const agent of ["claude", "codex"] as const) for (const width of [350, 390, 800, 1440]) for (const mic of [false, true]) await withCard(browser, width, { agent, model: "gpt-5.6", mic }, async (page) => {
         const rest = await measure(page);
         assert.ok(rest.stop && !rest.send && !rest.sendOptions && !rest.queue, JSON.stringify(rest));
-        assert.equal(await page.locator(".composer-context").evaluate((node, desktop) =>
-          node.tagName === "SPAN" && node.getAttribute("title")?.includes("%") === true && !node.hasAttribute("aria-expanded") && node.hasAttribute("tabindex") === desktop && (!desktop || node.tabIndex === 0), width >= 800), true,
-          width >= 800 ? "the context ring is keyboard-focusable without expanding inline" : "a phone keeps the context ring out of the tab order");
+        assert.equal(await page.locator(".composer-context").evaluate((node, desktop) => node.getAttribute("title")?.includes("%") === true && (desktop
+          ? node.tagName === "SPAN" && !node.hasAttribute("aria-expanded") && node.hasAttribute("tabindex") && node.tabIndex === 0
+          : node.tagName === "BUTTON" && node.getAttribute("aria-expanded") === "false" && node.textContent?.includes("%") === true), width >= 800), true,
+          width >= 800 ? "the context ring is keyboard-focusable without expanding inline" : "a phone's context ring is a button named by its number, closed until it is pressed");
         await draft(page);
         const row = await measure(page);
         await drawn(page, row.draw as Draw, `${agent} ${width}px, a written follow-up`);
@@ -203,10 +416,25 @@ try {
           assert.equal(pressed.draw, row.draw, `${agent} ${width}px: a press on the ring leaves the row as drawn`);
           assert.equal(pressed.card.height, row.card.height);
           assert.equal(await page.locator(".composer-context-text").count(), 0, "a press opens no context number");
+        } else {
+          await ringTap(page, `${agent} ${width}px`);
         }
         await page.getByRole("textbox", { name: "Message", exact: true }).fill("");
         assert.equal((await measure(page)).stop, true);
       });
+      // the narrowest phone, where the model has stepped out of the row and the ring stands bare beside Send
+      await withCard(browser, 320, { model: LONG_MODEL }, async (page) => {
+        await draft(page);
+        await ringTap(page, "320px");
+      });
+      console.log("PASS a tap opens a phone's context ring over its row and inside the card at 320, 350 and 390px, and a tap outside it only closes it");
+      // an agent that lists its models (a Codex Ovis started): the name is then a button, next to the ring. The Flip's
+      // cover screen is the shortest of the three
+      for (const [width, height] of [[390, 844], [360, 800], [360, 374]] as const) await withCard(browser, width, { agent: "codex", model: "gpt-5.6", models: [{ id: "gpt-5.6", label: "GPT-5.6" }, { id: "gpt-5.6-mini", label: "GPT-5.6 mini" }], height }, async (page) => {
+        await draft(page);
+        await modelAndRingTaps(page, `${width}x${height}px`);
+      });
+      console.log("PASS a phone's model switch and context ring each answer their own tap at 390x844, 360x800 and 360x374px, and their hit areas share no point");
       for (const agent of ["pi", "omo"] as const) await withCard(browser, 390, { agent, model: LONG_MODEL, mic: true }, async (page) => {
         await draft(page);
         const row = await measure(page);
@@ -353,7 +581,7 @@ try {
       });
       await withCard(browser, 390, { agent: "codex", model: "gpt-5.6", showUsage: true }, async (page) => {
         assert.equal(await page.locator(".composer-status .composer-usage").count(), 0, "mobile omits the desktop quota even when sidebar limits are enabled");
-        assert.equal(await page.locator(".composer-context").evaluate((node) => node.tagName === "SPAN" && !node.hasAttribute("aria-expanded")), true);
+        assert.equal(await page.locator(".composer-context").evaluate((node) => node.tagName === "BUTTON" && node.getAttribute("aria-expanded") === "false"), true);
       });
       for (const [agent, provider, text, account] of [["pi", "openai-codex", "5h 22%", /sam@work\.example/], ["omo", "anthropic-subscription", "5h 38%", /Claude · sam@example\.com/]] as const) {
         await withCard(browser, 1440, { agent, model: "gpt-5.6", provider, showUsage: true }, async (page) => {
@@ -368,7 +596,7 @@ try {
         await page.locator(".composer-status").waitFor();
         assert.equal(await page.locator(".composer-status .composer-usage").count(), 0, "no plan without a provider that names one");
       });
-      console.log("PASS desktop quota is read-only and session-first with weekly fallback; mobile keeps only the inert context ring; a pi pane follows its provider's plan");
+      console.log("PASS desktop quota is read-only and session-first with weekly fallback; mobile keeps only the context ring; a pi pane follows its provider's plan");
     } finally {
       await browser.close();
     }

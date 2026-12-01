@@ -13,7 +13,6 @@ const pending = { state: "pending" } as const;
 type MoveOutcome = AccountMoveAnswer | { readonly error: { readonly code: string; readonly message: string }; readonly status: number };
 const refuse = (code: string, message: string, status = 409): MoveOutcome => ({ error: { code, message }, status });
 const unavailable = () => refuse("account_unavailable", "This PC cannot read its account, relay identity or move journal", 503);
-const listAccount = () => refuse("list_account", "This PC cannot move into or out of an account with a signed list");
 const moved = (account: string): AccountMoveAnswer => ({ state: "moved", account });
 /** The first retry of a move that could not advance; each next one waits twice as long, up to a mailbox pull's period. */
 const RETRY_MS = 1_000;
@@ -64,6 +63,8 @@ export class AccountMove {
     if (stage === "cancel") return held === null ? { state: "aborted", account: into, reason: "cancelled" } : this.cancel(held);
     const binding = devices.standingAccountBinding();
     const pc = relay.publicFields();
+    // an automatic move names the account it saw gone: from any other account (moved meanwhile) it starts nothing
+    if (request.from !== undefined && (held?.from.account ?? binding?.account) !== request.from) return refuse("source_changed", "This PC is no longer in the account it was to move out of");
     // a move under way is finished, or given up, by the journal it wrote: what stands now is the journal's to judge
     if (held !== null) {
       if (stage === "prepare" && !this.committed(held) && pc && binding?.bind_id === held.from.bind_id && pc.server_id === held.server_id) {
@@ -75,7 +76,6 @@ export class AccountMove {
     }
     if (binding?.account === into) return moved(into);
     if (!binding) return refuse("not_in_account", "This PC is not in an account");
-    if (binding.list || devices.listFollowed() || devices.listRemovedFrom(into)) return listAccount();
     if (this.ports.safety?.state().locked) return refuse("locked", "Unlock this PC on its own screen first");
     if (devices.failsClosed || binding.pending || holds.enrolling() || devices.revokeAllError || mailbox.serviceOff() || !pc) return unavailable();
     // the window's ask after a move given up meanwhile (by a retry of the server's own) answers how it ended
@@ -198,7 +198,6 @@ export class AccountMove {
     let listing: string | undefined;
     let pass: Record<string, unknown>;
     try {
-      if (await mailbox.listNamed(intent.into) !== null) return this.abort(intent, "list_account");
       // the destination's admission, taken as soon as it waits: once taken the move only goes forward
       const receipt = await mailbox.admission(intent.into, identity);
       if (receipt?.account === intent.into) listing = receipt.listing_id;
@@ -226,7 +225,6 @@ export class AccountMove {
     const changed = await mailbox.commitMove(intent.from.bind_id, () => this.journal.commit(intent, () => {
       const before = devices.standingAccountBinding();
       if (before?.bind_id !== intent.from.bind_id || relay.currentIdentity()?.server_id !== identity.server_id) return "binding_changed";
-      if (before.list || devices.listFollowed() || devices.listRemovedFrom(intent.into)) return "list_account";
       if (this.stopped || devices.failsClosed || this.ports.safety?.state().locked || this.ports.holds.enrolling() || devices.revokeAllError) return "pending";
       // the pass the destination just issued is the one kept: the switch asks for no second one
       relay.adoptPass(pass, intent.into);

@@ -1,14 +1,15 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from "react";
-import { ArrowLeft, Bell, Bot, NotebookPen, ChevronRight, FlaskConical, Info, Keyboard, MessageSquare, Palette, Search, Smartphone, SquareTerminal, X, type LucideIcon } from "lucide-react";
+import { ArrowLeft, Bell, Bot, Gauge, NotebookPen, ChevronRight, Cpu, FlaskConical, Globe, Info, Keyboard, Layers, MessageSquare, Network, Palette, Server, ShieldCheck, Search, SquareTerminal, X, type LucideIcon } from "lucide-react";
 
 import "./SettingsDialog.css";
 
 import type { AppActions } from "../lib/actions.ts";
-import { useT, type Translate } from "../lib/i18n.ts";
+import { useT } from "../lib/i18n.ts";
 import { focusInOtherModal, useFocusTrap } from "../lib/useFocusTrap.ts";
 import { KeyBarSettings } from "./KeyBarSettings.tsx";
 import { onSettingsHistory, recordSettings, settingsEntry, settingsLevels, type SettingsLevel } from "../lib/settingsHistory.ts";
-import { SettingsQuery, settingsQueryWords } from "./SettingsControls.tsx";
+import { SettingsQuery, settingsQueryWords, useTouchPhone } from "./SettingsControls.tsx";
+import { useSettings } from "../lib/settings.ts";
 import type { UpdatesModel } from "../lib/updates.ts";
 import type { UserError } from "../lib/userError.ts";
 import { type HerdrCoreFacts, type HerdrRuntimeFacts, type Machine, type MachineSettings } from "../../shared/machines.ts";
@@ -26,6 +27,12 @@ import { ExperimentalPage } from "./SettingsExperimentalPage.tsx";
 import { ShortcutsPage } from "./SettingsShortcutsPage.tsx";
 import { DevicesPage } from "./SettingsDevicesPage.tsx";
 import { AboutPage } from "./SettingsAboutPage.tsx";
+import { ThisPcRuntime } from "./SettingsEnvironmentsPage.tsx";
+import { BrowserPage } from "./SettingsBrowserPage.tsx";
+import { ModelsPage, PermissionsPage, UsagePage } from "./SettingsAgentTopics.tsx";
+import { AgentCallsPage } from "./AgentCallsRows.tsx";
+import { useMachineId } from "../lib/machineContext.tsx";
+import { useLocalPcOnWindows } from "../lib/localPlatform.ts";
 import type { MemoryView } from "../../shared/memory.ts";
 import { waitingNotes } from "../lib/memory.ts";
 import { useSheetSwipe } from "../lib/sheets.ts";
@@ -84,32 +91,46 @@ function openFolds(group: HTMLElement): void {
   for (let fold = group.closest("details"); fold !== null; fold = fold.parentElement?.closest("details") ?? null) fold.open = true;
 }
 
-export const PAGES: readonly { id: SettingsPage; icon: LucideIcon }[] = [
-  { id: "appearance", icon: Palette },
-  { id: "chat", icon: MessageSquare },
-  { id: "terminal", icon: SquareTerminal },
-  { id: "alerts", icon: Bell },
-  { id: "agents", icon: Bot },
-  { id: "memory", icon: NotebookPen },
-  { id: "shortcuts", icon: Keyboard },
-  { id: "devices", icon: Smartphone },
-  { id: "experimental", icon: FlaskConical },
-  { id: "about", icon: Info },
+/** The menu's groups, in order (T3 Code's settings sidebar): the first and the last go without a heading */
+type PageGroup = "general" | "agents" | "connections" | "more";
+
+const PAGES: readonly { id: SettingsPage; icon: LucideIcon; group: PageGroup }[] = [
+  { id: "appearance", icon: Palette, group: "general" },
+  { id: "chat", icon: MessageSquare, group: "general" },
+  { id: "terminal", icon: SquareTerminal, group: "general" },
+  { id: "alerts", icon: Bell, group: "general" },
+  { id: "shortcuts", icon: Keyboard, group: "general" },
+  { id: "agents", icon: Bot, group: "agents" },
+  { id: "agent-calls", icon: Network, group: "agents" },
+  { id: "permissions", icon: ShieldCheck, group: "agents" },
+  { id: "models", icon: Cpu, group: "agents" },
+  { id: "usage", icon: Gauge, group: "agents" },
+  { id: "memory", icon: NotebookPen, group: "agents" },
+  { id: "browser", icon: Globe, group: "agents" },
+  { id: "runtime", icon: Layers, group: "connections" },
+  { id: "environments", icon: Server, group: "connections" },
+  { id: "experimental", icon: FlaskConical, group: "more" },
+  { id: "about", icon: Info, group: "more" },
 ];
 
-/** Literal `t()` calls, so the dictionaries' checks find each key. */
-function pageNote(t: Translate, page: SettingsPage): string | null {
-  switch (page) {
-    case "appearance": return t("Theme and language apply on every device; fonts, sizes and density on this device.");
-    case "chat": return t("How conversations look and what the message box offers.");
-    case "terminal": return t("How terminal panes look and take input.");
-    case "alerts": return t("When this device alerts you, and where else alerts go.");
-    case "agents": return t("Coding agents on this PC, their accounts and plan limits.");
-    case "memory": return t("Notes kept for your agents. Agents do not get them yet; later they get only notes you confirmed.");
-    case "shortcuts": return t("Keyboard shortcuts, and herdr's prefix keys.");
-    case "experimental": return t("Features still being shaped; they may change.");
-    default: return null;
-  }
+/** The pages this device lists: Memory once its Experimental switch is on, no Shortcuts on a phone, Agent calls only where they work (this PC on herdr-core). */
+export function useSettingsPages(agentCalls = false): readonly { id: SettingsPage; icon: LucideIcon; group: PageGroup }[] {
+  const { settings } = useSettings();
+  const phone = useTouchPhone();
+  const windows = useLocalPcOnWindows();
+  const calls = agentCalls && !windows;
+  return useMemo(() => PAGES.filter(({ id }) => (id !== "memory" || settings.memoryNotes) && (id !== "shortcuts" || !phone) && (id !== "agent-calls" || calls)), [settings.memoryNotes, phone, calls]);
+}
+
+/** the listed pages in their groups, each page keeping its place in the whole list for the arrow keys */
+function groupsOf(pages: readonly { id: SettingsPage; icon: LucideIcon; group: PageGroup }[]): { group: PageGroup; members: { id: SettingsPage; icon: LucideIcon; index: number }[] }[] {
+  const groups: { group: PageGroup; members: { id: SettingsPage; icon: LucideIcon; index: number }[] }[] = [];
+  pages.forEach(({ id, icon, group }, index) => {
+    const last = groups.at(-1);
+    if (last?.group === group) last.members.push({ id, icon, index });
+    else groups.push({ group, members: [{ id, icon, index }] });
+  });
+  return groups;
 }
 
 const NARROW_QUERY = "(max-width: 640px)";
@@ -122,7 +143,15 @@ function shownBy(entry: SettingsLevel | null): { page: SettingsPage | null; keyB
   return page === null && entry.page !== null ? null : { page, keyBar: entry.keyBar && page === "terminal" };
 }
 
-const MOVED_GROUPS: Readonly<Record<string, string>> = { phone: "devices", remote: "devices", portal: "devices", "chat-more": "conversation" };
+const MOVED_GROUPS: Readonly<Record<string, string>> = { "agent-claude": "agent-models", "agent-codex": "agent-models", phone: "devices", remote: "devices", portal: "devices", "chat-more": "conversation" };
+
+/** the groups that left a page for one of their own: a link or a request for the old page lands on the new one */
+const MOVED_TO_PAGE: Readonly<Record<string, SettingsPage>> = { connect: "environments", "plan-limits": "usage", "other-accounts": "usage", "usage-connection": "usage", "agent-claude": "models", "agent-codex": "models", runtime: "runtime", account: "environments", pcs: "environments", remote: "environments", portal: "environments", "connect-others": "environments", "sidebar-pcs": "environments", "remote-more": "environments", links: "browser", "agent-browser-tools": "browser", "agent-calls": "agent-calls" };
+
+function pageOf(page: SettingsPage | null, section: string | null | undefined): SettingsPage | null {
+  const moved = section ? MOVED_TO_PAGE[section] : undefined;
+  return moved !== undefined && (page === "environments" || page === "chat" || page === "about" || page === "agents") ? moved : page;
+}
 
 export function SettingsDialog(props: SettingsDialogProps) {
   return props.open ? <RenderBoundary resetKey={null} fallback={() => <SettingsCrash onClose={props.onClose} overPreview={props.overPreview ?? false} />}>
@@ -184,8 +213,10 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
   // the request is read, not taken, so a remount in development finds it again
   const [asked] = useState(requestedSettingsPage);
   useEffect(() => requestSettingsPage(null), []);
-  const [chosen, setChosen] = useState<SettingsPage | null>(section === "updates" ? "about" : asked?.page ?? (restored ? restored.page : linked));
-  const page = chosen ?? (narrow ? null : PAGES[0]!.id);
+  const [chosen, setChosen] = useState<SettingsPage | null>(section === "updates" ? "about" : asked ? pageOf(asked.page, asked.section) : restored ? restored.page : pageOf(linked, linkSection));
+  const local = useMachineId() === "local";
+  const pages = useSettingsPages(herdrRuntime === "herdr-core" && local);
+  const page = chosen !== null && pages.some(({ id }) => id === chosen) ? chosen : narrow ? null : pages[0]!.id;
   const [keyBarOpen, setKeyBarOpen] = useState(section === "updates" ? false : restored?.keyBar ?? false);
   useEffect(() => { recordSettings(settingsLevels(narrow, page, keyBarOpen)); }, [narrow, page, keyBarOpen]);
   useEffect(() => { onPage?.(page); }, [onPage, page]);
@@ -205,7 +236,7 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
   const shown = useRef<{ page: SettingsPage | null; keyBar: boolean } | null>(null);
   const following = useRef<{ group: HTMLElement; page: SettingsPage | null } | null>(null);
   const awaited = useRef<{ named: string; page: SettingsPage | null } | null>(null);
-  const label = (id: SettingsPage): string => t(id === "appearance" ? "Appearance" : id === "chat" ? "Chat" : id === "terminal" ? "Terminal" : id === "alerts" ? "Alerts" : id === "agents" ? "Agents" : id === "memory" ? "Memory|notes" : id === "shortcuts" ? "Shortcuts" : id === "devices" ? "Devices and PCs" : id === "experimental" ? "Experimental" : "About");
+  const label = (id: SettingsPage): string => t(id === "appearance" ? "Appearance" : id === "chat" ? "Chat" : id === "terminal" ? "Terminal" : id === "alerts" ? "Alerts" : id === "agents" ? "Agents" : id === "agent-calls" ? "Agent calls" : id === "memory" ? "Memory|notes" : id === "shortcuts" ? "Shortcuts" : id === "runtime" ? "Runtime" : id === "environments" ? "PCs & devices" : id === "permissions" ? "Permissions" : id === "models" ? "Models" : id === "usage" ? "Usage" : id === "browser" ? "Browser" : id === "experimental" ? "Experimental" : "About");
   const openPage = (id: SettingsPage): void => { setKeyBarOpen(false); setChosen(id); };
   const [query, setQuery] = useState("");
   const searchRef = useRef<HTMLInputElement>(null);
@@ -274,12 +305,16 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
     // keeps following
     const body = settingsBodyRef.current;
     const wait = awaited.current;
-    if (wait !== null && (wait.page !== page || keyBarOpen)) awaited.current = null;
+    // a new search or a focus the reader moved out of the page ends the wait: the group would take that focus back
+    if (wait !== null && (wait.page !== page || keyBarOpen || searching)) awaited.current = null;
     else if (wait !== null && body) {
       const moves = ["wheel", "touchstart", "pointerdown", "keydown"] as const;
+      const dialog = surface.current;
+      const left = (event: FocusEvent): void => { if (!body.contains(event.target as Node)) stop(); };
       const unsubscribe = (): void => {
         observer.disconnect();
         for (const move of moves) body.removeEventListener(move, stop);
+        dialog?.removeEventListener("focusin", left);
       };
       const stop = (): void => { awaited.current = null; unsubscribe(); };
       const observer = new MutationObserver(() => {
@@ -292,6 +327,7 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
       });
       observer.observe(body, { childList: true, subtree: true });
       for (const move of moves) body.addEventListener(move, stop, { passive: true });
+      dialog?.addEventListener("focusin", left);
       return unsubscribe;
     }
     const follow = following.current;
@@ -315,12 +351,13 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
     try { const view = await fetchMemory(projectFolder); if (read === memoryReads.current) setMemory({ view, error: null }); }
     catch (error) { if (read === memoryReads.current) setMemory((now) => ({ view: now.view, error: error instanceof Error ? error.message : String(error) })); }
   }, [projectFolder]);
-  useEffect(() => { void loadMemory(); }, [loadMemory]);
+  const memoryShown = pages.some(({ id }) => id === "memory");
+  useEffect(() => { if (memoryShown) void loadMemory(); }, [loadMemory, memoryShown]);
   const memoryWaiting = waitingNotes(memory.view).length;
   const [pcSettings, setPcSettings] = useState<MachineSettings | null>(null);
   const [pcSettingsError, setPcSettingsError] = useState<string | null>(null);
   useEffect(() => {
-    if (page !== "devices" && page !== "about" && !searching) return;
+    if (page !== "environments" && page !== "about" && !searching) return;
     let live = true;
     machineRequest<MachineSettings>("/settings").then((settings) => { if (live) setPcSettings(settings); }, () => { if (live) setPcSettings(null); });
     return () => { live = false; };
@@ -348,10 +385,10 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
   }, [onClose, keyBarOpen, overPreview, query]);
 
   const onTabKey = (event: ReactKeyboardEvent<HTMLButtonElement>, index: number): void => {
-    const to = event.key === "ArrowDown" ? index + 1 : event.key === "ArrowUp" ? index - 1 : event.key === "Home" ? 0 : event.key === "End" ? PAGES.length - 1 : null;
+    const to = event.key === "ArrowDown" ? index + 1 : event.key === "ArrowUp" ? index - 1 : event.key === "Home" ? 0 : event.key === "End" ? pages.length - 1 : null;
     if (to === null) return;
     event.preventDefault();
-    const next = PAGES[(to + PAGES.length) % PAGES.length]!.id;
+    const next = pages[(to + pages.length) % pages.length]!.id;
     tab(next)?.focus();
     if (!narrow) openFromSearch(next);
   };
@@ -360,21 +397,31 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
     switch (page) {
       case "appearance": return <AppearancePage />;
       case "chat": return <ChatPage />;
-      case "terminal": return <TerminalPage keyBarButtonRef={keyBarButtonRef} onEditKeyBar={openKeyBar} picturesByDefault={picturesByDefault} />;
+      case "terminal": return <TerminalPage keyBarButtonRef={keyBarButtonRef} onEditKeyBar={openKeyBar} picturesByDefault={picturesByDefault}
+        picturesArrive={picturesByDefault || herdrRuntime === "herdr-core" || machines.some((machine) => machine.runtime === "herdr-core")} herdrTui={herdrRuntime !== "herdr-core"} />;
       case "alerts": return <AlertsPage onEnableNotifications={onEnableNotifications} machines={machines} />;
-      case "agents": return <AgentsSettings watching={auth?.role === "watch"} agentCalls={herdrRuntime === "herdr-core"} onLocalLogin={onUsageLogin} onOpenPane={onOpenPane} onOpenGuide={onClose} />;
+      case "agents": return <AgentsSettings watching={auth?.role === "watch"} onLocalLogin={onUsageLogin} onOpenPane={onOpenPane} onOpenGuide={onClose} />;
       case "memory": return <MemorySettings view={memory.view} loadError={memory.error} reload={loadMemory} watching={auth?.role === "watch"} />;
       case "shortcuts": return <ShortcutsPage />;
       // after every device went, its own pairing included, a browser asks the server where it stands: the roster answers, or the gate does
-      case "devices": return <DevicesPage opensAll={opensAll} withdrawn={withdrawn} auth={auth} security={security} onSignOut={actions.lock} onRevokedAll={actions.refresh} openAddPc={actions.openAddPc} connectPc={actions.connectPc} onHome={onClose}
+      case "runtime": return <ThisPcRuntime version={herdrVersion} runtime={herdrRuntime} core={herdrCore} facts={herdrRuntimeFacts} bootId={bootId} onServerRestarted={onServerRestarted} onOpenPane={onOpenPane} />;
+      case "environments": return <DevicesPage opensAll={opensAll} withdrawn={withdrawn} auth={auth} security={security} onSignOut={actions.lock} onRevokedAll={actions.refresh} openAddPc={actions.openAddPc} connectPc={actions.connectPc} onHome={onClose}
         machines={machines} pcSettings={pcSettings} pcSettingsError={pcSettingsError} onPcSettings={(patch) => void updatePcSettings(patch)} />;
+      case "agent-calls": return <AgentCallsPage watching={auth?.role === "watch"} />;
+      case "browser": return <BrowserPage />;
+      case "permissions": return <PermissionsPage watching={auth?.role === "watch"} />;
+      case "models": return <ModelsPage />;
+      case "usage": return <>
+        <UsagePage watching={auth?.role === "watch"} />
+        <AgentsSettings view="accounts" watching={auth?.role === "watch"} onLocalLogin={onUsageLogin} onOpenPane={onOpenPane} onOpenGuide={onClose} />
+      </>;
       case "experimental": return <ExperimentalPage />;
-      case "about": return <AboutPage updates={updates} herdrVersion={herdrVersion} herdrRuntime={herdrRuntime} herdrCore={herdrCore} herdrRuntimeFacts={herdrRuntimeFacts} bootId={bootId} onServerRestarted={onServerRestarted} onOpenPane={onOpenPane} bridgesFollow={pcSettings?.auto_update_bridges === true} />;
+      case "about": return <AboutPage updates={updates} herdrVersion={herdrVersion} herdrRuntime={herdrRuntime} herdrRuntimeFacts={herdrRuntimeFacts} bridgesFollow={pcSettings?.auto_update_bridges === true} />;
       default: return null;
     }
   };
   const listShown = !narrow || (page === null && !keyBarOpen);
-  const focusable = page ?? PAGES[0]!.id;
+  const focusable = page ?? pages[0]!.id;
 
   return (
     <div className={overPreview ? "modal-scrim settings-over-preview" : "modal-scrim"} onMouseDown={(event) => event.target === event.currentTarget && onClose()}>
@@ -404,13 +451,20 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
               />
             </div>
             <div ref={tabsRef} className="settings-tabs" role="tablist" aria-orientation="vertical" hidden={searching && narrow}>
-              {PAGES.map(({ id, icon: Icon }, index) => (
+              {groupsOf(pages).map(({ group, members }) => (
+                <div key={group} className="settings-tab-group" role="presentation">
+                  {(group === "agents" || group === "connections") && <p className="settings-tab-heading" aria-hidden="true">{group === "agents" ? t("Agents") : t("Connections")}</p>}
+                  <div className="settings-tab-list" role="presentation">
+              {members.map(({ id, icon: Icon, index }) => (
                 <button key={id} type="button" role="tab" className="settings-tab" data-settings-page={id} aria-selected={!searching && page === id} aria-controls={!searching && page === id ? "settings-panel" : undefined} tabIndex={focusable === id ? 0 : -1} onClick={() => openFromSearch(id)} onKeyDown={(event) => onTabKey(event, index)}>
                   <Icon aria-hidden="true" />
                   <span>{label(id)}</span>
                   {id === "memory" && memoryWaiting > 0 && <span className="settings-tab-count" aria-label={t("{count} waiting for you", { count: memoryWaiting })}>{memoryWaiting}</span>}
                   <ChevronRight className="settings-tab-chevron" aria-hidden="true" />
                 </button>
+              ))}
+                  </div>
+                </div>
               ))}
             </div>
           </nav>
@@ -420,7 +474,7 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
             {saveError !== null && <SaveFailure error={saveError} paused={savePaused} retrying={saveRetrying} onRetry={onRetrySave} />}
             <p className="settings-search-empty" role="status">{t("No settings match.")}</p>
             <SettingsQuery.Provider value={words}>
-              {PAGES.map(({ id }) => (
+              {pages.map(({ id }) => (
                 <section key={id} className="settings-search-page" aria-label={label(id)}>
                   <button type="button" className="settings-search-page-title" aria-label={t("Open {page}", { page: label(id) })} title={t("Open {page}", { page: label(id) })}
                   onClick={(event) => openFromSearch(id, matchedGroups(event.currentTarget.closest(".settings-search-page"), words))}>
@@ -432,7 +486,7 @@ function OpenSettingsDialog({ section = null, linkPage = null, linkSection = nul
               ))}
             </SettingsQuery.Provider>
           </div>
-        ) : page !== null && <div key={page} ref={settingsBodyRef} id="settings-panel" className="modal-body settings-body" role="tabpanel" aria-label={label(page)} hidden={keyBarOpen}>{saveError !== null && <SaveFailure error={saveError} paused={savePaused} retrying={saveRetrying} onRetry={onRetrySave} />}{pageNote(t, page) !== null && <p className="settings-page-note">{pageNote(t, page)}</p>}{body(page)}</div>}
+        ) : page !== null && <div key={page} ref={settingsBodyRef} id="settings-panel" className="modal-body settings-body" role="tabpanel" aria-label={label(page)} hidden={keyBarOpen}>{saveError !== null && <SaveFailure error={saveError} paused={savePaused} retrying={saveRetrying} onRetry={onRetrySave} />}{body(page)}</div>}
         {keyBarOpen && <div className="modal-body settings-key-bar-body"><KeyBarSettings /></div>}
       </section>
     </div>

@@ -48,7 +48,6 @@ const LOGIN: Spec = {
     ["--qr", "After signing in, show a QR code for a device of your account to scan, instead of waiting for Add"],
     ["--print", "With --qr: write the QR code even where the output is not a terminal"],
     ["--approve", "After signing in, approve here the device that adds this PC, comparing six digits"],
-    ["--confirm <six digits>", "Say yes to the number this PC shows while it is added to an account that keeps a signed list, where nobody can type at the add that shows it"],
     ["--github, --google", "Sign in at GitHub's or Google's own device page"],
   ],
   // `link --code` is `pair --relay`; `--device-auth` is codex's name for --no-browser
@@ -57,13 +56,13 @@ const LOGIN: Spec = {
 };
 
 const SPECS: Readonly<Record<string, Spec>> = {
-  agent: { command: "agent", passThrough: true, summary: "Use this coding agent's local harness tools", usage: "ovis agent <machines|harnesses|ls|read|start|send|wait|result|ask|answer|stop> [arguments] --json\n  ovis agent answer <session> --question-id <id> [--choice <index>] --json  (when waiting_parent)", more: HARNESS_SKILL },
+  agent: { command: "agent", passThrough: true, summary: "Use this coding agent's local harness tools", usage: "ovis agent call <harnesses|devices|thread_create|thread_send|thread_read|thread_interrupt|thread_close|thread_rename|models|thread_set_model|thread_set_reasoning|thread_list|events> [--params '<json>']  (FAP; the JSON may come on stdin)\n  ovis agent <scope|machines|harnesses|ls|open|send|read|interrupt|close|events> [arguments] --json  (Ovis's earlier fap/1 names, for one release)\n  ovis agent events [--session <session>] [--after-epoch <epoch> --after-seq <seq>] --json  (one line per event until stopped)\n  ovis agent send <session> --question-id <id> [--choice <index>] --json  (when waiting_parent)\n  start, wait, result, ask, answer and stop still work for one release (ovis-harness/0)", more: HARNESS_SKILL },
   login: LOGIN,
   add: LOGIN,
   link: LOGIN,
   join: {
     command: "join", passThrough: true,
-    summary: "Add this PC to an Ovis account with an invite from a device of it",
+    summary: "Add this PC to an Ovis account with an invite line you already have",
     usage: "ovis join --invite-file <path> | - | <invite> [--account <id>] [--json]",
     flags: [
       ["--invite-file <path>", "Read the invite from a file"],
@@ -71,7 +70,7 @@ const SPECS: Readonly<Record<string, Spec>> = {
       ["--account <id>", "The account the invite is for, or its first 12 characters or more: asks nothing, and stops if the invite is\nfor another (needed outside a terminal and with --json)"],
       ["--json", "Print one JSON object on stdout at the end, and everything else on stderr; asks nothing"],
     ],
-    more: "A device signed in to your account makes the invite: one line that works once, for 15 minutes. Pass it in a\nfile or on standard input: an invite typed on the command line shows in the process list to other users of this PC\nand lands in your shell history (OVIS_INVITE also works). The command shows the account the invite is for and asks\nyou to type yes (or checks it against --account), then lists this PC in that account. A plain invite then waits for\nAdd on a device of the account while its card offers it (10 minutes); an auto invite adds the PC at once. A run that\ndoes not add the PC takes it off that account's list again, a listing an earlier ovis add left included.\n\nExit codes: 0 added (or already in that account), 1 not added or stopped (--json tells which), 2 usage, 3 invite\nnot valid (mistyped, used, expired, or for another account service), 4 not confirmed, 5 --account names another\naccount, 6 this PC is in another account, 7 rate limited, 8 the account's daily PC adds used up, 9 the account's PC\nlist full, 10 account service unreachable or unclear, 11 not available here, 12 relay or account service off,\n13 Ovis not running, 14 not added while its card offered Add (nobody pressed it, or a device declined), 15 an error\nof ovis join's own.",
+    more: "The Ovis apps no longer make invites: without one, add this PC with ovis login. An invite line you already\nhave works once, for 15 minutes. Pass it in a file or on standard input: an invite typed on the command line\nshows in the process list to other users of this PC and lands in your shell history (OVIS_INVITE also works).\nThe command shows the account the invite is for and asks you to type yes (or checks it against --account),\nthen lists this PC in that account. A plain invite then waits for Add on a device of the account while its\ncard offers it (10 minutes); an auto invite adds the PC at once. A run that does not add the PC takes it off\nthat account's list again, a listing an earlier ovis add left included.\n\nExit codes: 0 added (or already in that account), 1 not added or stopped (--json tells which), 2 usage, 3 invite\nnot valid (mistyped, used, expired, or for another account service), 4 not confirmed, 5 --account names another\naccount, 6 this PC is in another account, 7 rate limited, 8 the account's daily PC adds used up, 9 the account's PC\nlist full, 10 account service unreachable or unclear, 11 not available here, 12 relay or account service off,\n13 Ovis not running, 14 not added while its card offered Add (nobody pressed it, or a device declined), 15 an error\nof ovis join's own.",
   },
   logout: {
     command: "logout", gated: true,
@@ -103,7 +102,8 @@ const SPECS: Readonly<Record<string, Spec>> = {
     flags: [["--json", "One JSON object: version, running, server id, relay, account, waiting for Add"]],
   },
   start: { command: "start", summary: "Start Ovis on this PC", usage: "ovis start" },
-  stop: { command: "stop", summary: "Stop Ovis on this PC", usage: "ovis stop" },
+  // --if-down: Ovis for Windows' Start, which leaves alone a server that answers once the stop has its turn
+  stop: { command: "stop", summary: "Stop Ovis on this PC", usage: "ovis stop", hidden: ["--if-down"] },
   tui: {
     command: "tui", passThrough: true,
     summary: "Show herdr-core's terminals in this terminal",

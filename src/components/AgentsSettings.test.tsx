@@ -2,13 +2,19 @@ import { expect, spyOn, test } from "bun:test";
 import { act } from "react";
 
 import { AGENT_CATALOG, catalogRow } from "../../shared/agent-catalog.ts";
+import type { AgentModels } from "../../shared/agent-models.ts";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import { SETTINGS_STORAGE_KEY } from "../lib/themeBoot.ts";
 import { AgentsSettings } from "./AgentsSettings.tsx";
+import { ModelsPage } from "./SettingsAgentTopics.tsx";
 
-async function withAgentsPage({ installed, pathProblem, recheck, antigravity }: {
+async function withAgentsPage({ installed, pathProblem, recheck, antigravity, models = false, codexModels }: {
   installed: boolean | null;
+  /** Settings → Models instead of Agents */
+  models?: boolean;
+  /** what GET /api/agents/models answers for Codex; every agent answers 404 without it */
+  codexModels?: AgentModels;
   pathProblem?: string;
   recheck?: () => Promise<Response>;
   antigravity?: "missing-keyring-tool" | "no-account";
@@ -29,6 +35,9 @@ async function withAgentsPage({ installed, pathProblem, recheck, antigravity }: 
       case "/api/agent-catalog": return url.searchParams.get("recheck") === "1"
         ? recheck?.() ?? new Response(null, { status: 503 })
         : Response.json({ platform: "linux", agents, path_problem: pathProblem });
+      case "/api/agents/models": return codexModels && url.searchParams.get("agent") === "codex"
+        ? Response.json(codexModels)
+        : Response.json({ error: { code: "no_model_list", message: "none" } }, { status: 404 });
       case "/api/integrations": return Response.json({ integrations: [] });
       case "/api/cliproxy": return Response.json({ configured: false });
       case "/api/usage": return Response.json({
@@ -44,7 +53,7 @@ async function withAgentsPage({ installed, pathProblem, recheck, antigravity }: 
   try {
     const noop = () => {};
     await page.render(<SettingsProvider>
-      <AgentsSettings watching={false} onLocalLogin={noop} onOpenPane={noop} onOpenGuide={noop} />
+      {models ? <ModelsPage /> : <AgentsSettings watching={false} onLocalLogin={noop} onOpenPane={noop} onOpenGuide={noop} />}
     </SettingsProvider>);
     await check(page);
   } finally {
@@ -69,49 +78,44 @@ test.each(["missing-keyring-tool", "no-account"] as const)("shows API-key mode i
   }));
 
 test.each([
-  { label: "known missing", installed: false, showsNote: true },
-  { label: "unknown", installed: null, showsNote: false },
-  { label: "PATH unreadable", installed: false, pathProblem: "Could not read PATH", showsNote: false },
-  { label: "installed", installed: true, showsNote: false },
-] as const)("shows Codex's install status without removing its launch settings ($label)", (scenario) => withAgentsPage(scenario, (page) => {
-  const { installed, showsNote } = scenario;
+  { label: "known missing", installed: false },
+  { label: "unknown", installed: null },
+  { label: "PATH unreadable", installed: false, pathProblem: "Could not read PATH" },
+  { label: "installed", installed: true },
+] as const)("lists Codex among the installed agents only once it is found ($label)", (scenario) => withAgentsPage(scenario, (page) => {
   const installedList = page.one('[data-section="agents-installed"]');
   expect(installedList.querySelector('[data-agent="claude"]')).not.toBeNull();
-  expect(installedList.querySelector('[data-agent="codex"]') !== null).toBe(installed === true);
-  const group = page.container.querySelector('[data-section="agent-codex"]');
-  if (installed === true) {
-    expect(group).toBeNull();
-  } else {
-    expect(group?.querySelector("#settings-codex-launch-model")).toBeInstanceOf(page.window.HTMLInputElement);
-    expect(group?.textContent?.includes("Not installed on this PC")).toBe(showsNote);
-  }
+  expect(installedList.querySelector('[data-agent="codex"]') !== null).toBe(scenario.installed === true);
 }));
 
-test("withdraws the previous Codex install status when Check again fails", () => withAgentsPage({ installed: false }, async (page) => {
-  const group = page.one('[data-section="agent-codex"]');
-  const checkAgain = page.one<HTMLButtonElement>(".agents-check-again");
-  expect(group.textContent).toContain("Not installed on this PC");
-
-  await act(async () => { checkAgain.click(); });
-
-  expect(page.one('[data-section="agents-installed"] [role="alert"]').textContent).not.toBe("");
-  expect(group.textContent).not.toContain("Not installed on this PC");
-  expect(group.querySelector("#settings-codex-launch-model")).toBeInstanceOf(page.window.HTMLInputElement);
+test.each([false, null, true] as const)("keeps Codex's launch model and effort on Models whether it is installed or not (%p)", (installed) => withAgentsPage({ installed, models: true }, (page) => {
+  expect(page.one('[data-section="agent-models"]').querySelector("#settings-codex-launch-model")).toBeInstanceOf(page.window.HTMLInputElement);
 }));
 
-test("keeps the withdrawn Codex install status hidden while Check again runs once more", () => {
-  const answers = [Promise.resolve(new Response(null, { status: 503 })), Promise.withResolvers<Response>()];
-  let asked = 0;
-  return withAgentsPage({ installed: false, recheck: () => { const next = answers[asked++]!; return next instanceof Promise ? next : next.promise; } }, async (page) => {
-    const group = page.one('[data-section="agent-codex"]');
-    const checkAgain = page.one<HTMLButtonElement>(".agents-check-again");
-    await act(async () => { checkAgain.click(); });
-    expect(group.textContent).not.toContain("Not installed on this PC");
-
-    await act(async () => { checkAgain.click(); });
-
-    expect(asked).toBe(2);
-    expect(group.textContent).not.toContain("Not installed on this PC");
-    await act(async () => { (answers[1] as ReturnType<typeof Promise.withResolvers<Response>>).resolve(new Response(null, { status: 503 })); });
+test("picks Codex's launch model from the list Codex gives, and takes a typed one through Other model", () => withAgentsPage({
+  installed: true, models: true,
+  codexModels: { models: [{ id: "gpt-6", label: "GPT-6" }, { id: "gpt-6-mini", label: "GPT-6 Mini" }], efforts: [] },
+}, async (page) => {
+  await act(async () => {});
+  const picker = page.one<HTMLSelectElement>("select#settings-codex-launch-model");
+  expect([...picker.options].map((option) => option.textContent)).toEqual(["Model: Default", "GPT-6", "GPT-6 Mini", "Other model…"]);
+  await act(async () => {
+    picker.value = "gpt-6-mini";
+    picker.dispatchEvent(new page.window.Event("change", { bubbles: true }) as unknown as Event);
   });
-});
+  expect(JSON.parse(page.window.localStorage.getItem(SETTINGS_STORAGE_KEY) ?? "{}").codexLaunchModel).toBe("gpt-6-mini");
+  await act(async () => {
+    const shown = page.one<HTMLSelectElement>("select#settings-codex-launch-model");
+    shown.value = " other";
+    shown.dispatchEvent(new page.window.Event("change", { bubbles: true }) as unknown as Event);
+  });
+  expect(page.one("#settings-codex-launch-model")).toBeInstanceOf(page.window.HTMLInputElement);
+  expect(page.window.document.activeElement?.id).toBe("settings-codex-launch-model");
+  // Claude lists none here: its row offers the aliases its launch is known to take
+  expect([...page.one<HTMLSelectElement>("select#settings-claude-launch-model").options].map((option) => option.value)).toEqual(["", "sonnet", "opus", "haiku", " other"]);
+}));
+
+test("says so when Check again fails", () => withAgentsPage({ installed: false }, async (page) => {
+  await act(async () => { page.one<HTMLButtonElement>(".agents-check-again").click(); });
+  expect(page.one('[data-section="agents-installed"] [role="alert"]').textContent).not.toBe("");
+}));

@@ -1074,21 +1074,21 @@ describe.skipIf(platform() === "win32")("install.sh --add", () => {
   });
 });
 
-// An invite a device of the account made (shared/account-list-join.ts): the stand-in never reads past its shape
+// An invite a device of the account made (shared/pc-invite.ts): the stand-in never reads past its shape
 const JOIN_PAYLOAD = Buffer.from(JSON.stringify({ v: 1, service: "https://accounts.ovis.test", account: "TEST-ONLY-account", list: "", secret: "TEST-ONLY-secret" })).toString("base64url");
 const JOIN_LINE = `ovis-join:1:${JOIN_PAYLOAD}`;
 const JOINED_LINE = "this PC is in the Ovis account the invite is for. Check: ";
-const NOT_AN_INVITE = "Ovis: that is not an Ovis invite: an invite is one line that starts with ovis-join:1:, made on a device signed in to your account. Nothing was installed. ";
-const UNCONFIRMED_LINE = "nobody here can confirm the account the invite is for, so this PC did not join it, and the invite was not used. Name that account: run this again with --account <id> (the id shown with the invite, or ovis status --json on a PC already in it), or run in a terminal on this PC: ";
+const NOT_AN_INVITE = "Ovis: that is not an Ovis invite: an invite is one line that starts with ovis-join:1:. Nothing was installed. ";
+const UNCONFIRMED_LINE = "nobody here can confirm the account the invite is for, so this PC did not join it, and the invite was not used. Name that account: run this again with --account <id> (Settings → Manage account in Ovis shows it, or ovis status --json on a PC already in it), or run in a terminal on this PC: ";
 const JOIN_WAITS_LINE = "the app is not running, so this PC did not join your Ovis account. Once it runs, run on this PC: ";
-const NOBODY_TO_ANSWER = "Ovis: a join where nobody can answer needs the account the invite is for: add --account <id> (the id shown with the invite, or ovis status --json on a PC already in it; OVIS_ADD_ACCOUNT=<id> where arguments cannot be given). Nothing was installed. ";
+const NOBODY_TO_ANSWER = "Ovis: a join where nobody can answer needs the account the invite is for: add --account <id> (Settings → Manage account in Ovis shows it, or ovis status --json on a PC already in it; OVIS_ADD_ACCOUNT=<id> where arguments cannot be given). Nothing was installed. ";
 const NO_JOIN_LINE = "this Ovis release has no ovis join (it came in 0.5.10), so this PC did not join your Ovis account. Update Ovis in Settings → Updates, then run on this PC: ";
 /** the closing line for each way `ovis join` ends (scripts/plugin-join.ts, JOIN_EXIT): the ones a person meets most, word for word */
 const JOIN_FAILED: Record<number, string> = {
-  3: "the invite did not work: it is mistyped, used or expired (an invite works once, for 15 minutes), or for another account service. Ask for a new one on a device signed in to your account",
+  3: "the invite did not work: it is mistyped, used or expired (an invite works once, for 15 minutes), or for another account service. Add this PC with --add --account <id> instead (the Ovis apps no longer make invites)",
   5: "the invite is for another Ovis account than --account names, so this PC did not join it, and the invite was not used",
   10: "the account service did not answer, so this PC did not join your Ovis account. Try again in a moment (the invite works for 15 minutes): ",
-  14: "nobody pressed Add for this PC while its card showed, so it did not join your Ovis account. Ask for a new invite",
+  14: "nobody pressed Add for this PC while its card showed, so it did not join your Ovis account. Add this PC with --add --account <id> instead (the Ovis apps no longer make invites)",
 };
 
 describe.skipIf(platform() === "win32")("install.sh --join", () => {
@@ -1270,12 +1270,12 @@ esac
   });
 
   // ovis join and its line as main has them: this branch started before them, and CI runs it merged with main
-  it.skipIf(!existsSync(join(ROOT, "scripts", "plugin-join.ts")))("reads ovis join's exit codes, its line and its variable as scripts/plugin-join.ts and shared/account-list-join.ts have them", () => {
+  it.skipIf(!existsSync(join(ROOT, "scripts", "plugin-join.ts")))("reads ovis join's exit codes, its line and its variable as scripts/plugin-join.ts and shared/pc-invite.ts have them", () => {
     const exits = readFileSync(join(ROOT, "scripts", "plugin-join.ts"), "utf8");
     for (const [name, code] of [["ok", 0], ["invite_invalid", 3], ["not_confirmed", 4], ["account_mismatch", 5], ["other_account", 6], ["rate_limited", 7], ["pc_add_cap", 8], ["directory_full", 9], ["service_unreachable", 10], ["relay_unavailable", 12], ["not_running", 13], ["no_add", 14]] as const) {
       expect(exits).toMatch(new RegExp(`\\n  ${name}: ${code},\\n`));
     }
-    const line = readFileSync(join(ROOT, "shared", "account-list-join.ts"), "utf8");
+    const line = readFileSync(join(ROOT, "shared", "pc-invite.ts"), "utf8");
     expect(line).toContain('export const JOIN_LINE_PREFIX = "ovis-join:1:";');
     expect(line).toContain("export const JOIN_LINE_MAX_CHARS = 1024;");
     expect(INSTALLER).toContain('JOIN_PREFIX="ovis-join:1:"');

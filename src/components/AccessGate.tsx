@@ -45,7 +45,7 @@ function LockedGate({ ownWindow }: { ownWindow: boolean }) {
   return (
     <main className="access-gate-screen">
       <div className="access-gate" data-testid="strict-gate">
-        <img src="/icons/icon-192.png?v=sheep1" alt="" width="44" height="44" className="access-gate-mark" />
+        <img src="/icons/icon-192.png?v=mono1" alt="" width="44" height="44" className="access-gate-mark" />
         {ownWindow ? <StrictUnlockAsk /> : <p className="access-gate-copy">{t("This PC is in strict mode.")}</p>}
       </div>
     </main>
@@ -114,7 +114,7 @@ function PairingGate({ reason, initialCode, consumePairCode, pairingUnconfirmed,
   return (
     <main className="access-gate-screen">
       <div className="access-gate" data-testid="token-gate">
-        <img src="/icons/icon-192.png?v=sheep1" alt="" width="44" height="44" className="access-gate-mark" />
+        <img src="/icons/icon-192.png?v=mono1" alt="" width="44" height="44" className="access-gate-mark" />
         <h1 id="access-gate-title" className="access-gate-title">
           {t(reason === "token_required" ? "Unlock" : "Pair this device")}
         </h1>
@@ -125,7 +125,7 @@ function PairingGate({ reason, initialCode, consumePairCode, pairingUnconfirmed,
           <p className="access-gate-refused" role="status">{t("Tailscale says this device belongs to someone other than this PC's owner. The owner can still let it in with a pairing code.")}</p>
         )}
         <p className="access-gate-copy">
-          {t(reason === "token_required" ? "This server requires an access token or a pairing code." : "Pair this device with a code from the PC: Settings → Devices there, or the pair command in its terminal.")}
+          {t(reason === "token_required" ? "This server requires an access token or a pairing code." : "Pair this device with a code from the PC: Settings → PCs & devices there, or the pair command in its terminal.")}
         </p>
         <form aria-labelledby="access-gate-title" onSubmit={submitCode}>
           <label className="access-gate-label" htmlFor="access-gate-code">{t("Pairing code")}</label>

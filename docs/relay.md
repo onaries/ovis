@@ -3,7 +3,7 @@
 [← User guide](guide.md#through-the-ovis-relay) · [Trust model](#trust-model) · [Connecting](#how-a-connection-is-made) · [Ovis Mux v1](#ovis-mux-v1) · [Errors](#errors-and-close-codes) · [Versions](#versions) · [Operations](#operations) · [Code](#code)
 
 The Ovis relay lets a phone use Ovis on a PC from anywhere, with no Tailscale, port forwarding or
-account. It's off until it's turned on in **Settings → Phone & devices** on the PC. Then the PC and
+account. It's off until it's turned on in **Settings → PCs & devices** on the PC. Then the PC and
 the phone each open a connection out to the relay, which joins the two. Everything they say to each
 other is end-to-end encrypted: the relay passes it on, but it can't read it, change it or add to it.
 The phone runs the same Ovis app a browser on the PC does, loaded from `app.ovis.sh` instead of from
@@ -106,7 +106,7 @@ To take `app.ovis.sh` out of the picture, [host the app yourself](guide.md#runni
 
 ### Who gets in
 
-**Pairing.** While the relay is online, **Settings → Devices and PCs → Connect** on the PC shows a QR code
+**Pairing.** While the relay is online, **Settings → PCs & devices** on the PC shows a QR code
 holding a link of the form `https://app.ovis.sh/s/<server_id>/#offer=<data>`. The data names the PC
 (`server_id`), its public key, the relay's address, a pairing code and the PC's host name (at most 64
 characters), which the phone lists the PC under
@@ -284,8 +284,8 @@ paired device with drive access instead.
 The hosted shell hides the group because mutations
 over the relay answer 403 `local_required`. While the relay is off an offer answers 409
 `relay_off`; while it is in error it answers 409 `relay_offline`, so wait for **Online** before pairing.
-An offer asked for with the header `x-ovis-no-account-only: 1` (the QR code of Add a connection's
-relay tab, which puts the PC in the account named for it) is made only while the PC is in no
+An offer asked for with the header `x-ovis-no-account-only: 1` (the QR code of the Ovis relay tab
+of Add a connection, which puts the PC in the account named for it) is made only while the PC is in no
 account and an account is named for it: a PC in an account answers 409 `in_account`, one that no
 account was named for 409 `no_account_named`, and the code of such an offer ends when the PC joins
 an account ([account.md](account.md#who-may-admit-a-device)). That code pairs through the relay
@@ -324,12 +324,11 @@ terminal, with the same two ways its Settings page offers and the same rules. Th
 ```bash
 ovis login              # sign in to your account, type yes at its name, then press Add for this PC on a device of it
 ovis login --account <id> # the same, checking the account against the id instead of asking (a script, an agent)
-ovis login --confirm <number> # say that the device adding this PC shows the number ovis login printed (an account with a signed list)
 ovis login --qr         # the same sign-in, then scan this PC's QR code with a device of the account
 ovis login --approve    # the same sign-in, then approve here the device that adds this PC
 ovis login --google     # either, at Google's own device page (--github: GitHub's)
 ovis login --no-browser # show the address and code only (the default over SSH or without a desktop)
-ovis join --invite-file ./ovis-invite.txt # join the account of an invite a device of it made (your invite file), no sign-in here
+ovis join --invite-file ./ovis-invite.txt # with an invite line you already have (your invite file), no sign-in here
 ovis join -             # the same, with the invite on standard input
 ovis pair --relay       # a code to type and the relay QR code, renewed until Ctrl+C (was: ovis link --code)
 ```
@@ -353,8 +352,9 @@ does not take `--account` (before 0.5.10) is not started that way, since it woul
 account; the installer says to update first. Afterwards `ovis status --json` on the PC names the
 account it is in.
 
-With an invite instead (`ovis join`, below), nothing is signed in to on the PC, and the installer runs
-`ovis join` with the line in its environment (`OVIS_INVITE`), never on a command line:
+The Ovis apps no longer make invites, so that is the way to add a PC. With an invite line you already
+have (`ovis join`, below), nothing is signed in to on the PC, and the installer runs `ovis join` with the
+line in its environment (`OVIS_INVITE`), never on a command line:
 
 ```bash
 curl -fsSL https://ovis.sh/install.sh | sh -s -- --join-file ./ovis-invite.txt --account <id>
@@ -482,49 +482,6 @@ for it before they show or ask anything.
   approve` on this PC and type them.** Where nobody can type (no terminal, with `--account`), or the
   relay did not come online in time, the command prints that line right after **Added.** and ends. The
   PC stays added however this part ends, and the exit code is 0.
-  **An account that keeps a signed list** ([A PC is added to the
-  list](account.md#a-pc-is-added-to-the-list)) takes this PC by that list alone, so the command
-  asks this PC to start that add first (`POST /api/account/list/add`), and asks for the admission
-  only where the PC says the account keeps no list. Until the PC answers, the command says only that
-  it asks (**Asking your account how it adds this PC…**), and its step 2 comes with that answer:
-  **Press Add on a device of your account** where the account keeps no list, so nobody is told to
-  press Add where Add alone would not add the PC. That answer waits for the PC's round trips to the
-  account service, one after another (whether the account keeps a list, then its card and the
-  device's first message), so it takes a few seconds where the service is slow; one the service did
-  not answer is said (**The account service did not answer this PC just now. Still waiting…**).
-  With a list the step is **Compare a number with a device of your account**, and says why (**Your
-  account keeps a signed list of its devices: the device that adds this PC shows a number, and this
-  PC shows it here. They must be the same before you press Add.**); the command asks the PC every
-  2 seconds where the add stands. When a device chooses Add for this PC, both show six digits, and
-  the terminal asks:
-  **This PC shows 482 913. Does the device that adds it show the same number? Type yes if it does,
-  or press Enter if it does not**. `yes` (or `y`) confirms that number and nothing else, and the
-  command says **Confirmed. Press Add for (this PC) on that device now.**; the PC joins once that
-  device's entry is in the list, and the command ends as above. Enter by itself says the numbers
-  differ: the add ends, nothing is added, and the PC is taken off the account's list. Any other
-  line answers nothing, and so does one typed before the number showed or within a second and a
-  half of it. A number lasts 2 minutes; when it runs out the command says so, and choosing Add
-  again on the device gives a new one, three times in one run at most. The PC joins only by the
-  entry of the device whose number was confirmed. The command names its add to the PC, so a second
-  `ovis add` that takes its place is never reported as this one's, and when the command stops
-  (Ctrl+C, an error) it gives its add up at the PC: nothing joins after it.
-
-  Where nobody can type (no terminal, with `--account`), the command prints the number and the
-  command that confirms it, and confirms nothing itself: **This PC shows 482 913. If the device
-  that adds it shows the same number, run ovis add --confirm 482913 on this PC within 2 minutes,
-  then press Add on that device.** `ovis add --confirm <number>` is that second command: it signs in
-  to nothing, and confirms only the number this PC shows at that moment, so it cannot be run by
-  somebody who did not read it. A wrong number ends the one that shows: the command says so, names
-  none, and the device has to ask again. A script or an agent that adds a PC in one step uses an invite
-  (`ovis join`), whose line names the list.
-
-  **A PC its account's list removed** comes back only as a new PC. At a terminal the command asks
-  first (**This PC was removed from this Ovis account. It can come back only as a new PC: its relay
-  identity is reset, so every device that opens it through the Ovis relay is let in again. Add it
-  again as a new PC? Type yes**); `yes` resets the relay identity (`POST
-  /api/relay/reset-identity`, naming the identity the question was about, so a yes to a question
-  another terminal answered first resets nothing), lists the new PC and goes on with the add, and
-  anything else leaves everything as it was. Without a terminal it never does this, and says to run `ovis add` in one.
 - **`add --qr`** (also `--print`) signs in and lists this PC the same way and, once the relay is
   online, shows **one QR code** with a code to type and this PC's ID. Ovis's own account service gives a
   PC listed by such a sign-in no relay pass until a device of the account pressed **Add** for it, so
@@ -576,7 +533,7 @@ for it before they show or ask anything.
     to be dead, and the next comes when it would have run out. When this PC runs an older Ovis, the
     command says so on the screen of each QR code it draws (once, before its first code, with
     `--print`), and once a device paired, through the relay or with the six digits at this PC's
-    own address, no code is shown again. Update Ovis on that PC in Settings → Updates before you
+    own address, no code is shown again. Update Ovis on that PC in Settings → About before you
     pair. The command
     asks for its QR code with `x-ovis-pairing`: the code to type it just made, else a fresh one.
     It shows only a QR code that this PC's answer names as that code; when another code was made
@@ -599,7 +556,7 @@ for it before they show or ask anything.
     (`POST /api/account/relay-account`), and the command fails with **Run ovis add again**. When
     a device paired before this run holds this PC in that account, or a device could not be
     removed, the command says so, takes this PC off the list of the account that signed in and
-    names **Revoke all** in Settings → Devices and PCs. When this PC's devices or its account
+    names **Revoke all** in Settings → PCs & devices. When this PC's devices or its account
     cannot be read after the removal, or more devices keep pairing than the command looks again
     for (four times), it says that one **may still be paired** and where to revoke it, also when
     this PC is out of that account again. It never names the other account for the relay pass.
@@ -627,7 +584,7 @@ for it before they show or ask anything.
     and fails only when the device could not be removed. As a run ends, this PC's devices are read
     up to three times. When they cannot be read, or more keep pairing than the command looks again
     for, it removes the devices it knew of and says that one **may still be paired**, and where to
-    revoke it (Settings → Devices and PCs on this PC). Only a line typed at least a second and
+    revoke it (Settings → PCs & devices on this PC). Only a line typed at least a second and
     a half after the question showed answers it. And the first line that comes after a question
     left the screen unanswered (other devices to ask about, this PC joined an account meanwhile,
     or the device became a member) answers nothing, whenever it comes and whatever it says: what
@@ -718,7 +675,7 @@ for it before they show or ask anything.
   once the PC is in the account that signed in and the adding device has brought in the account's
   other devices (**Added. Bringing in your account's other devices…** while it does), and names
   the account by the start of its id. A PC that ended in another account is reported with both ids
-  and what to do (**Revoke all** in Settings → Devices and PCs), is taken off the list of the
+  and what to do (**Revoke all** in Settings → PCs & devices), is taken off the list of the
   account that signed in, and the command fails. After 30 minutes of waiting it stops by itself;
   run it again to keep waiting. The server keeps a window ten minutes from when it was last asked
   for, so the command stops asking, and stops listing the PC anew, ten minutes before its end: a run
@@ -739,18 +696,19 @@ for it before they show or ask anything.
   machine profile makes no such code (409 `machine_profile`): it takes devices through its Ovis
   account, so `link --code` says so, points to `add`, and has nothing to take back.
 
-- **`join`** adds this PC to an account with an **invite**: the signed list's join line
-  (`ovis-join:1:`, [PC invites](account.md#pc-invites)) that a device signed in to the account made,
-  which works once, for 15 minutes. It names the account service, the account, and carries the
-  invite's private key. Nothing is signed in to on the PC. Give it the invite in a file
-  (`--invite-file <path>`: a regular file, read up to 4 KiB; a FIFO or a device is refused at once),
+- **`join`** adds this PC to an account with an **invite** you already have: a join line
+  (`ovis-join:1:`, [PC invites](account.md#pc-invites)), which works once, for 15 minutes. The Ovis
+  apps no longer make invites; without one, add the PC with `login` (`add`). It names the account
+  service, the account, and carries the invite's private key. Nothing is signed in to on the PC. Give
+  it the invite in a file (`--invite-file <path>`: a regular file, read up to 4 KiB; a FIFO or a device
+  is refused at once),
   on standard input (`ovis join -`) or in `OVIS_INVITE`; `ovis join <invite>` works too, but a line
   on the command line shows in the process list to every user of the PC and lands in the shell's
   history, so a script or an agent writes it to a file only it can read. The command trims the line
   and reads it in its one form before anything else, and refuses any other line with nothing sent.
   It acts only on a line for the account service this PC uses (`OVIS_ACCOUNT_SERVICE_URL`, so a
-  staging PC takes staging lines); a line that names the account's signed list is refused, with
-  nothing sent, on an Ovis that follows no list (it says to update Ovis). The line never leaves the
+  staging PC takes staging lines); a line that names a signed list (as Ovis 0.5.10 to 0.5.13 made for
+  an account with one) is refused, with nothing sent. The line never leaves the
   command: it is not printed, logged, written or sent, not even to the Ovis on this PC, and the PC
   proves it holds it by a signature (below).
 
@@ -783,20 +741,6 @@ for it before they show or ask anything.
   gives up. Either way the PC is then in the account, its relay comes online, and the command says
   **Added.** and, at a terminal, goes on to the first device's six digits as `add` does.
 
-  **A line that names the account's signed list** ([A PC joins the list with an
-  invite](account.md#a-pc-joins-the-list-with-an-invite)) joins the PC by that list instead, and
-  the admission is never asked for. With a **plain** invite the command first shows the PC that it
-  holds the line (the PC says what to sign, the line signs it); the PC then posts its card and the
-  command asks it every 6 seconds whether the list holds it (`POST /api/account/list/join`), which
-  it does once a device of the account chose **Add**. With an **auto** invite the PC builds its own entry,
-  the command signs it with the line's key and hands it back, and the PC places it and joins
-  (`…/join/prepare`, `…/join/body`, `…/join/place`); a list that moved meanwhile is tried again, a
-  few times. A PC that joined the list by an invite signs nobody into it, so after **Added.** the
-  command asks for no first device's digits: it says to allow a device that asks to join this PC
-  on another device of the account. A line that names no list, for an account that keeps one, is
-  refused by the account service (`invite_invalid`: the list does not hold that invite as open, as
-  for one that was revoked, used or ran out): ask for a new invite.
-
   A run that ends with this PC in no account (Ctrl+C, the card's time, an auto admission that is not
   there, a refusal, an error of its own) takes this PC off that account's list by its own proof
   (`POST /v1/pcs/{server_id}/leave`), and says so or says what to do when it could not. That removes
@@ -828,7 +772,7 @@ for it before they show or ask anything.
   | 0 | | Added, or in that account already |
   | 1 | `not_added`, `stopped` | Not added: the PC or the account service refused, or Ctrl+C |
   | 2 | `usage` | No invite, two ways at once, an unknown flag, a file that could not be read |
-  | 3 | `invite_invalid` | Not an invite line, one for another account service, or one the service does not take: mistyped, used or expired, or one an account's signed list does not hold as open (revoked, used, run out, or made before the list) |
+  | 3 | `invite_invalid` | Not an invite line, one for another account service, or one the service does not take: mistyped, used or expired |
   | 4 | `not_confirmed` | Not `yes` at the question, or nobody to ask (no terminal, `--json`) and no `--account` |
   | 5 | `account_mismatch` | `--account` names another account than the invite's |
   | 6 | `other_account` | This PC is in another account (`ovis logout` first) |
@@ -836,7 +780,7 @@ for it before they show or ask anything.
   | 8 | `pc_add_cap` | The account added as many PCs as it may for now; the invite stays unused |
   | 9 | `directory_full` | The account's list of PCs is full |
   | 10 | `service_unreachable` | The account service did not answer, or did not say whether it took the PC |
-  | 11 | `not_available` | Not here: invites off for the account, an account with a signed list, an Ovis too old or not this PC's own |
+  | 11 | `not_available` | Not here: invites off for the account, a line that names a signed list, an Ovis too old or not this PC's own |
   | 12 | `relay_unavailable` | The relay cannot run here, or the account service is off on this PC |
   | 13 | `not_running` | Ovis is not running on this PC |
   | 14 | `no_add` | Not added while the PC's card offered Add: nobody pressed it, or a device declined |
@@ -844,19 +788,16 @@ for it before they show or ask anything.
 
   `ovis status --json` prints where the PC stands, for an agent to read before or after:
   `{ "version", "running", "server_id", "relay": { "on", "connected", "phase" } | null, "account",
-  "account_known", "waiting_for_add", "list", "problem" }`. `account` is the id of the account the PC is in (null for
+  "account_known", "waiting_for_add", "problem" }`. `account` is the id of the account the PC is in (null for
   none), told only to the app's owner, as `ovis status` names it: `account_known` is false where the
   command was not let in as the owner. `waiting_for_add` is true while a run of `add` or `join`
   (or the PC's own window) asked for its admission in the last 30 seconds and found none yet (null
-  from an older Ovis). `list` is null unless the PC is pinned to its account's signed list; then it
-  is `{ "pinned_list", "standing", "reason" }`: the list's id, where the PC stands in it, and one
-  sentence saying why the PC lets no device of its account in (or nobody new) and what to do, null
-  while it follows its list as usual. `problem` is null unless the PC answered that it cannot read
+  from an older Ovis). `problem` is null unless the PC answered that it cannot read
   its own account state and lets only itself in: then it is what the PC could not read (a file, a
   folder), and the other account fields are unknown. `server_id` comes from this PC's own window or CLI only (`GET /api/relay`
   names it, and the account named for the relay pass, `relay_account`, to no other caller). Nothing in it is a token, a key or an e-mail address.
 
-**Which copy runs.** An in-app update (**Settings → Updates**) installs a new release beside the
+**Which copy runs.** An in-app update (**Settings → About**) installs a new release beside the
 plugin checkout and does not replace the checkout. `link` follows the release that runs, as
 `phone-setup` does, from the first checkout that has it on. A checkout from before `link` prints
 the usage line without it: reinstall the plugin (`herdr plugin install devswha/ovis`), which
@@ -874,7 +815,7 @@ and anyone who can forward a port to it. On a PC that others log in to, set `OVI
 
 ### Ending access
 
-- **Revoke**, under **Phone & devices** on the PC, closes that phone's relay connections at once:
+- **Revoke**, under **PCs & devices** on the PC, closes that phone's relay connections at once:
   its terminal sockets close with code 1008, its requests are cancelled and the session ends with
   `auth_revoked`. The phone deletes its key for that PC and says it was removed.
 - Turning the relay off closes every relay connection (terminal sockets with code 1001) and the PC's
@@ -1166,7 +1107,6 @@ The relay service has limits of its own (frame size, phones per PC, connections 
 | `internal_error` | something failed on the other side |
 | `account_unreachable` | the PC could not ask the account service whether its account still lists it, so it lets no device of the account in; or, at a join of the account (`pair-intent-account`) whose client offered `account-listing-errors-1`, it could not learn within 8 seconds whether the account asked for this device, so it refuses the join (a join that did not offer it waits as before and hears `auth_failed`); only to a client that offered `account-listing-errors-1`, which a join of the account now offers too ([account.md](account.md#adding-a-pc)) |
 | `account_readd_required` | the PC left its account (the account stopped listing it, or its binding named no listing) and waits to be added again at the PC; only to a client that offered `account-listing-errors-1`, after it proved a key the PC knew for that account. The client keeps its key |
-| `account_list_required` | the PC lets its account's devices in by the account's signed list alone, and has no row for this sign-in: the client signs in again with the key the list holds for it ([account.md](account.md#how-an-app-signs-in-to-a-pinned-pc)); only to a client that offered `account-list-1` and did not require it |
 
 `RESET` ends one stream and leaves the others: `cancelled`, `refused` (over a stream limit, or the
 session is closing), `bad_request`, `body_too_large`, `message_too_large`, `stream_protocol_error`,
@@ -1498,7 +1438,7 @@ plugin ([native-app.md](native-app.md#direct-on-the-same-network)); a browser st
   Tailscale), then the relay, probing earlier routes after admission, every 5 minutes at most and
   when its own addresses change or it wakes. It opens the session on the proven carrier before it
   closes the relay one, so the PC never shows as lost.
-- **Said where it is.** While the relay is on, Settings → Devices and PCs → More settings → Devices and
+- **Said where it is.** While the relay is on, Settings → PCs & devices → More settings → Devices and
   access shows **Direct connection** with its one switch, which governs the home network and the Tailscale
   listener together, and one line: off, "Relay connections stay on the relay."; on, that the Ovis
   app on a phone that reaches this PC on the same Wi-Fi or over Tailscale moves to a direct

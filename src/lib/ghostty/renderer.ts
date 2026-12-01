@@ -76,6 +76,11 @@ export interface RowsRenderer {
   draw(selection: RowSelection, atBottom: boolean, announceNew: boolean): boolean;
   /** draws rows whose selected columns changed, the text being the same */
   redrawSelection(selection: RowSelection): void;
+  /**
+   * moves the drawing down `pixels` (under a row), showing that much of the row over the view's first: `above`, or the
+   * one given last when it is left out
+   */
+  shift(pixels: number, above?: GhosttyRun[] | null): void;
   dispose(): void;
 }
 
@@ -90,17 +95,24 @@ export function createRowsRenderer(screen: HTMLElement, vt: GhosttyVt, style: ()
   above.className = "ghostty-images is-above";
   const cursor = document.createElement("div");
   cursor.className = "ghostty-cursor";
+  const edge = document.createElement("div");
+  edge.className = "ghostty-edge";
+  edge.hidden = true;
+  let edgeRuns: GhosttyRun[] | null = null;
+  let edgeHtml = "";
   for (const decoration of [below, above, cursor]) decoration.setAttribute("aria-hidden", "true");
   const announcer = document.createElement("div");
   announcer.className = "visually-hidden";
   announcer.setAttribute("aria-live", "polite");
-  layer.append(below, text, above, cursor, announcer);
+  // the row over the first sits beside the rows, not among them: the grid's rows are the text's children
+  layer.append(below, text, above, cursor, announcer, edge);
   screen.append(layer);
 
   let cols = 0;
   let rowCount = 0;
   let cellW = 0;
   let cellH = 0;
+  let perCell = false;
   let rowEls: HTMLDivElement[] = [];
   const rowText: string[] = [];
   let rowHtml: string[] = [];
@@ -124,7 +136,11 @@ export function createRowsRenderer(screen: HTMLElement, vt: GhosttyVt, style: ()
     probe.style.cssText = "position:absolute;visibility:hidden;white-space:pre;letter-spacing:0";
     text.append(probe);
     const advance = probe.getBoundingClientRect().width / 50;
+    probe.textContent = "i".repeat(50);
+    const narrow = probe.getBoundingClientRect().width / 50;
     probe.remove();
+    // Shared spacing can correct a monospace face's advance, but compresses narrow letters in a proportional face.
+    perCell = Math.abs(advance - narrow) > 0.5;
     layer.style.letterSpacing = `${cellW - advance}px`;
   };
 
@@ -173,7 +189,9 @@ export function createRowsRenderer(screen: HTMLElement, vt: GhosttyVt, style: ()
     redrawRows();
   });
   const fittedCell = ({ text: glyph, wide }: GhosttyRun["cells"][number], flags: number, own: string): string | null => {
-    if (!wide && !PRIVATE_USE.test(glyph)) return null;
+    const bold = flags & STYLE_BOLD ? " xterm-bold" : "";
+    const plain = (): string | null => perCell ? `<span class="ghostty-cell${bold}"${own ? ` style="${own}"` : ""}>${escapeHtml(glyph)}</span>` : null;
+    if (!wide && !PRIVATE_USE.test(glyph)) return plain();
     if (!asked.has(glyph)) {
       if (asked.size >= MEASURED_MAX) asked.clear();
       asked.add(glyph);
@@ -182,9 +200,8 @@ export function createRowsRenderer(screen: HTMLElement, vt: GhosttyVt, style: ()
     const width = glyphWidth(glyph, flags);
     const size = style().fontSize;
     const css = (...parts: string[]): string => [...parts, own].filter(Boolean).join(";");
-    const bold = flags & STYLE_BOLD ? " xterm-bold" : "";
     if (!wide) {
-      if (!oversizedIcon(glyph, width, cellW)) return null;
+      if (!oversizedIcon(glyph, width, cellW)) return plain();
       if (POWERLINE.test(glyph)) return `<span class="ghostty-icon${bold}"><span class="ghostty-fit${bold}" style="${css(`transform:scaleX(${cellW / width})`, "transform-origin:0 0")}">${escapeHtml(glyph)}</span></span>`;
       return `<span class="ghostty-icon${bold}" style="${css(`font-size:${size * iconScale([width], cellW)}px`)}">${escapeHtml(glyph)}</span>`;
     }
@@ -280,6 +297,10 @@ export function createRowsRenderer(screen: HTMLElement, vt: GhosttyVt, style: ()
     return true;
   };
   let lastSelection: RowSelection = () => null;
+  const paintEdge = (): void => {
+    const html = edgeRuns ? edgeRuns.map((run) => runHtml(run, null)).join("") : "";
+    if (html !== edgeHtml) { edge.innerHTML = html; edgeHtml = html; }
+  };
   const redrawRows = (): void => { rowRuns.forEach((runs, y) => paintRow(y, runs, lastSelection)); };
 
   const picture = (image: GhosttyImage): HTMLCanvasElement | null => {
@@ -344,6 +365,7 @@ export function createRowsRenderer(screen: HTMLElement, vt: GhosttyVt, style: ()
       if (cellW > 0) measureLetterSpacing();
       rowHtml = [];
       redrawRows();
+      paintEdge();
     },
     draw(selection, atBottom, announceNew) {
       lastSelection = selection;
@@ -376,6 +398,15 @@ export function createRowsRenderer(screen: HTMLElement, vt: GhosttyVt, style: ()
     redrawSelection(selection) {
       lastSelection = selection;
       rowRuns.forEach((runs, y) => { if (rowSelected[y] !== String(selection(y))) paintRow(y, runs, selection); });
+    },
+    shift(pixels, rowAbove) {
+      if (rowAbove !== undefined) {
+        edgeRuns = rowAbove;
+        paintEdge();
+      }
+      edge.hidden = pixels === 0 || edgeHtml === "";
+      const transform = pixels > 0 ? `translateY(${pixels}px)` : "";
+      for (const part of [below, edge, text, above, cursor]) part.style.transform = transform;
     },
     dispose() {
       lateFaces.stop();

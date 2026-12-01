@@ -199,11 +199,11 @@ describe("Agy conversation API", () => {
       const url = `http://127.0.0.1:${app.port}/api/pane/conversation?pane_id=${encodeURIComponent(paneId)}`;
       expect(await (await fetch(url)).json()).toEqual({ source: "scrollback", turns: [], unavailable: "unreadable" });
       db = new Database(join(root, "conversations", `${id}.db`));
-      db.exec("PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY)");
+      db.exec("PRAGMA journal_mode=WAL; CREATE TABLE steps(idx INTEGER PRIMARY KEY, status INTEGER NOT NULL DEFAULT 3)");
       const empty = await (await fetch(url)).json();
       expect(empty.source).toBe("agy-transcript"); expect(empty.turns).toEqual([]);
       const row = (step_index: number, type: string, content: string) => JSON.stringify({ step_index, type, status: "DONE", content }) + "\n";
-      db.exec("INSERT INTO steps VALUES (0), (1)");
+      db.exec("INSERT INTO steps(idx) VALUES (0), (1)");
       writeFileSync(path, row(0, "USER_INPUT", "fictional prompt") + row(1, "GENERIC", "x".repeat(5000)));
       const first = await fetch(url), body = await first.json();
       expect(body.source).toBe("agy-transcript");
@@ -213,13 +213,13 @@ describe("Agy conversation API", () => {
       const ref = body.turns[1].parts[0].output_ref;
       const outputUrl = `http://127.0.0.1:${app.port}/api/pane/conversation/tool-output?${new URLSearchParams({ pane_id: paneId, ref })}`;
       expect(await (await fetch(outputUrl)).text()).toBe("x".repeat(5000));
-      db.exec("INSERT INTO steps VALUES (2)");
+      db.exec("INSERT INTO steps(idx) VALUES (2)");
       appendFileSync(path, row(2, "PLANNER_RESPONSE", "Finished"));
       const completed = await fetch(url, { headers: { "if-none-match": first.headers.get("etag")! } });
       expect(completed.status).toBe(200);
       expect((await completed.json()).activity).toBe("idle");
       expect(completed.headers.get("etag")).not.toBe(first.headers.get("etag"));
-      db.exec("INSERT INTO steps VALUES (3)");
+      db.exec("INSERT INTO steps(idx) VALUES (3)");
       appendFileSync(path, row(3, "USER_INPUT", "New work"));
       expect((await (await fetch(url)).json()).activity).toBe("working");
       const changes: string[] = [];
@@ -348,6 +348,29 @@ describe("GET /api/pane/plan", () => {
       expect(body.error.code).toBe(code);
       expect(typeof body.error.message).toBe("string");
     }
+  });
+});
+
+describe("/api/pane/model", () => {
+  const post = (body: unknown, path = "/api/pane/model") => fetch(base() + path, { method: "POST", headers: { "content-type": "application/json", "x-herdr-machine": "1" }, body: JSON.stringify(body) });
+  const code = async (response: Response) => [response.status, ((await response.json()) as ApiError).error.code] as const;
+
+  it("answers a pane whose agent it cannot ask as data 404, and refuses a malformed change before asking herdr", async () => {
+    const owned = await workspaceCreate({ cwd: tmpdir(), label: "ovis-test-pane-model" });
+    const paneId = owned.root_pane.pane_id;
+    try {
+      expect(await code(await fetch(`${base()}/api/pane/model?pane_id=${paneId}`))).toEqual([404, "no_model_control"]);
+      // an agent herdr reports in the pane is not a data path: where agent tools do not run (no FAP terminal driver to
+      // type its /model), a terminal Claude Code is picked in its terminal, and the answer says so
+      await herdrRpc("pane.report_agent", { pane_id: paneId, source: "ovis-test", agent: "claude", state: "idle" });
+      expect(await code(await fetch(`${base()}/api/machines/local/pane/model?pane_id=${paneId}`))).toEqual([404, "model_in_terminal"]);
+      expect(await code(await post({ pane_id: paneId, model: "opus" }))).toEqual([404, "model_in_terminal"]);
+      expect(await code(await post({ pane_id: paneId, model: "opus" }, "/api/machines/local/pane/model"))).toEqual([404, "model_in_terminal"]);
+    } finally { await workspaceClose(owned.workspace.workspace_id); }
+    expect(await code(await fetch(`${base()}/api/pane/model`))).toEqual([400, "missing_pane_id"]);
+    expect(await code(await post({ model: "opus" }))).toEqual([400, "missing_pane_id"]);
+    expect(await code(await post({ pane_id: "w9999:p9999", model: "opus", effort: "high" }))).toEqual([400, "invalid_model_change"]);
+    expect(await code(await fetch(`${base()}/api/pane/model?pane_id=w9999:p9999`, { method: "PUT" }))).toEqual([400, "method_not_allowed"]);
   });
 });
 

@@ -8,6 +8,7 @@ import type { RelaySocket } from "../../shared/relay-channel.ts";
 import type { AgentStatus, HerdrPane, PaneContext, PlanSummary, ServerMessage, SessionSnapshot } from "../../shared/protocol.ts";
 import { alertStatus, paneAlertsMuted, pushPaneTitle } from "../../shared/notify-policy.ts";
 import { AgentTaskStatus, isTaskAgent } from "../agent-tasks.ts";
+import { resolvePiRuns } from "../pi-subagents.ts";
 import { resolveAgyStore } from "../agy-store.ts";
 import { BackgroundWait } from "../background-wait.ts";
 import { CardWaits, changedHands, type Roster } from "../card-waits.ts";
@@ -57,6 +58,7 @@ import type { Telemetry, VisitPane } from "../telemetry.ts";
 import type { UsageLoginService } from "../usage-login.ts";
 import type { UsageService } from "../usage.ts";
 import { type Client, send } from "./connections.ts";
+import { SidebarTurns } from "./sidebar-turns.ts";
 import type { TelemetryIngress, TelemetrySurface } from "../../shared/telemetry.ts";
 
 const VISIT_READ_MS = 10 * 60_000;
@@ -148,6 +150,10 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
   // on herdr-core every status is the program's own report (completion.ts reportedOnly)
   const completions = new CompletionTracker(join(options.stateDir ?? defaultStateDir(), "completions.json"), undefined, () => capabilities().agents === "reported");
   const finishes = new Finishes(options.herdrIdentity);
+  const sidebarTurns = new SidebarTurns({ now: options.statusNow ?? Date.now, epoch: () => finishes.epoch,
+    agent: pane => agentNow.get(pane), revision: pane => lastPanes?.get(pane)?.revision,
+    publish: frame => broadcastAll(frame),
+  });
   let liveHerdr: string | null = null;
   const omo = new OmoStatus({
     discover: (panes) => omoPanes(panes),
@@ -213,6 +219,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
   const cards = new CardWaits(
     (pane, panes) => waitingCard(pane, panes, { codexHome: options.codexHome, openCodeStateDir: options.openCodeStateDir, openCodeState: cardOpenCode, ompLookups: cardOmp }),
     (paneId, waiting) => cardChanged(paneId, waiting),
+    snapshot => sidebarTurns.apply(snapshot),
   );
   const alert = (paneId: string, status: AgentStatus): void => { push.onStatus(paneId, cards.status(paneId, displayStatus(paneId, status))).catch(logPushError); };
   let lastPanes: Map<string, HerdrPane> | null = null;
@@ -229,7 +236,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
    */
   const agentLifetime = new Map<string, number>();
   const copilotActivity = new CopilotActivity();
-  const handsChanged = (paneId: string): void => { copilotActivity.forget(paneId); agentLifetime.set(paneId, (agentLifetime.get(paneId) ?? 0) + 1); };
+  const handsChanged = (paneId: string): void => { sidebarTurns.vacated(paneId); copilotActivity.forget(paneId); agentLifetime.set(paneId, (agentLifetime.get(paneId) ?? 0) + 1); };
   const eventAgent = new Map<string, { agent: string | null; since: number }>();
   const statusNow = options.statusNow ?? Date.now;
   function newLifetime(paneId: string, keep: string | null): void {
@@ -372,6 +379,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
   });
   const taskAgents = new AgentTaskStatus({
     resolve: async (pane) => {
+      if (pane.agent === "pi") return resolvePiRuns(pane);
       if (pane.agent === "grok") {
         // no owner: a Grok restarted on the same session keeps the pane's turn, and its start drops what the old one ran
         const session = await resolveGrokSession(pane);
@@ -381,8 +389,11 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
       return store === null ? null : { path: store.path, started: await processStartUpperBoundAsync(store.pid), owner: `${store.pid}:${store.started}` };
     },
     onReset: (paneId) => { if (isTaskAgent(agentNow.get(paneId))) newLifetime(paneId, null); },
-    onChange: (paneId, count) => {
-      if (isTaskAgent(agentNow.get(paneId)) && !omo.runs(paneId)) claudeAgentsChanged(paneId, count.running, count.turnRunning, count.promptAt, false, null, false, count.capped);
+    onChange: (paneId, count, baseline) => {
+      if (isTaskAgent(agentNow.get(paneId)) && !omo.runs(paneId)) {
+        if (!baseline) waits.restedUnseen(paneId, count.turnRunning, count.promptAt);
+        claudeAgentsChanged(paneId, count.running, count.turnRunning, count.promptAt, false, null, false, count.capped);
+      }
     },
   });
   function owns(paneId: string, tracker: "claude" | "opencode"): boolean {
@@ -554,7 +565,12 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     const codexRead = ++codexReads;
     const promptCheckpoint = options.openCodeState?.checkpoint();
     const read = opencodeAgents.beginRead();
-    const snapshot = await omoSnapshot();
+    const before = sidebarTurns.checkpoint();
+    const snapshot = await readOmoSnapshot(async () => {
+      const raw = await sessionSnapshot();
+      if (before.size) for (const pane of raw.panes) if ((agentRead.get(pane.pane_id) ?? 0) <= read) sidebarTurns.observe(pane, before);
+      return raw;
+    }, omo);
     await gjc.refresh(snapshot.panes);
     for (const pane of snapshot.panes) if (letta.runs(pane.pane_id) && (pane.agent !== "letta" || pane.agent_status !== "unknown")) letta.ended(pane.pane_id);
     await letta.refresh(snapshot.panes);
@@ -599,6 +615,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     }
     for (const paneId of [...agentNow.keys()]) {
       if (ids.has(paneId) || (agentRead.get(paneId) ?? 0) > read) continue;
+      sidebarTurns.vacated(paneId);
       if (codexTurns.has(paneId)) codexWorking(paneId, false);
       agentNow.delete(paneId);
       agentRead.delete(paneId);
@@ -722,6 +739,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
   }) : null;
 
   function broadcastAll(message: ServerMessage): void {
+    if (message.type === "pane-status") message = sidebarTurns.frame(message);
     if (message.type === "pane-status" || message.type === "pane-exited" || message.type === "session-changed") desktopActivity?.changed();
     machines?.localMessage(message);
     for (const client of clients) send(client, message);
@@ -838,6 +856,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
       if (!replay) releaseOpenCodePane(paneId);
     }
     const ran = agentNow.get(paneId);
+    if (!replay) sidebarTurns.observe({ pane_id: paneId, agent_status: read });
     if (agent !== "copilot") copilotActivity.forget(paneId);
     agentNow.set(paneId, agent);
     // its agent is gone (it exited at its card): the wait goes with it, so does a read of its screen under way, and the
@@ -878,6 +897,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     if (!gjc.runs(paneId)) forgetGjcWait(paneId);
     const named = [{ pane_id: paneId, agent: omo.runs(paneId) ? "omo" : gjc.runs(paneId) ? "gjc" : agent }];
     if (machines) machines.localAgents(named); else bridgeAgents!.status(named);
+    if (ran && !named[0]!.agent) sidebarTurns.vacated(paneId);
     if (named[0]!.agent && changedHands({ agent: ran }, named[0]!)) handsChanged(paneId);
     agentNow.set(paneId, named[0]!.agent ?? null);
     agentRead.set(paneId, opencodeAgents.beginRead());
@@ -1230,6 +1250,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
   const shellSnapshots = new WeakSet<HerdrPane>();
   const snapshotVerifications = new WeakMap<HerdrPane, number>();
   function paneGone(paneId: string): void {
+    sidebarTurns.vacated(paneId);
     copilotActivity.forget(paneId);
     cards.forget(paneId);
     lastPanes?.delete(paneId);
@@ -1360,6 +1381,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
       push.closed(paneId);
     },
     onPaneMoved: (from, to, status) => {
+      sidebarTurns.vacated(from);
       options.paneVacated?.(from);
       const renumber = finishes.moved(from, to);
       for (const state of [codexFailedAt, codexTurns, codexLooked, codexSessions, codexRetryAt] as Map<string, unknown>[]) if (state.has(from)) { state.set(to, state.get(from)); state.delete(from); }
@@ -1455,7 +1477,7 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
   plans.start();
 
   const untrackOpenCode = trackVerifiedOpenCodePanes((paneId) => collector.trackPane(paneId), () => collector.refresh());
-  const tracked = { ...collector, stop() { cardsStopped = true; clearInterval(activityTimer); copilotActivity.stop(); untrackOpenCode(); stopMutes(); stopSubmitted(); stopAnswered(); stopCardTimer(); desktopActivity?.stop(); taskAgents.stop(); stopServed(); collector.stop(); } };
+  const tracked = { ...collector, stop() { cardsStopped = true; sidebarTurns.clear(); clearInterval(activityTimer); copilotActivity.stop(); untrackOpenCode(); stopMutes(); stopSubmitted(); stopAnswered(); stopCardTimer(); desktopActivity?.stop(); taskAgents.stop(); stopServed(); collector.stop(); } };
 
   /**
    * `fresh` is asked of every caller: a wiring that dropped it would make delivery's last checks read an answer up
@@ -1475,5 +1497,5 @@ export function createStatusHub<Owner, Lease>({ options, devices, preferences, c
     const identity = finishes.herdrIdentity();
     return identity === null || identity !== liveHerdr ? undefined : herdrLifetime(identity);
   };
-  return { push, alertWebhook, omo, gjc, letta, claudeAgents, opencodeAgents, codexTasks, taskAgents, plans, cards, cardTick, clientSnapshot, deliverySnapshot, currentHerdrLifetime, queueHeld, countVisit, machines, broadcastAll, logPushError, collector: tracked, waitTimer, hookTurn, contextChanged, codexLooks };
+  return { push, alertWebhook, omo, gjc, letta, claudeAgents, opencodeAgents, codexTasks, taskAgents, plans, cards, cardTick, clientSnapshot, deliverySnapshot, currentHerdrLifetime, queueHeld, countVisit, machines, broadcastAll, logPushError, collector: tracked, waitTimer, hookTurn, contextChanged, codexLooks, sidebarTurns };
 }

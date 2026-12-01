@@ -8,12 +8,12 @@ import baseline from "./themes.legacy-baseline.json";
 import { DEFAULT_THEME, ROLES, SHADOW_GEOMETRY, SUPPORTED_ENTRIES, THEME_IDS, themeColor as tableThemeColor } from "./themes.ts";
 import { DEFAULT_ID } from "../../scripts/generate-themes.ts";
 import { FONT_FAMILY_MAX_CHARS } from "./fontFamily.ts";
-import { DEFAULT_KEY_BAR_ITEMS, migrateKeyBarItems } from "./keyBar.ts";
+import { DEFAULT_KEY_BAR_ITEMS, KEY_BAR_LEAN_ITEMS, migrateKeyBarItems , type KeyBarItem } from "./keyBar.ts";
 import { SHARED_SETTING_KEYS } from "../../shared/preferences.ts";
 import { TELEMETRY_SETTINGS_KEYS, TELEMETRY_THEME_SIDE_KEYS, telemetrySettings } from "../../shared/telemetry.ts";
 import { NOTICE_VERSION } from "../../shared/telemetry-notice.ts";
 import { SETTING_SCOPE, telemetrySettingsSnapshot, alertPrefs, CHAT_FONT_MAX, CHAT_FONT_MIN, CHAT_LANE_MAX_REM, CHAT_LANE_MIN, CHAT_WIDTHS, chatFontSize, chatLaneLength, chatLaneWidth, DEFAULT_SETTINGS, QUICK_REPLIES_MAX, QUICK_REPLY_MAX_CHARS, quickReplyButtons, sanitizeSettings, terminalTheme, forgetPaneViews, DICTATION_LANGUAGES, VOICE_BUTTONS, VOICE_ENGINES, wantsVoiceInput } from "./settings.ts";
-import { applyToDocument, loadSettings, pcLoadOn, PHONE_INBOX_STORAGE_KEY, phoneInboxOn, saveBootRows, saveSettings, secretFieldOn, TERMINAL_SECRET_FIELD_STORAGE_KEY } from "./settings.ts";
+import { applyToDocument, KEY_BAR_STORAGE_KEY, loadSettings, pcLoadOn, PHONE_INBOX_STORAGE_KEY, phoneInboxOn, saveBootRows, saveSettings, secretFieldOn, TERMINAL_SECRET_FIELD_STORAGE_KEY } from "./settings.ts";
 import { customRow, NO_CUSTOM_THEMES, readThemeFile, withTheme } from "./customThemes.ts";
 import { CUSTOM_ROWS_STORAGE_KEY, CUSTOM_THEMES_STORAGE_KEY } from "./themeBoot.ts";
 import { sanitizeSettings as oldSanitizeSettings, saveSettings as oldSaveSettings } from "./settings.legacy-fixture.ts";
@@ -87,6 +87,80 @@ describe("saved theme migration", () => {
     records.clear();
     oldSaveSettings({ ...oldSanitizeSettings({}), terminalFontSize: 18 });
     expect(loadSettings().voiceInput).toBe("auto");
+  });
+
+  it("keeps panel keys, key sequences, a kept custom bar and the person's own keys through an older tab's whole-record save", () => {
+    const items: KeyBarItem[] = [
+      { type: "modifier", modifier: "ctrl" }, { type: "key", key: "Escape" }, { type: "panel", panel: "arrows" },
+      { type: "steps", steps: [{ key: "b", modifiers: { ctrl: true, alt: false, shift: false } }, { key: "t", modifiers: { ctrl: false, alt: false, shift: false } }] },
+    ];
+    const custom: KeyBarItem[] = [{ type: "key", key: "F5" }, { type: "panel", panel: "replies" }];
+    const own: KeyBarItem[] = [{ type: "text", text: "git status", enter: true, label: "st" }];
+    saveSettings(sanitizeSettings({ keyBarItems: items, keyBarCustomItems: custom, keyBarOwnKeys: own }));
+    // the older code reads the plain keys it knows from the main record
+    expect(readOld().keyBarItems).toEqual(items.slice(0, 2));
+    oldSaveSettings({ ...readOld(), terminalFontSize: 18 });
+    expect(loadSettings().keyBarItems).toEqual(items);
+    expect(loadSettings().keyBarCustomItems).toEqual(custom);
+    expect(loadSettings().keyBarOwnKeys).toEqual(own);
+    expect(loadSettings().terminalFontSize).toBe(18);
+  });
+
+  it("keeps the person's own key bar keys when a tab of the build before them saves the key bar record", () => {
+    const own: KeyBarItem[] = [{ type: "text", text: "git status", enter: true }];
+    saveSettings(sanitizeSettings({ keyBarOwnKeys: own }));
+    // that build writes the record with the fields it knows, and no other key of the key bar's
+    window.localStorage.setItem(KEY_BAR_STORAGE_KEY, JSON.stringify({ items: DEFAULT_SETTINGS.keyBarItems, custom: null, history: true }));
+    expect(loadSettings().keyBarOwnKeys).toEqual(own);
+  });
+
+  it("keeps the style chosen for a Custom key bar through an older tab's whole-record save", () => {
+    saveSettings(sanitizeSettings({ keyBarCustomStyle: "lean" }));
+    expect(readOld()).not.toHaveProperty("keyBarCustomStyle");
+    oldSaveSettings({ ...readOld(), terminalFontSize: 18 });
+    expect(loadSettings().keyBarCustomStyle).toBe("lean");
+    expect(loadSettings().terminalFontSize).toBe(18);
+  });
+
+  it("lets an older tab's edit of the plain keys win over the stored key bar", () => {
+    saveSettings(sanitizeSettings({ keyBarItems: [{ type: "key", key: "Escape" }, { type: "panel", panel: "arrows" }] }));
+    oldSaveSettings({ ...readOld(), keyBarItems: [{ type: "key", key: "Escape" }, { type: "key", key: "F5" }] });
+    expect(loadSettings().keyBarItems).toEqual([{ type: "key", key: "Escape" }, { type: "key", key: "F5" }]);
+  });
+
+  it("gives a fixed layout stored before the History key that key once, and keeps a bar saved without it", () => {
+    const leanBefore: KeyBarItem[] = [{ type: "modifier", modifier: "ctrl" }, { type: "key", key: "Escape" }, { type: "key", key: "Tab" }, { type: "panel", panel: "arrows" }, { type: "panel", panel: "replies" }];
+    putOld({ keyBarItems: leanBefore.slice(0, 3) });
+    records.set("ovis:key-bar", JSON.stringify({ items: leanBefore, custom: null }));
+    expect(loadSettings().keyBarItems).toEqual(KEY_BAR_LEAN_ITEMS);
+    saveSettings(sanitizeSettings({ ...loadSettings(), keyBarItems: leanBefore }));
+    expect(loadSettings().keyBarItems).toEqual(leanBefore);
+
+    // a record from before the separate key bar record: Basic as it was then
+    records.clear();
+    putOld({ keyBarItems: DEFAULT_KEY_BAR_ITEMS.filter((item) => item.type !== "panel") });
+    expect(loadSettings().keyBarItems).toEqual(DEFAULT_KEY_BAR_ITEMS);
+  });
+
+  it("keeps a stored bar whose main record holds no plain keys at all", () => {
+    const items: KeyBarItem[] = [...DEFAULT_KEY_BAR_ITEMS, { type: "panel", panel: "arrows" }];
+    putOld({ language: "en" });
+    records.set("ovis:key-bar", JSON.stringify({ items, custom: null, history: true }));
+    expect(loadSettings().keyBarItems).toEqual(items);
+  });
+
+  it("keeps text keys and key names through a save and an older tab's whole-record save", () => {
+    const items: KeyBarItem[] = [
+      { type: "key", key: "Escape" },
+      { type: "key", key: "c", modifiers: { ctrl: true, alt: false, shift: false }, label: "Stop" },
+      { type: "text", text: "git status", enter: true, label: "gs" },
+      { type: "text", text: "cd ~/", enter: false },
+    ];
+    saveSettings(sanitizeSettings({ keyBarItems: items }));
+    expect(loadSettings().keyBarItems).toEqual(items);
+    expect(readOld().keyBarItems).toEqual(items.slice(0, 1));
+    oldSaveSettings({ ...readOld(), terminalFontSize: 18 });
+    expect(loadSettings().keyBarItems).toEqual(items);
   });
 
   it("survives an old sanitizer and whole-record unrelated save (f)", () => {
@@ -589,6 +663,13 @@ it("keeps a Codex pane's drag Ovis's until this device hands it to Codex, and ke
   expect(SHARED_SETTING_KEYS as readonly string[]).not.toContain("codexDrag");
 });
 
+it("keeps the Memory page out of Settings until this device turns it on", () => {
+  expect(DEFAULT_SETTINGS.memoryNotes).toBe(false);
+  expect(sanitizeSettings({ memoryNotes: true }).memoryNotes).toBe(true);
+  expect(sanitizeSettings({ memoryNotes: "true" }).memoryNotes).toBe(false);
+  expect(SETTING_SCOPE.memoryNotes).toBe("device");
+});
+
 it("keeps the sidebar's hover peek off until this device turns it on, and keeps that choice its own", () => {
   expect(DEFAULT_SETTINGS.sidebarPeek).toBe(false);
   expect(sanitizeSettings({}).sidebarPeek).toBe(false);
@@ -929,6 +1010,37 @@ it("keeps the key bar under the input line until this device folds it", () => {
   expect(sanitizeSettings({ terminalFoldKeyBar: "true" }).terminalFoldKeyBar).toBe(false);
   expect(sanitizeSettings({ terminalFoldKeyBar: true }).terminalFoldKeyBar).toBe(true);
   expect(SETTING_SCOPE.terminalFoldKeyBar).toBe("device");
+});
+
+it("keeps a set-aside custom key bar on this device only, sanitized like the bar itself", () => {
+  expect(sanitizeSettings({}).keyBarCustomItems).toBeNull();
+  expect(sanitizeSettings({ keyBarCustomItems: "x" }).keyBarCustomItems).toBeNull();
+  expect(sanitizeSettings({ keyBarCustomItems: [{ type: "key", key: "F5" }, { type: "key", key: "rm -rf /" }] }).keyBarCustomItems).toEqual([{ type: "key", key: "F5" }]);
+  expect(SETTING_SCOPE.keyBarCustomItems).toBe("device");
+});
+
+it("draws a Custom key bar as Basic's bar until this device chooses Lean's rounded row for it", () => {
+  expect(sanitizeSettings({}).keyBarCustomStyle).toBe("full");
+  expect(sanitizeSettings({ keyBarCustomStyle: "lean" }).keyBarCustomStyle).toBe("lean");
+  expect(sanitizeSettings({ keyBarCustomStyle: "custom" }).keyBarCustomStyle).toBe("full");
+  expect(SETTING_SCOPE.keyBarCustomStyle).toBe("device");
+});
+
+it("keeps the person's own key bar keys on this device only, sanitized like the bar itself", () => {
+  expect(sanitizeSettings({}).keyBarOwnKeys).toEqual([]);
+  expect(sanitizeSettings({ keyBarOwnKeys: "x" }).keyBarOwnKeys).toEqual([]);
+  const text: KeyBarItem = { type: "text", text: "git status", enter: true };
+  expect(sanitizeSettings({ keyBarOwnKeys: [text, { type: "text", text: "clear\u001b[2J", enter: true }, text] }).keyBarOwnKeys).toEqual([text]);
+  expect(SETTING_SCOPE.keyBarOwnKeys).toBe("device");
+});
+
+it("keeps the chat key row, double-tap paste and key vibration off until this device turns them on", () => {
+  for (const key of ["chatKeyRow", "terminalDoubleTapPaste", "keyBarHaptics"] as const) {
+    expect(sanitizeSettings({})[key]).toBe(false);
+    expect(sanitizeSettings({ [key]: "true" })[key]).toBe(false);
+    expect(sanitizeSettings({ [key]: true })[key]).toBe(true);
+    expect(SETTING_SCOPE[key]).toBe("device");
+  }
 });
 
 it("draws no Attach files control in the terminal until this device turns it on", () => {
@@ -1514,7 +1626,7 @@ describe("key bar settings", () => {
     const reloaded = sanitizeSettings(JSON.parse(JSON.stringify(settings)));
     expect(reloaded.keyBarItems).toEqual(settings.keyBarItems);
     expect(sanitizeSettings({ ...reloaded, theme: "light" }).keyBarItems).toEqual(settings.keyBarItems);
-    expect(settings.keyBarItems.map((item) => item.type === "modifier" ? item.modifier : item.key)).toEqual(["ArrowLeft", "shift", "Enter"]);
+    expect(settings.keyBarItems.map((item) => item.type === "modifier" ? item.modifier : item.type === "key" ? item.key : item.type)).toEqual(["ArrowLeft", "shift", "Enter"]);
   });
 });
 
@@ -1570,11 +1682,24 @@ it("keeps where web links open to a tab or the panel, a tab by default", () => {
   for (const bad of ["minimal", "High", null]) expect(sanitizeSettings({ codexLaunchEffort: bad }).codexLaunchEffort).toBe("");
 });
 
+it("keeps each agent's permission only where its launch takes it, and none by default", () => {
+  expect(DEFAULT_SETTINGS.agentPermissions).toEqual({});
+  expect(sanitizeSettings({ agentPermissions: { copilot: "on", devin: "smart", grok: "yolo", gjc: "on", omo: 1, kiro: "off" } }).agentPermissions).toEqual({ copilot: "on", devin: "smart" });
+  expect(sanitizeSettings({ agentPermissions: ["copilot"] }).agentPermissions).toEqual({});
+  expect(sanitizeSettings({}).agentPermissions).toEqual({});
+});
+
 it("keeps a known browser tool only for an agent that takes one, none by default", () => {
   expect(DEFAULT_SETTINGS.agentBrowserTools).toEqual({});
   expect(sanitizeSettings({ agentBrowserTools: { claude: "playwright", copilot: "chrome-devtools", grok: "playwright", codex: "npx evil" } }).agentBrowserTools)
     .toEqual({ claude: "playwright", copilot: "chrome-devtools" });
   expect(sanitizeSettings({ agentBrowserTools: "playwright" }).agentBrowserTools).toEqual({});
+});
+
+it("keeps pi's approvals on unless turned off", () => {
+  expect(DEFAULT_SETTINGS.piApprovals).toBe(true);
+  expect(sanitizeSettings({ piApprovals: false }).piApprovals).toBe(false);
+  for (const bad of ["off", 0, null]) expect(sanitizeSettings({ piApprovals: bad }).piApprovals).toBe(true);
 });
 
 describe("shared settings", () => {

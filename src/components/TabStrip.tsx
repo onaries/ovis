@@ -17,7 +17,7 @@ import { shownTabLabels, subscribeTabLabels } from "../lib/tabLabels.ts";
 import { STRIP_AT_REST, stripPlaced, stripScrolled, stripSelected, type StripScroll } from "../lib/tabStripScroll.ts";
 import { TAB_MIN_WIDTH, tabsInRow } from "../lib/tabOverflow.ts";
 import { PANE_TABPANEL_ID, paneTabPanelLabel } from "../lib/paneRegion.ts";
-import { CRAMPED_QUERY, paneInput, SOLO_PANE_QUERY, tabRowHidden } from "../lib/paneCanvas.ts";
+import { CRAMPED_QUERY, paneInput, SOLO_PANE_QUERY, tabRowHidden, withoutTabTwins } from "../lib/paneCanvas.ts";
 import { rosterPanes } from "../lib/dagPane.ts";
 import { moveDestinations } from "../lib/layoutTargets.ts";
 import { useAppLayout, useMachineApi, useMachineId } from "../lib/machineContext.tsx";
@@ -72,10 +72,10 @@ export interface TabStripProps {
   phoneRow?: boolean;
 }
 
-const LONG_PRESS_MS = 450;
-const LONG_PRESS_SLOP = 8;
+export const LONG_PRESS_MS = 450;
+export const LONG_PRESS_SLOP = 8;
 /** the click a lifted long press still sends is the press's, not a pick; a later one (a key, a mouse) is a pick again */
-const LONG_PRESS_CLICK_MS = 600;
+export const LONG_PRESS_CLICK_MS = 600;
 
 export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNewTab, onNewTerminal, onMoveToWorkspace, paneActions, panelId = PANE_TABPANEL_ID, splitDrag = false, renameRequest = null, onRenameHandled, closeRequest = null, onCloseHandled, end, inHeader = false, sheet = null, onSheetClose, browserTabs = false, closable = true, phoneRow = false }: TabStripProps) {
   const t = useT();
@@ -164,6 +164,16 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
   const panes = rosterPanes(snapshot.panes.filter((pane) => pane.workspace_id === workspace.workspace_id), selectedPane.pane_id);
   // The snapshot order is authoritative; number identifies a tab and does not change on a move.
   const tabs = snapshot.tabs.filter((tab) => tab.workspace_id === workspace.workspace_id);
+  // every tab still open on this PC: a tab moved to another workspace keeps its unfinished name
+  const tabIds = snapshot.tabs.map((tab) => tab.tab_id).join("\n");
+  // herdr numbers a new tab after the highest one left, so a closed tab's id comes back: its unfinished name must not come back with it
+  useEffect(() => {
+    const open = new Set(tabIds.split("\n"));
+    for (const key of renameDraftStore.keys()) {
+      const [keyOwner, tabId] = JSON.parse(key) as [string, string];
+      if (keyOwner === owner && !open.has(tabId)) renameDraftStore.delete(key);
+    }
+  }, [owner, tabIds]);
   const moveToWorkspace = (tab: HerdrTab, targetWorkspaceId: string): void => {
     setError(null);
     void onMoveToWorkspace?.(tab.tab_id, targetWorkspaceId).catch((reason: unknown) => setError(routeMissing(reason) ? t("This PC's bridge does not offer this yet") : t("Move failed: {reason}", { reason: said(reason) })));
@@ -615,8 +625,8 @@ export function TabStrip({ snapshot, workspace, selectedPane, onSelectPane, onNe
     // the pane's actions list the tab's panes too where the tab row counts as hidden (the header's tabs): once is enough
     const listed = [...tabItems, ...paneList];
     const paneItems = touch && tab.tab_id === selectedPane.tab_id
-      ? (paneActions?.(selectedPane.pane_id) ?? []).filter((item) => !listed.some((own) => own.id === item.id) && (!soloPanes
-        || (item.id === "zoom" ? layout?.zoomed : item.id !== "split-right" && item.id !== "split-down"))) : [];
+      ? withoutTabTwins((paneActions?.(selectedPane.pane_id) ?? []).filter((item) => !listed.some((own) => own.id === item.id) && (!soloPanes
+        || (item.id === "zoom" ? layout?.zoomed : item.id !== "split-right" && item.id !== "split-down" && item.id !== "bring-pane"))), [...tabItems, ...(paneActions?.(selectedPane.pane_id) ?? [])], panesOf(tab).length === 1) : [];
     const groups: RowMenuItem[][] = [
       paneList,
       paneItems,

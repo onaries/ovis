@@ -1,6 +1,6 @@
 import "./adopt-legacy-env.ts";
 import { dropDesktopOwnerFd } from "./account/local-confirm.ts";
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { DEFAULT_PORT } from "../shared/protocol.ts";
 import { readUpdateIpcRequest } from "../shared/update.ts";
@@ -12,45 +12,8 @@ import { COMPILED, ENTRIES, entryCommand, ROOT } from "./entries.ts";
 import { installedBinaryAt, pluginBinaryOf } from "./updater.ts";
 import { acquireOwnerDirectory } from "./owner-guard.ts";
 import { profileFolderRefusal } from "./profile-marker.ts";
-import { runCommand, updateChannel, Updater, type Release } from "./updater.ts";
-
-const RUST_HOST_RETRY_MS = 6 * 60 * 60_000;
-/**
- * How long a stopping supervisor waits for its Rust PTY host try to end: the try's 2 s SIGTERM grace,
- * then 5 s after its group's SIGKILL. A descendant that left the group, or one the kernel cannot kill
- * yet (D state), may keep the try's pipes open for good; the supervisor still exits, or the plugin
- * could never start it again.
- */
-const RUST_HOST_STOP_MS = 7_000;
-
-function installMissingRustHost(directory: string, signal: AbortSignal): Promise<void> | null {
-  const bin = join(directory, "bin");
-  if (process.platform === "win32" || !existsSync(join(directory, "scripts", "pty-sidecar.ts"))
-    || existsSync(join(bin, "ovis-pty-sidecar.json"))) return null;
-  const attempt = join(bin, "ovis-pty-sidecar.attempt");
-  try {
-    if (Date.now() - statSync(attempt).mtimeMs < RUST_HOST_RETRY_MS) return null;
-  } catch {}
-  try {
-    mkdirSync(bin, { recursive: true });
-    writeFileSync(attempt, `${new Date().toISOString()}\n`);
-  } catch (error) {
-    console.error("Rust PTY host install not tried: its attempt could not be marked", error);
-    return null;
-  }
-  return runCommand(directory, [process.execPath, "scripts/pty-sidecar.ts", "install"], signal, 120_000).then(
-    (output) => console.log(output),
-    (error: unknown) => console.error("Rust PTY host install failed; herdr's terminals are mirrored until it is installed", error),
-  );
-}
-
-async function boundedStop(try_: Promise<void>, directory: string): Promise<void> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const late = new Promise<"late">((resolve) => { timer = setTimeout(() => resolve("late"), RUST_HOST_STOP_MS); });
-  const outcome = await Promise.race([try_.then(() => "ended" as const), late]);
-  clearTimeout(timer);
-  if (outcome === "late") console.warn(`Rust PTY host install in ${directory} did not end ${RUST_HOST_STOP_MS / 1000} s after it was stopped; exiting anyway. A process of it may still run.`);
-}
+import { updateChannel, Updater, type Release } from "./updater.ts";
+import { boundedStop, installMissingRustHost } from "./rust-host-install.ts";
 
 export async function runSupervisor(root = ROOT) {
   // the desktop app's confirm channel is the server's alone: never passed on, never held by a child of this one
@@ -76,6 +39,21 @@ export async function runSupervisor(root = ROOT) {
   const socketPath = resolve(herdrSocketPath());
   const stateDir = updateStateDir(root, port, appStateDir);
   mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  // An update's supervisor that the TypeScript launcher of a checkout from before the Rust launcher started (this
+  // version's own managed.ts says OVIS_TS_LAUNCHER): that checkout's start and stop are its version's until herdr
+  // moves it, so this release's Rust launcher takes over here (scripts/plugin.ts launcherHandover) and this chain exits.
+  const ownLauncher = process.env["OVIS_TS_LAUNCHER"] === "1";
+  delete process.env["OVIS_TS_LAUNCHER"];
+  if (typeof process.send === "function" && process.env["OVIS_LAUNCHER"] === "1" && !ownLauncher && legacyStateDir === null && resolve(ROOT) !== root) {
+    const handover = Bun.spawn([...entryCommand("plugin"), "launcher-handover", String(process.ppid)], {
+      cwd: root, windowsHide: true, stdin: "ignore", stdout: "inherit", stderr: "inherit",
+    });
+    if (await handover.exited === 0) {
+      // the old managed.ts exits with this once it was told the supervisor is ready; told otherwise it starts another
+      await new Promise<void>((done) => process.send!({ type: "supervisor-ready" }, undefined, undefined, () => done()));
+      process.exit(0);
+    }
+  }
   // A crash or a forced Windows shutdown skips lock cleanup, and the old PID may belong to
   // someone else by now: the lock records the owner's birth, so only a provably gone owner is replaced.
   const lock = acquireOwnerDirectory(join(stateDir, "supervisor.lock"), {

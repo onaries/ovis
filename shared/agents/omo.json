@@ -1,0 +1,72 @@
+{
+  "id": "omo",
+  "wires": [
+    {
+      "wire": "terminal",
+      "screen_end": null,
+      "interrupt": {
+        "only_when": "working"
+      },
+      "launch": {
+        "binary": "omo",
+        "mode_args": [
+          "--permission-preset",
+          "read-only"
+        ],
+        "write_args": [
+          "--permission-preset",
+          "full-access"
+        ],
+        "preset_args": {
+          "accept-edits": {
+            "args": [
+              "--permission-preset",
+              "accept-edits"
+            ],
+            "pinned": "accept-edits"
+          },
+          "auto": {
+            "args": [
+              "--permission-preset",
+              "auto"
+            ],
+            "pinned": "auto"
+          }
+        }
+      },
+      "mode": {
+        "pinned": "read-only"
+      },
+      "transcript": {
+        "reader": "omo-transcript"
+      },
+      "turn_end": [
+        "hook",
+        "terminal"
+      ],
+      "approvals": {
+        "hook": "omo"
+      },
+      "input": {
+        "refuse_prefixes": [
+          "/",
+          "!"
+        ],
+        "max_chars": 20000,
+        "box": "agent",
+        "multiline": "bracketed"
+      },
+      "note": "read-only reads freely and asks before edits and shell; the flag outranks a saved full-access, OmO's default (fixtures/omo-5.1.86-permission-preset.json). OmO's own hook tells a run's start and its end for good. It turns bracketed paste on: a task of several lines arrives as one message (fixtures/omo-5.1.86-multiline.json). A lead's child that edits runs with --permission-preset full-access, which OmO applies under the person's own saved preset and rules, never over a deny or an ask of theirs; its workspace preset still asked before OmO's eval tool.",
+      "tested": {
+        "agent": {
+          "from": "5.1.81",
+          "below": "5.2.0"
+        },
+        "multiline": {
+          "from": "5.1.86",
+          "below": "5.2.0"
+        }
+      }
+    }
+  ]
+}

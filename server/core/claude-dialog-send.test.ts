@@ -1,9 +1,13 @@
-import { afterEach, beforeEach, expect, it } from "bun:test";
+import { afterEach, beforeEach, expect, it, spyOn } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { HerdrPane, ServerMessage, SessionSnapshot } from "../../shared/protocol.ts";
 import { HerdrError } from "../herdr/client.ts";
+import * as served from "../runtime/capabilities.ts";
 import { createSubmitText } from "./composer.ts";
+import { connectionData, type Client } from "./connections.ts";
+import { createPendingDelivery } from "./pending.ts";
 
 /**
  * A Chat send to a Claude Code pane whose terminal shows a dialog no reader makes out, in its input box's place: herdr
@@ -20,15 +24,31 @@ let screen: string;
 let processInfoFails: boolean;
 let argv: string[];
 let claude: ReturnType<typeof Bun.spawn>;
+/** What herdr names in front of the pane; the stand-in Claude by default */
+let foreground: () => Record<string, unknown>[];
+/** pane.get's scroll; herdr-core reports none */
+let scroll: Record<string, number> | undefined;
+/** pane.get's agent status */
+let status: string;
+/** Told of each herdr call as it comes */
+let onCall: (call: { method: string; params: Record<string, unknown> }) => void;
+const others: ReturnType<typeof Bun.spawn>[] = [];
 
 /** The PID record Claude Code 2.1.330 keeps for its process, with what it says it waits on. */
-function record(status: string, waitingFor?: string): void {
-  const stat = readFileSync(`/proc/${claude.pid}/stat`, "utf8");
+function record(status: string, waitingFor?: string, pid = claude.pid, kind: Record<string, string> = { kind: "interactive" }, sessions = join(store, "sessions")): void {
+  const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
   const procStart = stat.slice(stat.lastIndexOf(") ") + 2).split(" ")[19];
-  writeFileSync(join(store, "sessions", `${claude.pid}.json`), JSON.stringify({
-    pid: claude.pid, sessionId: "00000000-0000-4000-8000-000000000003", cwd: root, procStart, version: "2.1.330", kind: "interactive",
+  writeFileSync(join(sessions, `${pid}.json`), JSON.stringify({
+    pid, sessionId: "00000000-0000-4000-8000-000000000003", cwd: root, procStart, version: "2.1.330", ...kind,
     status, ...(waitingFor === undefined ? {} : { waitingFor }),
   }));
+}
+
+/** A process the test starts besides the stand-in Claude, ended after the test. */
+function spawned(command: string[], options: Parameters<typeof Bun.spawn>[1] = {}): ReturnType<typeof Bun.spawn> {
+  const child = Bun.spawn(command, { stdin: "ignore", ...options });
+  others.push(child);
+  return child;
 }
 
 beforeEach(() => {
@@ -38,6 +58,10 @@ beforeEach(() => {
   // a background session's own Claude: its argv can name `attach` behind options, and it is no attach client
   claude = Bun.spawn(["sleep", "30"], { env: { ...process.env, CLAUDE_CONFIG_DIR: store, CLAUDE_CODE_SESSION_KIND: "bg" }, stdin: "ignore" });
   argv = ["/usr/bin/claude"];
+  foreground = () => [{ pid: claude.pid, argv, cwd: root }];
+  scroll = undefined;
+  status = "idle";
+  onCall = () => {};
   calls = [];
   processInfoFails = false;
   socketBefore = process.env["HERDR_SOCKET"];
@@ -51,15 +75,17 @@ beforeEach(() => {
         socket.data.buffer += chunk.toString();
         if (!socket.data.buffer.includes("\n")) return;
         const request = JSON.parse(socket.data.buffer) as { id: string; method: string; params?: Record<string, unknown> };
-        calls.push({ method: request.method, params: request.params ?? {} });
+        const call = { method: request.method, params: request.params ?? {} };
+        calls.push(call);
+        onCall(call);
         const id = String(request.params?.["pane_id"] ?? request.params?.["target"] ?? "");
         if (request.method === "pane.process_info" && processInfoFails) {
           socket.end(`${JSON.stringify({ id: request.id, error: { code: "internal_error", message: "timed out" } })}\n`);
           return;
         }
         const result = request.method === "pane.get"
-          ? { pane: { pane_id: id, workspace_id: "w", tab_id: "w:t1", terminal_id: id, cwd: root, focused: false, revision: 0, agent: "claude", agent_status: "idle" } }
-          : request.method === "pane.process_info" ? { process_info: { foreground_processes: [{ pid: claude.pid, argv, cwd: root }] } }
+          ? { pane: { pane_id: id, workspace_id: "w", tab_id: "w:t1", terminal_id: id, cwd: root, focused: false, revision: 0, agent: "claude", agent_status: status, ...(scroll === undefined ? {} : { scroll }) } }
+          : request.method === "pane.process_info" ? { process_info: { pane_id: id, shell_pid: 1, foreground_processes: foreground() } }
           : request.method === "pane.read" ? { read: { text: screen } }
           : request.method === "pane.scroll_info" ? { scroll: { offset: 0, max: 0 } }
           : {};
@@ -71,8 +97,10 @@ beforeEach(() => {
 
 afterEach(async () => {
   listener.stop(true);
-  claude.kill();
-  await claude.exited;
+  for (const child of [claude, ...others.splice(0)]) {
+    child.kill();
+    await child.exited;
+  }
   if (socketBefore === undefined) delete process.env["HERDR_SOCKET"];
   else process.env["HERDR_SOCKET"] = socketBefore;
   rmSync(root, { recursive: true, force: true });
@@ -98,6 +126,133 @@ it.skipIf(!linux)("refuses a Chat send while Claude's PID record says it waits o
     expect((refused as HerdrError).code, waitingFor).toBe("agent_blocked");
     expect(typed(), waitingFor).toEqual([]);
   }
+});
+
+const refusedTyping = async (): Promise<void> => {
+  calls = [];
+  const refused = await submit()("w:p1", "hello from chat", "hello from chat", Date.now()).catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(HerdrError);
+  expect((refused as HerdrError).code).toBe("agent_blocked");
+  expect(typed()).toEqual([]);
+};
+const sends = async (): Promise<void> => {
+  calls = [];
+  await submit()("w:p1", "hello from chat", "hello from chat", Date.now());
+  expect(typed().some((call) => call.method === "agent.prompt" && call.params["text"] === "hello from chat")).toBeTrue();
+};
+
+it.skipIf(!linux)("reads the record when the only box is above the live screen, where herdr's detection read of a short pane reaches into the history (#4846)", async () => {
+  record("waiting", "dialog open");
+  const box = ["● Earlier answer", "", RULE, "❯ ", RULE, "  ? for shortcuts"];
+  // a 7-row pane: the dialog's rows are the live screen, the box above them an older frame
+  scroll = { offset_from_bottom: 0, max_offset_from_bottom: 30, viewport_rows: 7 };
+  screen = [...box, DIALOG].join("\n");
+  await refusedTyping();
+  // blank rows under a short dialog are live rows too: the box above them is still an older one
+  screen = [...box, "  Select model", "  1. Default", "", "", "", ""].join("\n");
+  await refusedTyping();
+  // the box at the live bottom is typed into, whatever the record says
+  screen = ["● Reading the project", ...box].join("\n");
+  await sends();
+});
+
+it.skipIf(!linux)("reads the record of the Claude a herdr-core launcher runs below the process in front (#4846)", async () => {
+  const serving = spyOn(served, "capabilities").mockReturnValue(served.HERDR_CORE);
+  try {
+    // herdr-core names only the job's first process: here a launcher, with Claude its child in the same job
+    const launcher = spawned(["bash", "-c", "(exec -a claude sleep 30) & echo $!; wait"], { env: { ...process.env, CLAUDE_CONFIG_DIR: store }, stdout: "pipe" });
+    const { value } = await (launcher.stdout as ReadableStream<Uint8Array>).getReader().read();
+    const child = Number(new TextDecoder().decode(value).trim());
+    foreground = () => [{ pid: launcher.pid, name: "bun", argv: ["bun", "launch.ts"], cwd: root }];
+    screen = DIALOG;
+    record("waiting", "dialog open", child);
+    await refusedTyping();
+    record("idle", undefined, child);
+    await sends();
+  } finally { serving.mockRestore(); }
+});
+
+it.skipIf(!linux)("reads the record of the background worker a `claude attach` client shows, which names the job it runs (#4846)", async () => {
+  // Claude Code 2.1.330 writes a background session's record with `kind: "bg"` and the `jobId` of its job; an attach client keeps none
+  const worker = spawned(["sleep", "30"]);
+  argv = ["claude", "attach", "7c5dcf5d"];
+  screen = DIALOG;
+  record("waiting", "dialog open", worker.pid, { kind: "bg", jobId: "7c5dcf5d" });
+  await refusedTyping();
+  record("idle", undefined, worker.pid, { kind: "bg", jobId: "7c5dcf5d" });
+  await sends();
+  // another job's worker says nothing of this one
+  record("waiting", "dialog open", worker.pid, { kind: "bg", jobId: "0a1b2c3d" });
+  await sends();
+});
+
+it.skipIf(!linux)("reads the record in a relative CLAUDE_CONFIG_DIR, which Claude resolves from its working folder (#4846)", async () => {
+  const relative = spawned(["sleep", "30"], { cwd: root, env: { ...process.env, CLAUDE_CONFIG_DIR: "claude-config" } });
+  foreground = () => [{ pid: relative.pid, argv: ["claude"], cwd: root }];
+  screen = DIALOG;
+  record("waiting", "dialog open", relative.pid);
+  await refusedTyping();
+});
+
+it.skipIf(!linux)("types a queued message refused for a dialog once the dialog has closed, with herdr reporting Claude at rest throughout (#4846)", async () => {
+  const pane = { pane_id: "w:p1", terminal_id: "w:p1", workspace_id: "w", tab_id: "w:t1", agent: "claude", agent_status: "working", cwd: root, focused: false, revision: 0 } as HerdrPane;
+  const frames: ServerMessage[] = [];
+  const owner = { data: connectionData({ deviceId: undefined, readOnly: false }), getBufferedAmount: () => 0, send: (value: string) => { frames.push(JSON.parse(value) as ServerMessage); return 1; } } as Client;
+  owner.data.attached.set("w:p1", { keepSize: false });
+  let tail: Promise<unknown> = Promise.resolve();
+  const serialize = <T>(_pane: string, task: () => T | Promise<T>): Promise<T> => { const run = tail.catch(() => {}).then(task); tail = run; return run; };
+  const facts = { attached: true, origin: true, sameAttachment: true, samePty: true, sameClaim: true, claimed: true, member: true, ready: true, held: false, currentHeld: false, mirror: false, cols: 120 };
+  const delivery = createPendingDelivery({
+    options: { submitDelayMs: 0, claudeDialogPollMs: 300 }, clients: new Set([owner]), attachments: new Map(),
+    sight: (() => ({ facts: () => facts, write: () => {} })) as unknown as Parameters<typeof createPendingDelivery>[0]["sight"],
+    serialize, lastTyped: new Map(), submitText: submit(), authorizeSocket: () => {},
+    clientSnapshot: async () => ({ panes: [pane] }) as unknown as SessionSnapshot,
+    omo: { sessionOf: () => null }, SUBMIT_DEADLINE_MS: 20_000, SUBMIT_DELAY_MS: 0, TYPED_SETTLE_MS: 0,
+  });
+  /** the pane's queued work (each drain runs through serialize) */
+  const settle = () => tail.catch(() => {});
+  // queued behind Claude's turn
+  status = "working";
+  screen = ["● Working", "", RULE, "❯ ", RULE].join("\n");
+  await delivery.pendingFrames.submit(owner, { type: "submit", id: 1, pane_id: "w:p1", text: "hello from chat", payload: "hello from chat", delivery: "queue" });
+  await settle();
+  const queued = frames.find((frame) => frame.type === "submit-result") as Extract<ServerMessage, { type: "submit-result" }>;
+  const item = delivery.pending.get(owner, "w:p1", queued.pending!.id)!;
+  // the turn ends with a dialog open in the box's place: the drain is refused and nothing is typed
+  screen = DIALOG;
+  record("waiting", "dialog open");
+  status = pane.agent_status = "idle";
+  calls = [];
+  delivery.pending.status("w:p1", "idle");
+  delivery.drainPending("w:p1");
+  await settle();
+  expect(typed()).toEqual([]);
+  expect(item.message.state).toBe("queued");
+  // a status event while the dialog is still open (herdr's done turning idle as the pane is focused) drains the
+  // queue again, and it is refused again: the record is still read after that
+  delivery.pending.status("w:p1", "idle");
+  delivery.drainPending("w:p1");
+  await settle();
+  expect(typed()).toEqual([]);
+  expect(item.message.state).toBe("queued");
+  // a record that names no dialog (as one that cannot be read does) while the dialog is still on screen is no proof:
+  // over the next two reads of the screen nothing is typed
+  record("idle");
+  let reads = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const twoReads = new Promise<void>((resolve) => { onCall = (call) => { if (call.method === "pane.read" && ++reads === 2) resolve(); }; });
+  await Promise.race([twoReads, new Promise<void>((resolve) => { timer = setTimeout(resolve, 3_000); })]);
+  clearTimeout(timer);
+  expect(reads).toBeGreaterThanOrEqual(2);
+  await settle();
+  expect(typed()).toEqual([]);
+  // the dialog closes; herdr tells nothing, as it read Claude at rest all along
+  const prompted = new Promise<void>((resolve) => { onCall = (call) => { if (call.method === "pane.send_text" && String(call.params["text"]).includes("hello from chat")) resolve(); }; });
+  screen = ["● Done", "", RULE, "❯ ", RULE, "  ? for shortcuts"].join("\n");
+  const outcome = await Promise.race([prompted.then(() => "typed"), new Promise<string>((resolve) => { timer = setTimeout(() => resolve("not typed"), 3_000); })]);
+  clearTimeout(timer);
+  expect(outcome).toBe("typed");
+  await settle();
 });
 
 it.skipIf(!linux)("sends as before when the pane's processes cannot be read", async () => {

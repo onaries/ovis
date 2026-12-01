@@ -9,9 +9,6 @@ describe("the public names", () => {
   it.each([
     [["login"], "link", []],
     [["add", "--approve"], "link", ["--approve"]],
-    // the yes to the number an add by the account's list shows, where nobody can type at that add
-    [["add", "--confirm", "482913"], "link", ["--confirm", "482913"]],
-    [["login", "--confirm=482913"], "link", ["--confirm=482913"]],
     [["link", "--code"], "link", ["--code"]],
     [["login", "--no-browser", "--google"], "link", ["--no-browser", "--google"]],
     [["login", "--device-auth"], "link", ["--device-auth"]],
@@ -58,7 +55,7 @@ describe("help and version", () => {
     const help = mainHelp(OFF);
     for (const hidden of ["  link ", "phone-setup", "--approve", "--code", "  tui ", "logout", "recover", "confirm"]) expect(help).not.toContain(hidden);
     expect(mainHelp(ON)).toContain("  tui ");
-    expect(mainHelp(ON)).toContain("  login      Add this PC to your Ovis account (also: add)\n  join       Add this PC to an Ovis account with an invite from a device of it\n");
+    expect(mainHelp(ON)).toContain("  login      Add this PC to your Ovis account (also: add)\n  join       Add this PC to an Ovis account with an invite line you already have\n");
     expect(mainHelp(OFF)).toContain("  join ");
   });
 });

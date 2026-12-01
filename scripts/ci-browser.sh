@@ -98,6 +98,8 @@ run_script scripts/link-menu-demo-regression.ts
 run_script scripts/external-link-tab-regression.ts
 run_script scripts/key-bar-customization-demo-regression.ts
 run_script scripts/key-bar-hold-repeat-regression.ts
+run_script scripts/key-bar-pinned-history-regression.ts
+run_script scripts/key-bar-input-paths-regression.ts
 run_script scripts/settings-pages-demo-regression.ts
 run_script scripts/settings-palette-search-demo-regression.ts
 run_script scripts/settings-rows-demo-regression.ts
@@ -125,9 +127,6 @@ run_script scripts/relay-direct-demo-regression.ts
 run_script scripts/relay-join-browser-qa.ts
 run_script scripts/relay-qa-teardown-regression.ts
 run_script scripts/relay-device-indexeddb-regression.ts
-run_script scripts/account-list-seal-browser-qa.ts
-run_script scripts/account-list-device-browser-qa.ts
-run_script scripts/account-list-gossip-browser-qa.ts
 run_script scripts/install-hint-demo-regression.ts
 run_script scripts/device-security-demo-regression.ts
 run_script scripts/cliproxy-settings-regression.ts
@@ -151,6 +150,7 @@ run_script scripts/conversation-search-browser-qa.ts
 run_script scripts/conversation-search-demo-regression.ts
 run_script scripts/chat-gjc-streaming-browser-qa.ts
 run_script scripts/chat-scroll-padding-regression.ts
+run_script scripts/chat-hold-visible-row-regression.ts
 run_script scripts/chat-selection-copy-regression.ts
 run_script scripts/codex-status-browser-regression.ts
 run_script scripts/chat-fallback-browser-qa.ts
@@ -210,6 +210,7 @@ run_script scripts/chat-list-markers-demo-regression.ts
 run_script scripts/skill-message-demo-regression.ts
 run_script scripts/chat-request-details-demo-regression.ts
 run_script scripts/chat-svg-figures-demo-regression.ts
+run_script scripts/chat-mermaid-remount-demo-regression.ts
 run_script scripts/chat-math-demo-regression.ts
 run_script scripts/terminal-paste-insert-demo-regression.ts
 run_script scripts/composer-fit-demo-regression.ts

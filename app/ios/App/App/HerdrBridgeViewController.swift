@@ -153,7 +153,8 @@ enum PCStore {
         didSet { if failure == nil { failureKind = nil; failureCommand = nil } }
     }
 
-    /// An SSH PC's failure kind (`ssh-<kind>`, SshFailure) and the command that fixes it there, for error.html.
+    /// The failure's kind for error.html (an SSH PC's `ssh-<kind>`, SshFailure, or Home.failureKind's) and the command
+    /// that fixes it there.
     static var failureKind: String?
     static var failureCommand: String?
 
@@ -1292,7 +1293,8 @@ class HerdrBridgeViewController: CAPBridgeViewController {
     }
 
     /// `reason` nil keeps the reason an SSH PC's tunnel gave (its 503 says less); `kind` "offline" when the system says
-    /// this phone has no internet (Home.failureKind), which error.html says instead of blaming the PC.
+    /// this phone has no internet, which error.html says instead of blaming the PC, "refused" when nothing listens at
+    /// the address (Home.failureKind).
     private func showFailure(in webView: WKWebView, reason: String?, kind: String? = nil) {
         // the hosted screen's failures went to Home first (homeSignal): never the error page of a PC over it
         guard !replaced, phase == nil || phase == .pc, let local = bridge?.config.localURL else { return }
@@ -1369,22 +1371,68 @@ class HerdrBridgeViewController: CAPBridgeViewController {
         shown.carryThenOpen(link, from: webView)
     }
 
+    /// A tapped ring of the account's doorbell (OvisPushPlugin.tapped): the shell answers it (src/lib/account/doorbell.ts)
+    /// by opening the PC where a join waits, read from the account service, never from the ring. A page of the shell on
+    /// screen is told at once; any other screen (a PC at its own address, the app's own page) gives way to the shell's
+    /// first screen, the current PC kept to go back to. The shell's page also takes the ring as it starts (OvisPush
+    /// takeRing), so before the app's first screen is made (a tap that launched the app) the app starts at that first
+    /// screen too, never at the current PC's page, which would open the PC it opened last by itself. While a sheet is
+    /// over the page nothing changes on screen, and the ring is not kept for a later page. A PC's page gives way once it
+    /// kept what it holds in memory alone (leavingThen), as for an alert.
+    static func openRing() {
+        guard let root = window?.rootViewController else {
+            OvisPushPlugin.ringTapped = true
+            PCStore.homeAttempt("#pcs")
+            return
+        }
+        if root.presentedViewController != nil { return }
+        OvisPushPlugin.ringTapped = true
+        let shown = root as? HerdrBridgeViewController
+        if let shown, !shown.replaced, let webView = shown.webView, Home.sameOrigin(webView.url, PCStore.shellOrigin) {
+            webView.evaluateJavaScript(ringScript)
+            return
+        }
+        guard let shown, let webView = shown.webView, shown.pcPageUp != nil else {
+            PCStore.homeAttempt("#pcs")
+            reopen()
+            return
+        }
+        // a ring tapped after an alert whose page is still leaving: the shell's first screen, not that alert's PC
+        carrying = nil
+        shown.leavingThen(from: webView) { [weak shown] in
+            guard let shown, !shown.replaced, shown.presentedViewController == nil else { return }
+            PCStore.homeAttempt("#pcs")
+            reopen()
+        }
+    }
+
+    /// ACCOUNT_RING_EVENT in src/lib/account/doorbell.ts.
+    private static let ringScript = "window.dispatchEvent(new Event('ovis-account-ring')); true"
+
     /// Opens `link`'s PC once the page in `webView` kept what it holds in memory alone, or a second on, whichever comes
     /// first: a page that does not answer keeps the alert waiting no longer.
     private func carryThenOpen(_ link: Alert.Link, from webView: WKWebView) {
         Self.carrying = link
-        var done = false
-        let open = { [weak self] in
-            guard !done else { return }
-            done = true
+        leavingThen(from: webView) { [weak self] in
             guard let self, !self.replaced, let link = Self.carrying else { return }
             Self.carrying = nil
             guard self.presentedViewController == nil, PCStore.saved.contains(link.pc) else { return }
             PCStore.open(link.pc, start: link.address)
             Self.reopen()
         }
-        webView.evaluateJavaScript(Self.leavingScript) { _, _ in open() }
-        DispatchQueue.main.asyncAfter(deadline: .now() + Self.leavingWait, execute: open)
+    }
+
+    /// Runs `then` once the PC's page in `webView` kept what it holds in memory alone (leavingScript), or a second on,
+    /// whichever comes first, and only once.
+    private func leavingThen(from webView: WKWebView, _ then: @escaping () -> Void) {
+        var done = false
+        let once = {
+            guard !done else { return }
+            done = true
+            then()
+        }
+        webView.evaluateJavaScript(Self.leavingScript) { _, _ in once() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.leavingWait, execute: once)
     }
 
     /// Replaces the app's view controller, so the next page (a PC, or the connect screen) is a
@@ -1512,7 +1560,9 @@ final class NavigationFailureProxy: NSObject, WKNavigationDelegate {
 
     private static func kind(_ error: Error) -> String? {
         let nsError = error as NSError
-        return Home.failureKind(domain: nsError.domain, code: nsError.code)
+        let info = nsError.userInfo
+        return Home.failureKind(domain: nsError.domain, code: nsError.code,
+                                streamDomain: info["_kCFStreamErrorDomainKey"] as? Int, streamCode: info["_kCFStreamErrorCodeKey"] as? Int)
     }
 
     private var provisional = false

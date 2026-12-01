@@ -30,6 +30,8 @@ import { meetsMinVersion } from "../../shared/agent-catalog.ts";
 import type { PaneContext } from "../../shared/protocol.ts";
 import { shellCommandLine } from "../shell-agent.ts";
 import { askOf, tokenContext, type CodexAsk, type ServedStatus, type ServedThreadSettings } from "./codex-status.ts";
+import { modelPage, type CodexModel } from "./codex-models.ts";
+import type { PaneModelState } from "../../shared/pane-model.ts";
 import type { ApprovalDecision, ApprovalHub, ApprovalRequest, ApprovalSource } from "./hub.ts";
 
 /** The Codex versions measured with a TUI on its own server; any other runs as before. */
@@ -48,6 +50,8 @@ const COMMAND_MS = 5_000;
 const SOCKET_LOOK_MS = 50;
 /** How many ended turns of a pane's own thread are remembered, for a turn/start answered after its turn was over. */
 const COMPLETED_KEPT = 32;
+/** The most pages of `model/list` read (0.171.0 answers its whole list in one). */
+const MODEL_PAGES = 8;
 const SOCKET_NAME = "codex.sock";
 const LAUNCH_PREFIX = "ovis-codex-";
 /** A path a `unix://` address and a `ws+unix://` URL both take as it is, and under the shortest limit on one. */
@@ -363,13 +367,14 @@ class Connection {
   private runningTurn: string | null = null;
   /** Who waits for a turn of the pane's own thread to end: by that turn's id, or with none where its start was not told. */
   private readonly turnEnds: { id: string | null; over: Promise<boolean>; tell: (told: boolean) => void }[] = [];
+  private modelList: Promise<CodexModel[] | null> | null = null;
   closed = false;
 
   /**
    * `done`: the questions of this pane answered lately, by Ovis or the terminal, and when, newest last (at most
    * DONE_KEPT); the pane's, so they outlast this connection.
    */
-  constructor(path: string, private readonly paneId: string, private readonly hub: ApprovalHub, private readonly onClose: () => void,
+  constructor(path: string, private paneId: string, private readonly hub: ApprovalHub, private readonly onClose: () => void,
     private readonly done: Done[] = []) {
     this.socket = new WebSocket(`ws+unix://${path}:/`);
     this.socket.onopen = () => void this.start();
@@ -417,6 +422,79 @@ class Connection {
     return answer["error"] === undefined ? "applied" : "unsent";
   }
 
+  /** The models the server offers (codex-models.ts), asked once per connection; null when it did not answer them all. */
+  private models(): Promise<CodexModel[] | null> {
+    this.modelList ??= (async () => {
+      const models: CodexModel[] = [];
+      let cursor: string | null = null;
+      for (let page = 0; page < MODEL_PAGES; page++) {
+        const answer = await this.within("model/list", cursor === null ? {} : { cursor });
+        const read = answer === "unknown" ? null : modelPage(answer["result"]);
+        if (read === null) return null;
+        models.push(...read.models);
+        if (read.next === null) return models;
+        cursor = read.next;
+      }
+      return null;
+    })().then((models) => { if (models === null) this.modelList = null; return models; });
+    return this.modelList;
+  }
+
+  /**
+   * The pane's own thread's model and effort as `thread/read` says them now, taken into its settings. A client the
+   * thread does not count as a subscriber hears no `thread/settings/updated`: on 0.171.0 a thread with no turn yet has no
+   * rollout and refuses Ovis's thread/resume, so a change made from Ovis or from the TUI's /model reaches Ovis this way
+   * only. Plan mode, which thread/read does not name, stays as last told. Nothing changes where the read fails, nor
+   * where settings Codex told while the read was out are newer than its reply (as subscribe keeps them).
+   */
+  private async readSettings(threadId: string): Promise<void> {
+    const before = this.settings;
+    const read = await this.within("thread/read", { threadId, includeTurns: false });
+    const thread = read !== "unknown" && isObject(read["result"]) && isObject(read["result"]["thread"]) ? read["result"]["thread"] : null;
+    if (thread === null || thread["id"] !== threadId || this.thread !== threadId || this.settings !== before) return;
+    const plan = this.settings?.plan ?? null;
+    this.tellSettings({ model: thread["model"], effort: thread["reasoningEffort"], ...(plan === null ? {} : { collaborationMode: { mode: plan ? "plan" : "default" } }) }, "update");
+  }
+
+  /**
+   * The models the server offers and the ones the pane's own thread runs, read from the server now (readSettings):
+   * null before the server named the pane's thread or when it did not list its models.
+   */
+  async modelState(): Promise<PaneModelState | null> {
+    if (!this.ready || this.thread === null) return null;
+    const [models] = await Promise.all([this.models(), this.readSettings(this.thread)]);
+    if (models === null || this.closed || this.thread === null) return null;
+    const model = this.settings?.model ?? this.model;
+    return {
+      via: "codex", models: models.map(({ id, label }) => ({ id, label })),
+      efforts: models.find((entry) => entry.id === model)?.efforts ?? [],
+      current: { model, effort: this.settings?.effort ?? null },
+    };
+  }
+
+  /**
+   * A model or effort for the next turns of the pane's own thread `threadId`, as the TUI's /model sets it
+   * (`thread/settings/update`, measured on 0.171.0: it answers `{}` and tells its subscribers the new settings). It also
+   * holds for a turn the TUI starts itself. Only while that thread is the pane's and the only one loaded besides
+   * subagents (a /resume or /new in the TUI loads another without telling Ovis which one it shows). `applied` once the
+   * server took it, with the thread's settings read back after its answer (readSettings), `refused` on its error,
+   * `unsent` when nothing went, `unknown` when it went and no answer came.
+   */
+  async changeSettings(threadId: string, change: { model: string } | { effort: string }): Promise<"applied" | "refused" | "unsent" | "unknown"> {
+    const ready = (): boolean => !this.closed && this.sure && this.thread === threadId;
+    if (!ready()) return "unsent";
+    const loaded = await this.within("thread/loaded/list", {});
+    // a list with more pages may hold another main thread: only a whole list shows the thread alone
+    const ids = loaded !== "unknown" && isObject(loaded["result"]) && loaded["result"]["nextCursor"] == null && Array.isArray(loaded["result"]["data"]) ? loaded["result"]["data"] : null;
+    const alone = ids !== null && ids.includes(threadId) && ids.every((id) => id === threadId || (typeof id === "string" && this.subagents.has(id)));
+    if (!alone || !ready()) return "unsent";
+    const answer = await this.within("thread/settings/update", { threadId, ...change });
+    if (answer === "unknown") return "unknown";
+    if (answer["error"] !== undefined) return "refused";
+    await this.readSettings(threadId);
+    return "applied";
+  }
+
   /** A call answered within COMMAND_MS, or `unknown` when the connection ended or the time ran out after it went. */
   private async within(method: string, params: Json): Promise<Json | "unknown"> {
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -459,7 +537,7 @@ class Connection {
    * not known, or `mayWrite` saying no right before the request). `unknown` when it went and no turn came back: no
    * answer in time, or an error, which does not say the input was not taken.
    */
-  async startTurn(threadId: string, input: string, clientId: string, mayWrite: () => boolean): Promise<"unsent" | "unknown" | ServedTurn> {
+  async startTurn(threadId: string, input: string, clientId: string, mayWrite: () => boolean, outputSchema?: Record<string, unknown>): Promise<"unsent" | "unknown" | ServedTurn> {
     const own = (): boolean => !this.closed && this.sure && this.thread === threadId;
     const ready = (): boolean => own() && this.runs === false && this.waitsOnNone() && this.held.size === 0;
     const taken = (): ServedTurn | "unsent" => (own() ? this.running() : null) ?? "unsent";
@@ -474,7 +552,8 @@ class Connection {
     // read again after the lookup: a turn may have started meanwhile
     if (!ready()) return taken();
     if (!mayWrite()) return "unsent";
-    const reply = await this.within("turn/start", { threadId, clientUserMessageId: clientId, input: [{ type: "text", text: input, text_elements: [] }] });
+    // an output schema constrains this turn's final message (0.171.0 TurnStartParams.outputSchema)
+    const reply = await this.within("turn/start", { threadId, clientUserMessageId: clientId, input: [{ type: "text", text: input, text_elements: [] }], ...(outputSchema && { outputSchema }) });
     if (reply === "unknown") return "unknown";
     const turn = isObject(reply["result"]) ? reply["result"]["turn"] : null;
     if (!isObject(turn) || typeof turn["id"] !== "string") return "unknown";
@@ -695,6 +774,9 @@ class Connection {
     this.toldFailedTurn = turnId;
     this.hub.tellTurn(this.paneId, SOURCE.kind, { turn: "ended", prompt: turnId, failed: true });
   }
+
+  /** The pane this server's TUI runs in moved its address (CodexServers.rebind): cards and turns go there from now on. */
+  moveTo(paneId: string): void { this.paneId = paneId; }
 
   status(): ServedStatus | null {
     return this.thread === null ? null : {
@@ -923,7 +1005,7 @@ const DONE_MS = 10_000;
 
 interface Done { ask: CodexAsk; at: number }
 
-interface Served { dir: string; connection: Connection | null; stopWaiting: () => void; done: Done[] }
+interface Served { pane: string; dir: string; connection: Connection | null; stopWaiting: () => void; done: Done[] }
 
 const instances = new Set<CodexServers>();
 
@@ -1024,10 +1106,28 @@ export async function servedPlan(paneId: string, threadId: string, mayWrite: () 
  * Sends `input` as a new turn of thread `threadId` through the Codex server Ovis started in `paneId`
  * (Connection.startTurn): `unsent` where Ovis has no connection there.
  */
-export async function servedTurn(paneId: string, threadId: string, input: string, clientId: string, mayWrite: () => boolean): Promise<"unsent" | "unknown" | ServedTurn> {
+export async function servedTurn(paneId: string, threadId: string, input: string, clientId: string, mayWrite: () => boolean, outputSchema?: Record<string, unknown>): Promise<"unsent" | "unknown" | ServedTurn> {
   for (const servers of instances) {
     const connection = servers.connection(paneId);
-    if (connection) return await connection.startTurn(threadId, input, clientId, mayWrite);
+    if (connection) return await connection.startTurn(threadId, input, clientId, mayWrite, outputSchema);
+  }
+  return "unsent";
+}
+
+/** The models of the Codex server Ovis started in `paneId` and the ones its thread runs (Connection.modelState); null where there is none. */
+export async function servedModels(paneId: string): Promise<PaneModelState | null> {
+  for (const servers of instances) {
+    const connection = servers.connection(paneId);
+    if (connection) return await connection.modelState();
+  }
+  return null;
+}
+
+/** Sets the model or effort of thread `threadId` through the Codex server Ovis started in `paneId` (Connection.changeSettings). */
+export async function servedModelChange(paneId: string, threadId: string, change: { model: string } | { effort: string }): Promise<"applied" | "refused" | "unsent" | "unknown"> {
+  for (const servers of instances) {
+    const connection = servers.connection(paneId);
+    if (connection) return await connection.changeSettings(threadId, change);
   }
   return "unsent";
 }
@@ -1101,14 +1201,14 @@ export class CodexServers {
       rmSync(dir, { recursive: true, force: true });
       return null;
     }
-    const served: Served = { dir, connection: null, stopWaiting: () => {}, done: [] };
+    const served: Served = { pane: paneId, dir, connection: null, stopWaiting: () => {}, done: [] };
     this.panes.set(paneId, served);
-    this.await(paneId, served, socket);
+    this.await(served, socket);
     return program;
   }
 
   /** Waits for the server's socket in the launch's own folder (serverSocket), then connects to it. */
-  private await(paneId: string, served: Served, socket: string): void {
+  private await(served: Served, socket: string): void {
     let done = false;
     let look: ReturnType<typeof setTimeout> | undefined;
     const finish = (connect: boolean) => {
@@ -1117,7 +1217,7 @@ export class CodexServers {
       watcher?.close();
       clearTimeout(timer);
       clearTimeout(look);
-      if (connect && this.panes.get(paneId) === served) served.connection = new Connection(socket, paneId, this.hub, () => { if (served.connection?.closed) served.connection = null; }, served.done);
+      if (connect && this.panes.get(served.pane) === served) served.connection = new Connection(socket, served.pane, this.hub, () => { if (served.connection?.closed) served.connection = null; }, served.done);
     };
     // the link can come before the socket it names is up
     const check = () => {
@@ -1134,6 +1234,21 @@ export class CodexServers {
     } catch {
       return finish(false);
     }
+  }
+
+  /**
+   * A launch written for a pane whose address was not known yet (a FAP child, launched before herdr-core names its
+   * terminal) now runs in `to`. Called right after the terminal starts, before its server can be up; a connection made
+   * already is moved to the new address too.
+   */
+  rebind(from: string, to: string): void {
+    const served = this.panes.get(from);
+    if (served === undefined || from === to) return;
+    this.forget(to);
+    this.panes.delete(from);
+    served.pane = to;
+    this.panes.set(to, served);
+    served.connection?.moveTo(to);
   }
 
   launchedHere(paneId: string): boolean {

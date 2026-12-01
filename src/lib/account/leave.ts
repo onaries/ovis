@@ -26,8 +26,6 @@ export interface LeaveResult {
  */
 export async function leaveAccount(options: {
   service: AccountService; accountStore: AccountStore; relayStore: ShellDeviceStore; session: AccountSession; now?: () => number;
-  /** Whether another account's saved list still holds this account key as this device's: the key then stays, and only this sign-in ends. */
-  keeps?: (key: string) => Promise<boolean>;
 }): Promise<LeaveResult> {
   const { session } = options;
   const service = options.service.forSignIn(session);
@@ -56,9 +54,10 @@ export async function leaveAccount(options: {
     for (const device of await options.relayStore.list()) {
       const accountKeyed = device.public_spki === key.public_spki || device.pending_key?.public_spki === key.public_spki;
       if (!accountKeyed) continue;
-      // reached only where the PC confirmed this pairing is a member of this account, and the remove went to it; forgotten
-      // by its row, so a pairing another tab made with that PC since this read stands
-      if (listed.has(device.server_id) && device.account === session.account && device.device_id !== null) {
+      // reached only where the PC confirmed this pairing, with this key, is a member of this account, and the remove went
+      // to it; forgotten by its row, so a pairing another tab made with that PC since this read stands. A link of this key
+      // still pending on an older key's pairing confirmed nothing: the PC may hold either key
+      if (listed.has(device.server_id) && device.public_spki === key.public_spki && device.account === session.account && device.device_id !== null) {
         if (await options.relayStore.removeRow(device.server_id, device.device_id)) forgotten.add(device.server_id);
       } else unconfirmed.push(device.server_id);
     }
@@ -77,11 +76,8 @@ export async function leaveAccount(options: {
   catch (error) { console.warn("Ovis: the account service did not confirm the sign-out", error instanceof Error ? error.name : error); }
   // the account's PCs tombstone this key: never sign in with it again (a kept pairing holds its own copy of the key)
   // unsent blocks stay: only the service's answer takes one away (S32-1)
-  // and only while the store still holds the key that left: a key another tab made since, for a sign-in of its own, stays.
-  // Where another account's list still holds the key (one key serves every account of this device), it stays too
-  if (await (options.keeps?.(key.public_spki) ?? Promise.resolve(false)).catch(() => true)) {
-    await options.accountStore.update("session", (current) => current !== undefined && sameSignIn(current, session) ? undefined : current);
-  } else await options.accountStore.clear((current) => !sameSignIn(current, session), {
+  // and only while the store still holds the key that left: a key another tab made since, for a sign-in of its own, stays
+  await options.accountStore.clear((current) => !sameSignIn(current, session), {
     unsent: () => true,
     // one key may serve a sign-in another tab made since: its records stay whole, with the key
     only: (stored, held) => (stored === undefined || sameSignIn(stored, session)) && (held === undefined || held.public_spki === key.public_spki),

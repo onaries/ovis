@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { ALargeSmall, ArrowDownUp, ChevronLeft, ChevronRight, CircleDot, FileText, Filter, Gauge, Inbox, Languages, Layers, ListTree, MessageSquare, MousePointer2, Palette, PanelLeft, Rows3, Search, Shapes, Smartphone, SquareTerminal, SunMoon, Tag, Type } from "lucide-react";
 
+import { Markdown } from "./Markdown.tsx";
 import { CHAT_FONT_MAX, CHAT_FONT_MIN, chatFontSize, DEFAULT_SETTINGS, MARKDOWN_STYLES, TERMINAL_FONT_MAX, TERMINAL_FONT_MIN, phoneInboxOn, useSettings, uiFontSize, type MarkdownStyle } from "../lib/settings.ts";
 import { isThemeId, pickTheme, rowFor, THEME_IDS, type Mode, type ThemeId } from "../lib/themes.ts";
 import { chosenTheme, customRow, customRowId, type CustomTheme } from "../lib/customThemes.ts";
@@ -9,7 +10,7 @@ import { FileTextSizeRow } from "./FileTextSizeRow.tsx";
 import { FoldHelpersRow } from "./FoldHelpersRow.tsx";
 import { ThemeFiles, themeLabel } from "./ThemeFiles.tsx";
 import { THEME_NAMES, ThemeCard } from "./ThemeCard.tsx";
-import { SettingsBare, Segmented, SettingsFold, SettingsGroup, SettingsRow, SettingsSelect, Stepper, Toggle, useSettingsRowSentence } from "./SettingsControls.tsx";
+import { SettingsBare, Segmented, SettingsFold, SettingsGroup, SettingsRow, SettingsSelect, Stepper, Toggle, useSettingsRowSentence, useTouchPhone } from "./SettingsControls.tsx";
 import { FONT_FAMILY_MAX_CHARS, sanitizeFontFamily } from "../lib/fontFamily.ts";
 import { UI_FONT_MAX, UI_FONT_MIN, UI_FONT_PRESET_FAMILY, uiFontPreset, type UiFontPreset } from "../lib/typography.ts";
 import { canListInstalledFonts, filterFamilies, isMonospaceFamily, queryInstalledFonts } from "../lib/installedFonts.ts";
@@ -204,10 +205,11 @@ function ThemePicker() {
   const scroll = (direction: 1 | -1): void => strip.current?.scrollBy({ left: direction * strip.current.clientWidth * 0.8, behavior: "smooth" });
   return (
     <>
-      <SettingsRow icon={Palette} label={label} description={t("The colors used in dark mode and in light mode, one theme for each. Dark and Light on this row only switch which themes you are choosing from; Theme, above, sets the mode.")}
-        condition={<span className="settings-condition">{t("Dark and Light here only switch which themes you choose from.")}</span>} keywords={`${t("Dark theme")} ${t("Light theme")} ${t("Shown in dark mode")} ${t("Shown in light mode")}`} reset={[side === "dark" ? "darkTheme" : "lightTheme"]}
+      <SettingsRow icon={Palette} label={label} description={t("The colors used in dark mode and in light mode, one theme for each. The strip shows the mode in use; the link at the right shows the other mode's themes.")}
+        keywords={`${t("Dark theme")} ${t("Light theme")} ${t("Shown in dark mode")} ${t("Shown in light mode")}`} reset={[side === "dark" ? "darkTheme" : "lightTheme"]}
         resetAlso={{ changed: custom[side] !== null, restore: () => update((latest) => ({ customThemes: { ...latest.customThemes, [side]: null } })) }}>
-        <Segmented label={`${t("Dark theme")} · ${t("Light theme")}`} value={side} onChange={setPicked} options={[{ value: "dark", label: t("Dark"), name: t("Show dark themes") }, { value: "light", label: t("Light"), name: t("Show light themes") }]} />
+        {/* one mode switch on the page (Theme, above): this only shows the other mode's themes to choose from */}
+        <button type="button" className="btn btn-ghost theme-other" onClick={() => setPicked(other)}>{t(other === "dark" ? "Show dark themes" : "Show light themes")}</button>
       </SettingsRow>
       <div className="settings-item theme-strip">
         <div className="theme-strip-frame">
@@ -268,59 +270,21 @@ function markdownStyleName(t: Translate, style: MarkdownStyle): string {
   }
 }
 
+/** what Chat Markdown is shown on: a short reply drawn by Chat's own Markdown, in the style picked */
 function MarkdownStylePicker() {
   const { settings, update } = useSettings();
   const t = useT();
-  const strip = useRef<HTMLDivElement>(null);
-  const current = settings.markdownStyle;
-  const pick = (markdownStyle: MarkdownStyle): void => update({ markdownStyle });
-  const step = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
-    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home" && event.key !== "End") return;
-    const cards = [...(strip.current?.querySelectorAll<HTMLElement>("[data-markdown-style-card]") ?? [])];
-    const at = cards.indexOf(document.activeElement as HTMLElement);
-    const next = event.key === "Home" ? 0 : event.key === "End" ? cards.length - 1 : (at + (event.key === "ArrowRight" ? 1 : -1) + cards.length) % cards.length;
-    event.preventDefault();
-    const id = cards[next]?.dataset["markdownStyleCard"] as MarkdownStyle | undefined;
-    if (id && MARKDOWN_STYLES.includes(id)) pick(id);
-    cards[next]?.focus();
-    cards[next]?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  };
+  const sample = `### ${t("Sample reply")}\n${t("A reply with **bold**, *italic* and `inline code`.")}\n\n- ${t("A list item")}\n- ${t("Another item")}\n\n> ${t("A quoted note")}`;
   return (
     <>
-      <SettingsRow icon={FileText} label={t("Chat Markdown")} description={t("How assistant Markdown replies are styled in Chat, using the active theme's colors. The choice applies on every device.")}
+      <SettingsRow icon={FileText} wide label={t("Chat Markdown")} description={t("How assistant Markdown replies are styled in Chat, using the active theme's colors. The choice applies on every device.")}
         keywords={t("markdown style prose headings inline code colors editorial tinted colorful plain")} reset={["markdownStyle"]}>
-        <span className="settings-condition">{markdownStyleName(t, current)}</span>
+        <Segmented label={t("Chat Markdown")} value={settings.markdownStyle} onChange={(markdownStyle) => update({ markdownStyle })}
+          options={MARKDOWN_STYLES.map((style) => ({ value: style, label: markdownStyleName(t, style) }))} />
       </SettingsRow>
-      <div className="settings-item theme-strip">
-        <div className="theme-strip-frame">
-          <div ref={strip} className="theme-cards" role="radiogroup" aria-label={t("Chat Markdown")} onKeyDown={step}>
-            {MARKDOWN_STYLES.map((style) => {
-              const name = markdownStyleName(t, style);
-              const checked = current === style;
-              return (
-                <button key={style} type="button" role="radio" aria-checked={checked} title={name} tabIndex={checked ? 0 : -1}
-                  className="theme-card" data-markdown-style-card={style} onClick={() => pick(style)}>
-                  <span className={`markdown-style-art is-${style}`} aria-hidden="true">
-                    <span className="markdown-style-art-head">
-                      <span className="markdown-style-art-h" />
-                      <span className="markdown-style-art-rule" />
-                    </span>
-                    <span className="markdown-style-art-line">
-                      <span className="markdown-style-art-text" />
-                      <span className="markdown-style-art-em" />
-                      <span className="markdown-style-art-code" />
-                    </span>
-                    <span className="markdown-style-art-quote">
-                      <span className="markdown-style-art-dot" />
-                      <span className="markdown-style-art-text" />
-                    </span>
-                  </span>
-                  <span className="theme-card-name">{name}</span>
-                </button>
-              );
-            })}
-          </div>
-        </div>
+      {/* Chat's markdown rules read data-markdown-style on <html>, so the sample is the style in use */}
+      <div className="settings-item markdown-style-sample" data-testid="markdown-style-sample">
+        <div className="chat-turn-agent"><Markdown>{sample}</Markdown></div>
       </div>
     </>
   );
@@ -329,6 +293,7 @@ function MarkdownStylePicker() {
 export function AppearancePage() {
   const { settings, update } = useSettings();
   const t = useT();
+  const phone = useTouchPhone();
   return (
     <SettingsBare.Provider value={true}>
     <SettingsGroup>
@@ -362,9 +327,10 @@ export function AppearancePage() {
       <SettingsRow icon={Rows3} label={t("Density")} description={t("On this device, Compact makes text one step smaller and rows shorter, so more fits on the screen. Comfortable is the roomier default.")} wide reset={["density"]}>
         <Segmented label={t("Density")} value={settings.density} onChange={(density) => update({ density })} options={[{ value: "comfortable", label: t("Comfortable") }, { value: "compact", label: t("Compact") }]} />
       </SettingsRow>
-      <SettingsRow icon={Smartphone} label={t("Tabs on a phone")} description={t("On this device, where a phone shows the open workspace's tabs. Under the header: a row of their own shows two or three tabs at once and takes a little height from the pane. In the header: the tabs take the title's place, so the pane keeps its height, but about one tab shows at a time; swipe the row, or tap the arrow beside it to list them all.")} keywords={t("tab row tab bar tabs header phone mobile")} wide reset={["phoneTabs"]}>
+      {/* a choice for a phone's screen, made on the phone */}
+      {phone && <SettingsRow icon={Smartphone} label={t("Tabs on a phone")} description={t("On this device, where a phone shows the open workspace's tabs. Under the header: a row of their own shows two or three tabs at once and takes a little height from the pane. In the header: the tabs take the title's place, so the pane keeps its height, but about one tab shows at a time; swipe the row, or tap the arrow beside it to list them all.")} keywords={t("tab row tab bar tabs header phone mobile")} wide reset={["phoneTabs"]}>
         <Segmented label={t("Tabs on a phone")} value={settings.phoneTabs} onChange={(phoneTabs) => update({ phoneTabs })} options={[{ value: "row", label: t("Under the header") }, { value: "header", label: t("In the header") }]} />
-      </SettingsRow>
+      </SettingsRow>}
       <SettingsRow icon={Languages} label={t("Language")} description={t("The language of the app. System follows each browser's language; a language chosen here applies on every device.")} htmlFor="settings-language" reset={["language"]}>
         <SettingsSelect id="settings-language" value={settings.language} onChange={(event) => update({ language: event.target.value as typeof settings.language })}>
           {LANGUAGE_SETTINGS.map((language) => <option key={language} value={language}>{language === "system" ? t("System") : LANGUAGE_NAMES[language]}</option>)}
@@ -376,8 +342,7 @@ export function AppearancePage() {
       <SettingsRow icon={PanelLeft} preview={<SidebarRowsPreview rows={settings.sidebarRows} />} label={t("Sidebar rows")} description={t("One line gives each workspace and each agent in the sidebar a single line with its name; Two lines add a second line: under a workspace's name, what its pane is on, and in the Agents list, under an agent's task, its workspace. The choice applies on every device.")} wide reset={["sidebarRows"]}>
         <Segmented label={t("Sidebar rows")} value={settings.sidebarRows} onChange={(sidebarRows) => update({ sidebarRows })} options={[{ value: "one", label: t("One line") }, { value: "two", label: t("Two lines") }]} />
       </SettingsRow>
-      {/* the scope differs within the one control: said on the row, where the sentences are not (G-097) */}
-      <SettingsRow icon={ArrowDownUp} label={t("Agents order")} description={t("The order of the Agents list. Waiting first puts the agents that need you on top and folds the resting ones; Workspaces keeps the workspaces' order; Activity puts an agent that needs you first, then the one that changed last; By state groups the agents by what they are doing.")} condition={<span className="settings-condition">{t("By state applies to this device; the other orders to every browser.")}</span>} wide reset={["agentOrder", "agentGroups"]}>
+      <SettingsRow icon={ArrowDownUp} label={t("Agents order")} description={t("The order of the Agents list. Waiting first puts the agents that need you on top and folds the resting ones; Workspaces keeps the workspaces' order; Activity puts an agent that needs you first, then the one that changed last; By state groups the agents by what they are doing.")} wide reset={["agentOrder", "agentGroups"]}>
         {/* By state is this device's grouping (agentGroups); Workspaces and Activity are every browser's order (agentOrder), the grouping off */}
         <Segmented label={t("Agents order")} value={settings.agentGroups ? "state" : settings.agentOrder} onChange={(order) => update(order === "state" ? { agentGroups: true } : { agentOrder: order, agentGroups: false })} options={[{ value: "waiting", label: t("Waiting first") }, { value: "workspace", label: t("Workspaces") }, { value: "activity", label: t("Activity") }, { value: "state", label: t("By state") }] as const} />
       </SettingsRow>
@@ -386,18 +351,17 @@ export function AppearancePage() {
       </SettingsRow>}
     </SettingsGroup>
 
-    <SettingsFold kind="more" keys={["autoTabNames", "sidebarFilter", "sidebarPeek", "phoneInbox", "sidebarBackgroundWorkspaces", "sidebarContext", "sidebarAgentTree", "foldHelpers", "agentMarks", "statusIndicators", "fileFontSize"]}>
+    <SettingsFold kind="more" keys={["autoTabNames", "sidebarFilter", ...(phone ? [] : ["sidebarPeek"] as const), "phoneInbox", "sidebarBackgroundWorkspaces", "sidebarContext", "sidebarAgentTree", "foldHelpers", "agentMarks", "statusIndicators", "fileFontSize"]}>
       <SettingsGroup title={t("Sidebar")} section="sidebar-more">
-        <SettingsRow icon={Tag} label={t("Name tabs from the first message")} description={t("On every device, a tab that has only a number shows the first few words of the first message sent in it. A name you gave a tab is never replaced.")}
-          condition={<span className="settings-condition">{t("Only those words are kept, on this server, until the tab closes; turning this off deletes them.")}</span>} reset={["autoTabNames"]}>
+        <SettingsRow icon={Tag} label={t("Name tabs from the first message")} description={t("On every device, a tab that has only a number shows the first few words of the first message sent in it. A name you gave a tab is never replaced.")} reset={["autoTabNames"]}>
           <Toggle label={t("Name tabs from the first message")} checked={settings.autoTabNames} onChange={(autoTabNames) => update({ autoTabNames })} />
         </SettingsRow>
         <SettingsRow icon={Filter} label={t("Sidebar filter")} description={t("Keeps a Filter field above the sidebar's lists on this device, to narrow the workspaces and agents by name. When off, Filter workspaces and agents in the command palette still opens it while you use it.")}>
           <Toggle label={t("Sidebar filter")} checked={settings.sidebarFilter} onChange={(sidebarFilter) => update({ sidebarFilter })} />
         </SettingsRow>
-        <SettingsRow icon={MousePointer2} label={t("Show the sidebar on hover")} description={t("On this device, while the sidebar is hidden, resting the mouse on its button shows it over the pane until the mouse leaves. A click on the button keeps it open.")}>
+        {!phone && <SettingsRow icon={MousePointer2} label={t("Show the sidebar on hover")} description={t("On this device, while the sidebar is hidden, resting the mouse on its button shows it over the pane until the mouse leaves. A click on the button keeps it open.")}>
           <Toggle label={t("Show the sidebar on hover")} checked={settings.sidebarPeek} onChange={(sidebarPeek) => update({ sidebarPeek })} />
-        </SettingsRow>
+        </SettingsRow>}
         <SettingsRow icon={Inbox} label={t("Start in the agent inbox on a phone")} description={t("On this device, a phone-width window starts in the agent inbox: the list of agents, or the chat of the pane its address names. More has Back to Ovis.")} keywords="inbox phone mobile first screen agents list start">
           <Toggle label={t("Start in the agent inbox on a phone")} checked={phoneInboxOn(settings)} onChange={(phoneInbox) => update({ phoneInbox })} />
         </SettingsRow>

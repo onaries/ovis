@@ -1,3 +1,4 @@
+import { noteLocalCatalogPlatform } from "./localPlatform.ts";
 import { apiFetch } from "./api-request-id.ts";
 import { CompactAgentsError, expandMachine, type WireMachine } from "../../shared/compact-agents.ts";
 import { parsePreferencesConflict, type PreferencesConflict, type PreferencesPut, type SharedPreferences } from "../../shared/preferences.ts";
@@ -5,15 +6,17 @@ import type { AlertWebhookSave, AlertWebhookView } from "../../shared/alert-webh
 import type { SeenFinish, SeenPresentation } from "../../shared/seen.ts";
 import type { MemoryView } from "../../shared/memory.ts";
 import type { AgentCatalogResponse, AgentTabStarted } from "../../shared/agent-catalog.ts";
+import { AGENT_MODELS_PATH, type AgentModels } from "../../shared/agent-models.ts";
 import type { ConversationSearchResponse } from "../../shared/conversation-search.ts";
 import { resumeConnectionTraces } from "./connectionTrace.ts";
 import type { PullRequestCheckLog, PullRequestMergeRequest, PullRequestView } from "../../shared/pull-request.ts";
 import type { SystemReport } from "../../shared/system.ts";
+import type { PaneModelChange, PaneModelChanged, PaneModelState } from "../../shared/pane-model.ts";
 import type { MovePlanResponse, MoveStartRequest, MoveStopAllOffer, MoveStopAllRequest, MoveStopRequest } from "../../shared/runtime-move.ts";
 import type { EditableText, PaneDocuments, TextSaved, TextSaveRequest } from "../../shared/files.ts";
 import { parseSystemReport } from "./systemReport.ts";
 import { TAILNET_NODE_ROUTES, type TailnetNodesAnswer } from "../../shared/tailnet-nodes.ts";
-import { machinePath, type ListAddState, type OwnJoinRequest, type BridgeHealth, type HerdrCoreFacts, type HerdrIdentity, type HerdrRuntimeFacts, type Machine, type MachineRoster, type PcInstallJob, type PcInstallRequest, type PendingKey, type RuntimeName, type SetupAction, type SetupJob, type SetupRequest } from "../../shared/machines.ts";
+import { machinePath, type OwnJoinRequest, type BridgeHealth, type HerdrCoreFacts, type HerdrIdentity, type HerdrRuntimeFacts, type Machine, type MachineRoster, type PcInstallJob, type PcInstallRequest, type PendingKey, type RuntimeName, type SetupAction, type SetupJob, type SetupRequest } from "../../shared/machines.ts";
 import type {
   WorkspaceMoved,
   HerdrPane,
@@ -400,57 +403,13 @@ export async function approveOwnJoin(id: string, digits: string): Promise<void> 
   await getJson<{ readonly ok: true }>("/api/relay/join", { method: "POST", headers: { "content-type": "application/json", "x-herdr-update": "1" }, body: JSON.stringify({ id, digits }) });
 }
 
-/**
- * GET /api/account/status: the account whose signed list this PC follows (it names one in `list` only once it is pinned
- * to it), or null for none, and where this browser may not read the PC's account.
- */
-export async function fetchListAccount(): Promise<string | null> {
-  const response = await apiFetch("/api/account/status", { cache: "no-store" });
-  if (!response.ok) return null;
-  const body = await response.json().catch(() => null) as { account?: unknown; list?: { pinned_list?: unknown } | null } | null;
-  return typeof body?.list?.pinned_list === "string" && typeof body.account === "string" ? body.account : null;
-}
-
-/**
- * GET /api/account/status, for why this PC lets nobody of its account in by its signed list: the `reason` of the list it
- * is pinned to, or what a PC that cannot read its own account state says (403 `strict`). Null for none.
- */
+/** GET /api/account/status, for why this PC lets nobody of its account in: what a PC that cannot read its own account state says (403 `strict`). Null for none. */
 export async function fetchListReason(): Promise<string | null> {
   const response = await apiFetch("/api/account/status", { cache: "no-store" });
-  const body = await response.json().catch(() => null) as { list?: { reason?: unknown } | null; error?: { code?: unknown; reason?: unknown } } | null;
-  const said = response.ok ? body?.list?.reason : body?.error?.code === "strict" ? body.error.reason : null;
+  if (response.ok) return null;
+  const body = await response.json().catch(() => null) as { error?: { code?: unknown; reason?: unknown } } | null;
+  const said = body?.error?.code === "strict" ? body.error.reason : null;
   return typeof said === "string" && said !== "" ? said : null;
-}
-
-/**
- * GET /api/account/list/add: where an add of this PC by its account's list stands (this PC's own window alone). `run`:
- * the add the caller started; another one in its place is answered `replaced`.
- */
-export async function fetchListAdd(run?: string): Promise<ListAddState> {
-  return await getJson<ListAddState>(run === undefined ? "/api/account/list/add" : `/api/account/list/add?run=${encodeURIComponent(run)}`, { cache: "no-store" });
-}
-
-/**
- * POST /api/account/list/add: a person at this PC starts adding it to `account` by the account's list, or goes on with
- * the add under way for it; `no_list` where the account keeps none (this PC's own window alone).
- */
-export async function startListAdd(account: string): Promise<ListAddState> {
-  return await getJson<ListAddState>("/api/account/list/add", { method: "POST", headers: { "content-type": "application/json", "x-herdr-machine": "1" }, body: JSON.stringify({ account }) });
-}
-
-/** POST /api/account/list/add/confirm: the person at this PC says the device adding it shows these digits; 409 `wrong_number` confirms nothing. */
-export async function confirmListAdd(run: string, digits: string): Promise<void> {
-  await postListAdd("/api/account/list/add/confirm", { run, digits });
-}
-
-/** POST /api/account/list/add/cancel: the numbers differ, or the person gives the add up; it joins nothing. */
-export async function cancelListAdd(run: string): Promise<void> {
-  await postListAdd("/api/account/list/add/cancel", { run });
-}
-
-async function postListAdd(url: string, body: Record<string, string>): Promise<void> {
-  const response = await apiFetch(url, { method: "POST", headers: { "content-type": "application/json", "x-herdr-machine": "1" }, body: JSON.stringify(body) });
-  if (!response.ok) throw await errorFrom(url, response);
 }
 
 /** POST /api/relay/join: Allow or Decline of a first join on this PC's own window, its digits compared there. */
@@ -1189,6 +1148,35 @@ export async function holdAcpChild(paneId: string, machineId = "local"): Promise
   await sendJson(machinePath(machineId, "pane/turn/cancel"), "POST", { pane_id: paneId });
 }
 
+/**
+ * POST /api/fap `interrupt`: a person's Stop through the terminal driver (FAP design 2.5, step 2), which presses the
+ * agent's stop key only while hc says its turn runs. Nothing more when FAP answered with an outcome, or `unavailable`
+ * (hc may have pressed the key already). `refused` when it kept the key back on purpose: a dialog is open, where Esc
+ * would answer it (Codex reads it as "No"), or a person holds the session; no key may go then. `press` on another
+ * refusal, a failed request or an older PC, where the caller presses the Stop key itself as before.
+ */
+export async function fapInterrupt(paneId: string, machineId: string, press: () => void, refused: (why: "waiting_human" | "taken_over") => void): Promise<void> {
+  let code: unknown;
+  try {
+    const answer = await (await sendJson(machinePath(machineId, "fap"), "POST", { contract: "fap/1", verb: "interrupt", args: { session: paneId } })).json() as { kind?: unknown; error?: { code?: unknown } };
+    if (answer.kind === "interrupted") return;
+    code = answer.error?.code;
+  } catch { return press(); }
+  if (code === "waiting_human" || code === "taken_over") refused(code);
+  else if (code !== "unavailable") press();
+}
+
+/** One of the owner's "Always allow" pairs: an agent (as its card named it) that starts on another PC with no card. */
+export interface AlwaysPair { readonly id: string; readonly caller: string; readonly pane: string; readonly machine: { readonly id: string; readonly name: string }; readonly by: string; readonly at: number }
+/** GET /api/agent-tools/always: this PC's pairs; none where agent tools do not run (an older PC, the demo). */
+export async function alwaysPairs(): Promise<readonly AlwaysPair[]> {
+  try { return (await getJson<{ pairs: AlwaysPair[] }>("/api/agent-tools/always")).pairs; } catch { return []; }
+}
+/** DELETE /api/agent-tools/always: takes a pair back at once; its agent asks again for its next start there. */
+export async function revokeAlwaysPair(id: string): Promise<void> {
+  await sendJson(`/api/agent-tools/always?id=${encodeURIComponent(id)}`, "DELETE", {});
+}
+
 /** POST /api/pane/turn/release: hands a stopped ACP child back, for the hold its pane reports (HerdrPane `acp_hold`). */
 export async function releaseAcpChild(paneId: string, hold: AcpHold, machineId = "local"): Promise<void> {
   await sendJson(machinePath(machineId, "pane/turn/release"), "POST", { pane_id: paneId, ...hold });
@@ -1198,6 +1186,28 @@ export async function releaseAcpChild(paneId: string, hold: AcpHold, machineId =
 export async function holdAcpChildren(paneId: string, machineId = "local"): Promise<{ failed: string[] }> {
   const answer = await (await sendJson(machinePath(machineId, "pane/turn/cancel-children"), "POST", { pane_id: paneId })).json() as { failed?: unknown };
   return { failed: Array.isArray(answer.failed) ? answer.failed.filter((pane): pane is string => typeof pane === "string") : [] };
+}
+
+/** GET /api/pane/model: the models and efforts the pane's agent offers and runs; 404 where it cannot be changed from here. */
+export async function fetchPaneModel(paneId: string, machineId = "local", signal?: AbortSignal): Promise<PaneModelState> {
+  return getJson<PaneModelState>(machinePath(machineId, `pane/model?${new URLSearchParams({ pane_id: paneId }).toString()}`), { cache: "no-store", ...(signal ? { signal } : {}) });
+}
+
+/** The installed agent's model list on this PC, or null if that PC has no list for it. */
+export async function fetchAgentModels(agent: string, machineId = "local", signal?: AbortSignal, again = false): Promise<AgentModels | null> {
+  const query = new URLSearchParams({ agent, ...(again && { again: "1" }) });
+  const path = machinePath(machineId, `${AGENT_MODELS_PATH.slice("/api/".length)}?${query}`);
+  try {
+    return await getJson<AgentModels>(path, { cache: "no-store", ...(signal ? { signal } : {}) });
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404) return null;
+    throw error;
+  }
+}
+
+/** POST /api/pane/model: what the agent reports after the change. */
+export async function changePaneModel(change: PaneModelChange, machineId = "local"): Promise<PaneModelChanged> {
+  return (await sendJson(machinePath(machineId, "pane/model"), "POST", change)).json() as Promise<PaneModelChanged>;
 }
 
 export async function renamePane(paneId: string, label: string, machineId = "local"): Promise<void> {
@@ -1271,7 +1281,9 @@ export async function fetchAgentCatalog(machineId = "local", signal?: AbortSigna
   if (signal?.aborted) end();
   else signal?.addEventListener("abort", end, { once: true });
   try {
-    return await getJson<AgentCatalogResponse>(`${machinePath(machineId, "agent-catalog")}?${USAGE_PROVIDERS_QUERY}${recheck ? "&recheck=1" : ""}`, { signal: bounded.signal, cache: "no-store" });
+    const answer = await getJson<AgentCatalogResponse>(`${machinePath(machineId, "agent-catalog")}?${USAGE_PROVIDERS_QUERY}${recheck ? "&recheck=1" : ""}`, { signal: bounded.signal, cache: "no-store" });
+    if (machineId === "local") noteLocalCatalogPlatform(answer.platform);
+    return answer;
   } finally {
     clearTimeout(timer);
     signal?.removeEventListener("abort", end);

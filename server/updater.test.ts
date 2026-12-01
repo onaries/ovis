@@ -3,12 +3,12 @@ import { appendFileSync, closeSync, cpSync, existsSync, mkdirSync, mkdtempSync, 
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { releaseSupervisor as launcherSupervisor } from "./managed.ts";
-import { isReleaseFolder, latestTag, NOTES_FILE_LIMIT, readNotesFile, RELEASE_FOLDER_REASON, UPDATE_CHANNEL_FILE, updateChannel, Updater, runCommand, type Release } from "./updater.ts";
+import { isReleaseFolder, NOTES_FILE_LIMIT, readNotesFile, RELEASE_FOLDER_REASON, UPDATE_CHANNEL_FILE, updateChannel, Updater, runCommand, type Release } from "./updater.ts";
 import { updateStateDir } from "./update-state.ts";
 import { spawnSync } from "node:child_process";
 import { symlinkSync } from "node:fs";
 import { HERDR_SOCKET_PATH } from "../shared/protocol.ts";
-import type { UpdateCommand } from "../shared/update.ts";
+import { latestTag, taggedVersion, type UpdateCommand } from "../shared/update.ts";
 
 let directory: string, upstream: string, root: string, stateDir: string;
 let updater: Updater;
@@ -216,8 +216,7 @@ class OfflineUnshallow extends Updater {
  */
 class CancelledTagFetch extends Updater {
   fetches = 0;
-  protected async git(...args: string[]): Promise<string> {
-    if (args[0] !== "fetch" || args.at(-1) !== "+refs/tags/v*:refs/tags/v*") return super.git(...args);
+  protected async tagFetch(): Promise<string> {
     this.fetches++;
     const packDir = join(this.options.root, ".git", "objects", "pack");
     writeFileSync(join(packDir, `tmp_pack_${this.fetches}`), "half-written");
@@ -240,6 +239,62 @@ describe("managed source updates with real Git repositories and builds", () => {
       expect(timers.mock.calls.some((call) => call[1] === 30_000)).toBe(true);
     } finally {
       timers.mockRestore();
+    }
+  });
+
+  it("gives a check's tag fetch five minutes: a shallow checkout's first one is slow (#5056)", async () => {
+    await release("second", "v0.2.0");
+    const timers = jest.spyOn(globalThis, "setTimeout");
+    const longTimers = () => timers.mock.calls.filter((call) => call[1] === 5 * 60_000).length;
+    class Timed extends Updater {
+      during: number | null = null;
+      protected tagFetch(betas: string[]): Promise<string> {
+        const before = longTimers();
+        const fetched = super.tagFetch(betas);
+        this.during = longTimers() - before;
+        return fetched;
+      }
+    }
+    const timed = new Timed({ ...updater.options, stateDir: join(directory, "timed-state") });
+    try {
+      await timed.initialize();
+      await timed.request("check");
+      expect(timed.status).toMatchObject({ error: null, available: true });
+      expect({ during: timed.during, all: longTimers() }).toEqual({ during: 1, all: 1 });
+    } finally {
+      timers.mockRestore();
+      timed.stop();
+    }
+  });
+
+  it("ends a check's tag fetch in flight when its install is cancelled, and says the install was cancelled", async () => {
+    const offered = await release("offered", "v0.2.0");
+    // a git whose tag fetch never ends, as one on a stalled link
+    const stalled = join(directory, "stalled-git");
+    mkdirSync(stalled);
+    writeFileSync(join(stalled, "git"), `#!/bin/sh\ncase "$*" in *refs/tags/v*) exec sleep 600;; esac\nexec ${Bun.which("git")} "$@"\n`, { mode: 0o755 });
+    const fetching = Promise.withResolvers<void>();
+    class Watched extends Updater {
+      protected tagFetch(betas: string[]): Promise<string> {
+        const fetched = super.tagFetch(betas);
+        fetching.resolve();
+        return fetched;
+      }
+    }
+    const watched = new Watched({ ...updater.options, stateDir: join(directory, "cancel-state") });
+    const path = process.env["PATH"];
+    process.env["PATH"] = `${stalled}:${path ?? ""}`;
+    try {
+      await watched.initialize();
+      const installing = watched.request("install", true, offered, "install-1");
+      await fetching.promise;
+      expect(watched.cancel("install-1")).toBe(true);
+      await installing;
+      expect(watched.status).toMatchObject({ phase: "error", error_code: "update_cancelled" });
+    } finally {
+      if (path === undefined) delete process.env["PATH"];
+      else process.env["PATH"] = path;
+      watched.stop();
     }
   });
 
@@ -641,7 +696,13 @@ describe("managed source updates with real Git repositories and builds", () => {
     await release("released", "v0.2.0");
     await release("beta nine", "beta/v0.2.1-beta.9");
     await release("rc", "v0.2.1-rc.1");
-    const newest = await release("beta ten", "beta/v0.2.1-beta.10");
+    // a build that stamps its version as vite.config.ts does: the tag's at HEAD, in dist/build.json
+    writeFileSync(join(upstream, "build-fixture.ts"), `import { taggedVersion } from ${JSON.stringify(join(import.meta.dir, "..", "shared", "update.ts"))};
+      const tags = Bun.spawnSync(["git", "tag", "--points-at", "HEAD"]).stdout.toString().split("\\n");
+      await Bun.write("dist/build.json", JSON.stringify({ version: taggedVersion(tags) }));`);
+    await git(upstream, "commit", "-qam", "beta ten");
+    await git(upstream, "tag", "beta/v0.2.1-beta.10");
+    const newest = await git(upstream, "rev-parse", "HEAD");
     await beta.request("check");
     expect(beta.status.channel).toBe("stable");
     expect(beta.status.latest_version).toBe("0.2.0");
@@ -651,6 +712,12 @@ describe("managed source updates with real Git repositories and builds", () => {
     expect(beta.status.error).toBeNull();
     expect(beta.status.channel).toBe("beta");
     expect(beta.status.current_revision).toBe(newest);
+    // a beta tag is main's commit as it is, its package.json the release before it's: the build names the version that runs
+    expect(beta.status.current_version).toBe("0.2.1-beta.10");
+    const resumed = new Updater({ ...beta.options, publish() {} });
+    await resumed.initialize();
+    expect(resumed.status.current_version).toBe("0.2.1-beta.10");
+    resumed.stop();
 
     const stable = await release("release", "v0.2.1");
     await beta.request("check");
@@ -1108,9 +1175,10 @@ describe("managed source updates with real Git repositories and builds", () => {
     let activations = 0;
     const reached = Promise.withResolvers<void>(), go = Promise.withResolvers<void>();
     class PausedDiscover extends Updater {
-      protected async git(...args: string[]): Promise<string> {
-        if (args[0] === "fetch" && args.at(-1) === "+refs/tags/v*:refs/tags/v*") { reached.resolve(); await go.promise; }
-        return super.git(...args);
+      protected async tagFetch(betas: string[]): Promise<string> {
+        reached.resolve();
+        await go.promise;
+        return super.tagFetch(betas);
       }
     }
     const published: Array<typeof updater.status> = [];
@@ -1447,6 +1515,9 @@ describe("update channels", () => {
     expect(latestTag(tags, "beta")).toBe("beta/v0.4.23-beta.10");
     expect(latestTag([...tags, "v0.4.23"], "beta")).toBe("v0.4.23");
     expect(latestTag(["beta/v0.4.23-beta.2"], "stable")).toBeUndefined();
+    expect(taggedVersion(["beta/v0.4.23-beta.2", "remote-v9", ""])).toBe("0.4.23-beta.2");
+    expect(taggedVersion(["v0.4.23", "beta/v0.4.23-beta.2"])).toBe("0.4.23");
+    expect(taggedVersion(["remote-v9", ""])).toBeNull();
   });
 
   it("reads the channel from OVIS_UPDATE_CHANNEL first, then the state dir's file, else stable", () => {

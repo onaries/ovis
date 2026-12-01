@@ -3,12 +3,16 @@ import type { Database } from "bun:sqlite";
 import { createHash, randomUUID, type Hash } from "node:crypto";
 import { closeSync, fstatSync, openSync, read as readFd, readSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import type { ConversationPart, ConversationTurn } from "../shared/protocol.ts";
+import { readAgyTask, type AgyTaskState } from "./agy-task-ledger.ts";
+import { imageType, MAX_IMAGE_BYTES } from "./codex-images.ts";
 import { ConversationReadPending } from "./conversation-shared.ts";
 import { readSqliteSnapshot, type SnapshotCache } from "./sqlite-snapshot.ts";
 import type { AgyPendingStep } from "./dialogs/agy-record.ts";
 import { FileBusyError, fileTask } from "./file-pool.ts";
+import { type Held, heldOpenPlatform, openHeldDirectory } from "./held-open.ts";
 import { agyInvokedSkills } from "./skill-invocations/agy.ts";
 import { skillDocument } from "./skill-activity.ts";
 import { trimOutput } from "./tool-output.ts";
@@ -27,10 +31,10 @@ const hash = (value: string): string => createHash("sha256").update(value).diges
 const record = (value: unknown): Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 export class AgyUnavailable extends Error { constructor() { super("Agy history is unavailable"); } }
 interface StepModel { model: string; reasoning_effort: string | null; source: "settings" | "planner" }
-interface Step { index: number; start: number; end: number; type: string; status: string; digest: string; activity?: "working" | "idle"; model?: StepModel }
+interface Step { index: number; start: number; end: number; type: string; status: string; digest: string; activity?: "working" | "idle"; model?: StepModel; compact?: true }
 interface Index { identity: string; size: number; changed: string; scanned: number; prefix: Hash; revision: string; steps: Step[]; visible: Step[]; retired: Set<number> }
 const indexes = new Map<string, Index>();
-const catalogs = new Map<string, { key: string; rows: number[] }>();
+const catalogs = new Map<string, { key: string; rows: AgyCatalogRows }>();
 const MAX_CATALOGS = 32;
 export function forgetAgyState(path?: string): void {
   if (path === undefined) { indexes.clear(); catalogs.clear(); pendings.clear(); } else { indexes.delete(path); catalogs.delete(agyDatabasePath(path)); pendings.delete(agyDatabasePath(path)); }
@@ -46,9 +50,22 @@ function readAgyDatabase<T>(dbPath: string, read: (db: Database) => T, cache: Sn
   try { return readSqliteSnapshot(dbPath, read, cache, CATALOG_BYTES, beforeOpen, copy); } catch { throw new AgyUnavailable(); }
 }
 
+/**
+ * A reply stopped by the person (Esc, Ctrl+C or Stop) stays only in the database, with this status and no ledger line
+ * (observed on Agy 1.5.19, stopped while writing a reply and while running a command): its turn is over.
+ */
+const STOPPED_STATUS = 6;
+
+/** The database's step indices, and the last step when it is a stopped one. */
+export interface AgyCatalogRows { indices: number[]; stopped: number | null }
+
 export function agyCatalog(path: string, beforeOpen?: () => void): Set<number> {
+  return new Set(agyCatalogRows(path, beforeOpen).indices);
+}
+
+export function agyCatalogRows(path: string, beforeOpen?: () => void): AgyCatalogRows {
   const dbPath = agyDatabasePath(path);
-  const cache: SnapshotCache<number[]> = {
+  const cache: SnapshotCache<AgyCatalogRows> = {
     get: (key) => { const cached = catalogs.get(dbPath); return cached?.key === key ? cached.rows : undefined; },
     set: (key, rows) => {
       catalogs.delete(dbPath);
@@ -56,11 +73,12 @@ export function agyCatalog(path: string, beforeOpen?: () => void): Set<number> {
       if (catalogs.size > MAX_CATALOGS) catalogs.delete(catalogs.keys().next().value!);
     },
   };
-  return new Set(readAgyDatabase(dbPath, (db) => {
-    const rows = db.query<{ idx: number }, []>(`SELECT idx FROM steps ORDER BY idx LIMIT ${MAX_ENTRIES + 1}`).all();
+  return readAgyDatabase(dbPath, (db) => {
+    const rows = db.query<{ idx: number; status: number }, []>(`SELECT idx, status FROM steps ORDER BY idx LIMIT ${MAX_ENTRIES + 1}`).all();
     if (rows.length > MAX_ENTRIES || rows.some((row) => !Number.isSafeInteger(row.idx) || row.idx < 0)) throw new AgyUnavailable();
-    return rows.map((row) => row.idx);
-  }, cache, beforeOpen));
+    const last = rows.at(-1);
+    return { indices: rows.map((row) => row.idx), stopped: last?.status === STOPPED_STATUS ? last.idx : null };
+  }, cache, beforeOpen);
 }
 
 const pendings = new Map<string, { key: string; steps: AgyPendingStep[] }>();
@@ -102,11 +120,11 @@ function entry(line: string): Record<string, unknown> {
  * `agyCatalog` on a file thread (`file-pool.ts`): copying and opening a long session's catalog takes
  * up to a second, which on the server's thread stalls every request and terminal (#2706).
  */
-export async function agyCatalogOffThread(path: string): Promise<Set<number>> {
-  let rows: number[];
-  try { rows = await fileTask<number[]>({ op: "agy-catalog", path }); }
+export async function agyCatalogOffThread(path: string): Promise<{ indices: Set<number>; stopped: number | null }> {
+  let rows: AgyCatalogRows;
+  try { rows = await fileTask<AgyCatalogRows>({ op: "agy-catalog", path }); }
   catch (error) { throw error instanceof FileBusyError ? error : new AgyUnavailable(); }
-  return new Set(rows);
+  return { indices: new Set(rows.indices), stopped: rows.stopped };
 }
 
 export interface AgyProjection { segments: { start: number; end: number }[]; promptStarts: number[]; revision: string; indices: number[]; activity: "working" | "idle"; model: string | null; reasoning_effort: string | null }
@@ -204,12 +222,17 @@ async function agyScan(path: string, fd: number): Promise<Index> {
       // DONE completes one exported step, not the turn. In the native 1.3.3 trace,
       // a planner response with tools continues work; its tool-free answer ends it.
       // Reasoning is exported after the planner finishes, so it cannot prove Thinking.
-      const activity = value.status !== "DONE" ? undefined
+      // A tool the person denied fails its step with Agy's own words, and Agy 1.5.19 ends the turn there.
+      // A bare `/compact` is answered by its checkpoint alone; with a message, Agy carries on after it.
+      const compact = value.type === "USER_INPUT" && typeof value.content === "string" && agyEnvelope(value.content)?.request.trim() === "/compact" ? true : undefined;
+      const activity = value.status === "ERROR" ? (typeof value.error === "string" && value.error.includes(": user denied permission ") ? "idle" : undefined)
+        : value.status !== "DONE" ? undefined
+        : value.type === "CHECKPOINT" ? (index.steps.at(-1)?.compact ? "idle" : undefined)
         : value.type === "USER_INPUT" ? "working"
         : value.type === "PLANNER_RESPONSE"
           ? (Array.isArray(value.tool_calls) && value.tool_calls.length > 0) || typeof value.content !== "string" || !value.content.trim() ? "working" : "idle"
           : undefined;
-      index.steps.push({ index: number, start: lineStart, end: lineEnd, type: value.type as string, status: String(value.status ?? ""), digest: hash(line), activity, model: stepModel(value) });
+      index.steps.push({ index: number, start: lineStart, end: lineEnd, type: value.type as string, status: String(value.status ?? ""), digest: hash(line), activity, model: stepModel(value), compact });
       if (index.steps.length > MAX_ENTRIES) throw new AgyUnavailable();
       index.prefix.update(rawLine);
       index.scanned = lineEnd;
@@ -224,7 +247,7 @@ async function agyScan(path: string, fd: number): Promise<Index> {
 }
 
 /** The scanned steps the catalog keeps, read after the scan as Agy writes the ledger first. */
-function agyReduce(index: Index, catalog: Set<number>): AgyProjection {
+function agyReduce(index: Index, { indices: catalog, stopped }: { indices: Set<number>; stopped: number | null }): AgyProjection {
   // Native idle rewind updates the DB before any replacement ledger lines arrive.
   // DB-only steps are normal; equality or a strict prefix would reject healthy logs.
   const physicalStarts = new Set(index.steps.map((step) => step.start));
@@ -263,6 +286,12 @@ function agyReduce(index: Index, catalog: Set<number>): AgyProjection {
     else segments.push({ start: step.start, end: step.end });
     length += step.end - step.start;
   }
+  // a failed last step is finished, not unfinished: it stays unrendered, yet the end of the turn it tells stands
+  const last = retained.at(-1);
+  if (last !== visible.at(-1) && last?.activity !== undefined) activity = last.activity;
+  // the database's last step is a stopped reply, never exported: its turn is over. A cancelled background command has
+  // the same status but a ledger line (`RUNNING`), and Agy carries on past it. A line a rewind dropped is no such line.
+  if (stopped !== null && !retained.some((step) => step.index === stopped)) activity = "idle";
   return { segments, promptStarts, revision: index.revision, indices, activity, model, reasoning_effort };
 }
 
@@ -299,7 +328,9 @@ async function agyHistoryRead<T>(path: string, read: (projection: AgyProjection,
     const after = statSync(path), pinned = fstatSync(fd);
     if (before.dev !== after.dev || before.ino !== after.ino || pinned.size < before.size
       || (pinned.size === before.size && (pinned.mtimeMs !== before.mtimeMs || pinned.ctimeMs !== before.ctimeMs))
-      || projection.indices.some((index) => !current.has(index))) throw new AgyUnavailable();
+      || projection.indices.some((index) => !current.indices.has(index))
+      // a stop is taken for ledger-less against the scan: a ledger that grew meanwhile may hold its line
+      || current.stopped !== catalog.stopped || (catalog.stopped !== null && pinned.size !== before.size)) throw new AgyUnavailable();
     return result;
   } finally { closeSync(fd); }
 }
@@ -318,6 +349,23 @@ function agyEnvelope(text: string): { request: string; metadata: string } | null
 export function agyUserText(text: string): string {
   return agyEnvelope(text)?.request ?? text;
 }
+const AGY_RASTER_MIME = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+export const AGY_MEDIA_REF = /^agy-media:(\d+):(\d+):([A-Za-z0-9_-]{16})$/;
+
+function agyMediaImages(value: Record<string, unknown>, line: string, stepIndex: number): { media_type: string; ref: string }[] {
+  if (!Array.isArray(value.media) || value.media.length === 0) return [];
+  const digest = hash(line).slice(0, 16);
+  const images: { media_type: string; ref: string }[] = [];
+  for (let idx = 0; idx < value.media.length; idx++) {
+    const item = record(value.media[idx]);
+    const mime = typeof item.mime_type === "string" ? item.mime_type.toLowerCase() : "";
+    const uri = typeof item.uri === "string" ? item.uri : "";
+    if (!AGY_RASTER_MIME.has(mime) || !uri.startsWith("file://")) continue;
+    images.push({ media_type: mime, ref: `agy-media:${stepIndex}:${idx}:${digest}` });
+  }
+  return images;
+}
+
 function outputRef(path: string, step: Step): string {
   const index = indexes.get(path)!;
   return `agy:${hash(JSON.stringify([path, index.identity, index.revision, step.start, step.digest]))}`;
@@ -327,8 +375,9 @@ export function parseAgyTranscript(text: string, path?: string): ConversationTur
   const steps = path ? new Map(indexes.get(path)?.visible.map((step) => [step.index, step])) : undefined;
   let idle = false;
   let woken = false;
+  const tasks: AgyTaskState = { tasks: new Map() };
   type ToolPart = Extract<ConversationPart, { kind: "tool" }>;
-  let pendingBatch: { plannerIndex: number; calls: ToolPart[]; generics: { stepIndex: number; content: string; line: string; ts: string | null; step: Step | undefined }[] } | null = null;
+  let pendingBatch: { plannerIndex: number; calls: ToolPart[]; generics: { stepIndex: number; content: string; images: { media_type: string; ref: string }[]; line: string; ts: string | null; step: Step | undefined }[] } | null = null;
   const appendAssistant = (parts: ConversationPart[], ts: string | null, fromPlanner: boolean): void => {
     if (!parts.length) return;
     const previous = turns.at(-1);
@@ -352,28 +401,30 @@ export function parseAgyTranscript(text: string, path?: string): ConversationTur
     if (generics.length === calls.length && generics.every((entry, idx) => entry.stepIndex === plannerIndex + 1 + idx)) {
       for (let idx = 0; idx < calls.length; idx++) {
         const result = generics[idx]!;
-        if (!result.content) continue;
-        trimOutput(calls[idx]!, result.content, path && result.step ? outputRef(path, result.step) : `agy:${hash(result.line)}`);
+        if (result.images.length > 0) calls[idx]!.images = result.images;
+        if (!result.content && result.images.length === 0) continue;
+        if (result.content) trimOutput(calls[idx]!, result.content, path && result.step ? outputRef(path, result.step) : `agy:${hash(result.line)}`);
         const previous = turns.at(-1);
         if (previous?.role === "assistant" && !woken && !idle) previous.end_ts = result.ts ?? undefined;
       }
       return;
     }
     for (const result of generics) {
-      if (!result.content) continue;
-      const part: ToolPart = { kind: "tool", name: "Tool output", summary: `Step ${result.stepIndex}`, input: "", output: "" };
-      trimOutput(part, result.content, path && result.step ? outputRef(path, result.step) : `agy:${hash(result.line)}`);
+      if (!result.content && result.images.length === 0) continue;
+      const part: ToolPart = { kind: "tool", name: "Tool output", summary: `Step ${result.stepIndex}`, input: "", output: "", ...(result.images.length > 0 ? { images: result.images } : {}) };
+      if (result.content) trimOutput(part, result.content, path && result.step ? outputRef(path, result.step) : `agy:${hash(result.line)}`);
       appendAssistant([part], result.ts, false);
     }
   };
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
     const value = entry(line);
-    if (value.status !== "DONE") continue;
     const content = typeof value.content === "string" ? value.content : "";
     const ts = typeof value.created_at === "string" ? value.created_at : null;
+    const card = readAgyTask(tasks, value);
+    if (value.status !== "DONE") continue;
     if (value.type === "GENERIC" && pendingBatch !== null) {
-      pendingBatch.generics.push({ stepIndex: value.step_index as number, content, line, ts, step: steps?.get(value.step_index as number) });
+      pendingBatch.generics.push({ stepIndex: value.step_index as number, content, images: agyMediaImages(value, line, value.step_index as number), line, ts, step: steps?.get(value.step_index as number) });
       continue;
     }
     flushBatch();
@@ -386,6 +437,12 @@ export function parseAgyTranscript(text: string, path?: string): ConversationTur
       continue;
     }
     if (value.type === "SYSTEM_MESSAGE") {
+      if (card !== null) {
+        const prev = turns.at(-1);
+        const existing = prev?.role === "user" && prev.parts.length === 1 && prev.parts[0]?.kind === "task_result" ? prev.parts[0] : null;
+        if (existing !== null) existing.tasks.push(card);
+        else turns.push({ role: "user", ts, parts: [{ kind: "task_result", tasks: [card] }] });
+      }
       // A background task, timer or subagent notification after a tool-free answer resumes the planner in a new turn.
       if (idle) { woken = true; idle = false; }
       continue;
@@ -395,11 +452,12 @@ export function parseAgyTranscript(text: string, path?: string): ConversationTur
     const callParts: ToolPart[] = [];
     let malformedCall = false;
     if (value.type === "GENERIC") {
-      if (!content) continue;
+      const images = agyMediaImages(value, line, value.step_index as number);
+      if (!content && images.length === 0) continue;
       // Native exports provide no call ID. Keep this result independent of planner calls.
-      const part: ToolPart = { kind: "tool", name: "Tool output", summary: `Step ${value.step_index}`, input: "", output: "" };
+      const part: ToolPart = { kind: "tool", name: "Tool output", summary: `Step ${value.step_index}`, input: "", output: "", ...(images.length > 0 ? { images } : {}) };
       const step = steps?.get(value.step_index as number);
-      trimOutput(part, content, path && step ? outputRef(path, step) : `agy:${hash(line)}`);
+      if (content) trimOutput(part, content, path && step ? outputRef(path, step) : `agy:${hash(line)}`);
       parts.push(part);
     } else {
       if (typeof value.thinking === "string" && value.thinking.trim()) parts.push({ kind: "thinking", text: value.thinking });
@@ -447,5 +505,84 @@ export async function agyToolOutput(path: string, ref: string): Promise<string |
   } catch (error) {
     if (error instanceof FileBusyError) throw error;
     return null;
+  }
+}
+
+/** The raster `file://` URI at `mediaIndex` of the visible GENERIC step `stepIndex` whose digest starts with `digestPrefix`, its line read from `fd` and hashed again. */
+function visibleMediaUri(fd: number, visible: readonly Step[], stepIndex: number, mediaIndex: number, digestPrefix: string): string | null {
+  const step = visible.find((candidate) => candidate.type === "GENERIC" && candidate.index === stepIndex && candidate.digest.startsWith(digestPrefix));
+  if (step === undefined) return null;
+  const bytes = Buffer.alloc(step.end - step.start);
+  if (readSync(fd, bytes, 0, bytes.length, step.start) !== bytes.length) return null;
+  const line = bytes.toString("utf8", 0, bytes.length - 1);
+  if (hash(line) !== step.digest) return null;
+  const value = entry(line);
+  if (!Array.isArray(value.media)) return null;
+  const item = record(value.media[mediaIndex]);
+  const mime = typeof item.mime_type === "string" ? item.mime_type.toLowerCase() : "";
+  return AGY_RASTER_MIME.has(mime) && typeof item.uri === "string" && item.uri.startsWith("file://") ? item.uri : null;
+}
+
+/**
+ * The step as the conversation's last read left it (agyReduce), without copying the catalog again: a thumbnail row asks
+ * for each picture, and a long session's catalog is copied on every read while a turn writes. Null when no read holds
+ * this very transcript or that step in it, for withAgyHistory to read it afresh.
+ */
+function heldMediaUri(path: string, stepIndex: number, mediaIndex: number, digestPrefix: string): string | null {
+  const index = indexes.get(path);
+  if (index === undefined) return null;
+  const fd = openSync(path, "r");
+  try {
+    const stat = fstatSync(fd);
+    if (`${stat.dev}:${stat.ino}` !== index.identity || realpathSync(path) !== path) return null;
+    return visibleMediaUri(fd, index.visible, stepIndex, mediaIndex, digestPrefix);
+  } finally { closeSync(fd); }
+}
+
+export async function agyImage(path: string, ref: string): Promise<{ mediaType: string; bytes: Uint8Array<ArrayBuffer> } | null> {
+  const match = AGY_MEDIA_REF.exec(ref);
+  if (!match) return null;
+  const stepIndex = Number(match[1]);
+  const mediaIndex = Number(match[2]);
+  const digestPrefix = match[3]!;
+  if (!Number.isSafeInteger(stepIndex) || !Number.isSafeInteger(mediaIndex)) return null;
+  let uri: string | null;
+  try {
+    uri = heldMediaUri(path, stepIndex, mediaIndex, digestPrefix)
+      ?? await withAgyHistory(path, (_projection, fd) => visibleMediaUri(fd, indexes.get(path)?.visible ?? [], stepIndex, mediaIndex, digestPrefix));
+  } catch (error) {
+    if (error instanceof FileBusyError) throw error;
+    return null;
+  }
+  if (uri === null || !heldOpenPlatform(process.platform)) return null;
+  let filePath: string;
+  // a URI naming a host (file://server/share/...) would reach another machine: only local paths
+  try { if (new URL(uri).host !== "") return null; filePath = fileURLToPath(uri); } catch { return null; }
+  // the transcript's path is canonical (withAgyHistory), so its media/ is named without a link only when none stands there
+  const mediaDir = join(dirname(path), "media");
+  try { if (realpathSync(dirname(filePath)) !== mediaDir) return null; } catch { return null; }
+  // media/ is opened and held, and the image opened through it (held-open.ts): a link or another directory
+  // put in media/'s place, or above it, between the check and the read cannot stand in for it
+  let dir: Held;
+  try { dir = openHeldDirectory(mediaDir); } catch { return null; }
+  try {
+    if (!dir.isAt(mediaDir)) return null;
+    const file = dir.open(basename(filePath), "file");
+    try {
+      const stat = file.stat();
+      if (!stat.file || stat.size <= 0 || stat.size > MAX_IMAGE_BYTES) return null;
+      const buf = Buffer.alloc(stat.size);
+      for (let offset = 0; offset < stat.size;) {
+        const n = file.read(buf, offset, stat.size - offset, offset);
+        if (n <= 0) return null;
+        offset += n;
+      }
+      const mediaType = imageType(buf);
+      return mediaType === null ? null : { mediaType, bytes: new Uint8Array(buf) };
+    } finally { file.close(); }
+  } catch {
+    return null;
+  } finally {
+    dir.close();
   }
 }

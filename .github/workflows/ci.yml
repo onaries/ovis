@@ -202,7 +202,7 @@ jobs:
         if: needs.changes.outputs.draft != 'true'
       - run: bun run build
         if: needs.changes.outputs.draft != 'true'
-      - run: bun test ./scripts/windows-plugin.test.ts ./scripts/plugin-stop-forms.test.ts ./scripts/plugin-stop-identity.test.ts ./scripts/plugin-runtime.test.ts ./scripts/phone-setup.test.ts ./server/windows-native.test.ts ./server/omp-images.test.ts ./server/claude-command-history.test.ts
+      - run: bun test ./scripts/windows-plugin.test.ts ./scripts/plugin-stop-forms.test.ts ./scripts/plugin-stop-identity.test.ts ./scripts/plugin-runtime.test.ts ./scripts/phone-setup.test.ts ./server/windows-native.test.ts ./server/omp-images.test.ts ./server/claude-command-history.test.ts ./server/windows-credentials.test.ts
         if: needs.changes.outputs.draft != 'true'
       # This pull request's install.ps1 run on this runner as a user runs it, its plugin installed from the pull request's
       # head (scripts/windows-install-e2e.ps1): with herdr stopped (one an earlier step left is stopped first) it must
@@ -296,6 +296,16 @@ jobs:
         env:
           OVIS_REQUIRE_ACP_KEEPER: '1'
         run: bun test ./server/acp ./server/agent-tools/turns.test.ts ./server/agent-tools/child.contract.test.ts ./server/agent-tools/pane.test.ts ./server/agent-tools/stop.contract.test.ts ./server/approvals/acp.test.ts ./server/core/acp-composer.test.ts
+      - name: Ovis launcher unit tests and build
+        if: needs.changes.outputs.draft != 'true'
+        run: |
+          cargo test --locked --manifest-path crates/ovis-launcher/Cargo.toml
+          cargo build --release --locked --manifest-path crates/ovis-launcher/Cargo.toml
+      - name: The Ovis launcher's start, crash restart, update and rollback
+        if: needs.changes.outputs.draft != 'true'
+        env:
+          OVIS_LAUNCHER_BIN: ${{ github.workspace }}/crates/ovis-launcher/target/release/ovis-launcher
+        run: bun test ./server/launcher.test.ts
       - name: PtySession on the Rust PTY host
         if: needs.changes.outputs.draft != 'true'
         run: bun test ./server/pty/host.test.ts

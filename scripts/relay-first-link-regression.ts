@@ -38,8 +38,8 @@ import { chromePath } from "./chrome-path.ts";
 import { servePagesSite } from "./pages-static.ts";
 import { openSettingsPage } from "./settings-page.ts";
 
-/** What the signed-in page reads of its account by itself, whatever is pressed: the directory, and which signed list the account has. */
-const OWN_READS: ReadonlySet<string> = new Set(["GET /v1/pcs", "GET /v2/lists/mine"]);
+/** What the signed-in page reads of its account by itself, whatever is pressed: the directory. */
+const OWN_READS: ReadonlySet<string> = new Set(["GET /v1/pcs"]);
 
 const APP = "https://app.ovis.sh";
 const ACCOUNT_SERVICE = "https://account.ovis.sh";
@@ -198,7 +198,7 @@ async function pcPageAt(browser: Browser, origin: string, size: (typeof WIDTHS)[
     throw error;
   }
   await page.keyboard.press("ControlOrMeta+Shift+Comma");
-  await openSettingsPage(page, "Devices and PCs");
+  await openSettingsPage(page, "PCs & devices");
   await page.locator('.settings-dialog [data-section="devices"]').getByRole("button", { name: "Add a connection", exact: true }).click();
   const sheet = page.getByRole("dialog", { name: "Add a connection", exact: true });
   await sheet.locator('.connect-tabs [data-tab="relay"]').click();

@@ -2,19 +2,18 @@ import { afterEach, beforeEach, describe, expect, it, jest, mock, spyOn } from "
 import { act } from "react";
 import { openPage, type Page } from "../lib/page.fixture.ts";
 
-import { FakeAccountService, WEB_REDIRECT } from "../../shared/account-service-fake.ts";
+import { FakeAccountService } from "../../shared/account-service-fake.ts";
 import type { AccountMoveRequest, AccountMoveStatus, RelayStatus } from "../../shared/protocol.ts";
 import { MOVE_STATUS_MS } from "../lib/account/movePc.ts";
 import { exportPublicKey, generateKeyPair } from "../../shared/relay-e2ee.ts";
 import { deriveServerId } from "../../shared/relay-server-proof.ts";
-import { indexedAccountStore, memoryAccountStore } from "../lib/account/store.ts";
-import { beginSignIn, finishOwnSignIn } from "../lib/account/signin.ts";
+import { indexedAccountStore } from "../lib/account/store.ts";
 import { useLinkPageSignIn } from "../lib/account/useLinkPageSignIn.ts";
 import { handOverReturn } from "../lib/account/ownWindow.ts";
 import { fakeIndexedDB } from "../lib/indexedDB.fake.ts";
 import { SettingsProvider } from "../lib/settings.ts";
 import type { RelayState } from "../lib/useRelay.ts";
-import { closedBySignIn, RelayTab } from "./ConnectPhoneDialog.tsx";
+import { RelayTab } from "./ConnectPhoneDialog.tsx";
 
 const SERVICE = "https://account.ovis.example";
 const ONLINE: RelayStatus = { phase: "online", relay: "wss://relay.ovis.example", app: "https://app.ovis.example", sessions: 0, blocked: null, error: null };
@@ -452,6 +451,8 @@ describe("the relay tab's Sign in in the desktop app", () => {
   let answer: ReturnType<typeof Promise.withResolvers<string>>;
   /** the account this PC says it is in (/api/account/status) */
   let pcAccountId: string | null;
+  /** the PC says that account no longer exists (`account_gone`) */
+  let pcAccountGone: boolean;
   let moveRequest: (body: AccountMoveRequest) => Response | Promise<Response>;
   /** what this PC says of its move (GET /api/account/move) */
   let moveStatus: AccountMoveStatus;
@@ -461,6 +462,7 @@ describe("the relay tab's Sign in in the desktop app", () => {
 
   beforeEach(() => {
     pcAccountId = null;
+    pcAccountGone = false;
     refuseAdmit = false;
     moveRequest = () => Response.json({}, { status: 404 });
     moveStatus = { into: null };
@@ -478,7 +480,7 @@ describe("the relay tab's Sign in in the desktop app", () => {
     } });
     const fetch = async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input instanceof Request ? input.url : input), "http://127.0.0.1:7317");
-      if (url.pathname === "/api/account/status") return Response.json({ account: pcAccountId, unlinked: [] });
+      if (url.pathname === "/api/account/status") return Response.json({ account: pcAccountId, unlinked: [], ...(pcAccountGone ? { account_gone: true } : {}) });
       if (url.pathname === "/api/account/move") return typeof init?.body === "string" ? moveRequest(JSON.parse(init.body))
         : moveStatusFails ? Response.json({ error: { code: "busy", message: "Try again" } }, { status: 503 }) : Response.json(moveStatus);
       if (url.pathname === "/api/account/pc-proof") return Response.json({});
@@ -494,55 +496,6 @@ describe("the relay tab's Sign in in the desktop app", () => {
     await page.render(<SettingsProvider><RelayTab relay={relay} closesGate={false} signedIn={false} joinBySignIn={false} account={account} phone={false} /></SettingsProvider>);
   };
   const returned = async (url: string): Promise<string> => new URL((await fake.fetch(url)).headers.get("location") ?? "").search;
-  const seedGitHub = async (store = memoryAccountStore()) => {
-    const url = await beginSignIn("github", { store, service: SERVICE, redirectUri: WEB_REDIRECT });
-    const back = new URL((await fake.fetch(url)).headers.get("location") ?? "").hash;
-    return finishOwnSignIn(url, back, { store, fetch: fake.fetch });
-  };
-
-  it("does not ask to create an account while switching from a stored sign-in", async () => {
-    const session = await seedGitHub(indexedAccountStore);
-    pcAccountId = "acct_pc";
-    await page.render(<SettingsProvider><RelayTab relay={relay} closesGate={false} signedIn accountId={session.account}
-      joinBySignIn={false} account={{ service: SERVICE, onOpen() {}, onSignedIn() {} }} phone={false} /></SettingsProvider>);
-    await press("Continue with Google");
-    expect(new URL(await opened.promise).searchParams.has("create")).toBe(false);
-  });
-
-  it.each(["merge_open", "cancel"] as const)("keeps the existing sign-in and only displays real link refusals (%s)", async (outcome) => {
-    const existing = await seedGitHub();
-    pcAccountId = existing.account;
-    fake.emailMatches = { google: "github" };
-    if (outcome === "merge_open") fake.methodLinkRefusal = outcome;
-    const finished = Promise.withResolvers<ReturnType<typeof closedBySignIn>>();
-    const account = { service: SERVICE, onOpen() {}, onSignedIn: (home: boolean) => finished.resolve(closedBySignIn(home, "relay")) };
-    const tab = (signedIn: boolean) => <SettingsProvider><RelayTab relay={relay} closesGate={false} signedIn={signedIn} accountId={signedIn ? existing.account : null}
-      joinBySignIn={false} account={account} phone={false} /></SettingsProvider>;
-    await page.render(tab(false));
-    await press("Continue with Google");
-    const first = await opened.promise;
-    const firstAnswer = answer;
-    opened = Promise.withResolvers<string>();
-    answer = Promise.withResolvers<string>();
-    await act(async () => { firstAnswer.resolve(await returned(first)); });
-    await press("Sign in with GitHub to connect");
-    await act(async () => {
-      const connectAnswer = answer;
-      const connectUrl = await opened.promise;
-      opened = Promise.withResolvers<string>();
-      answer = Promise.withResolvers<string>();
-      connectAnswer.resolve(await returned(connectUrl));
-      if (outcome === "cancel") {
-        expect(new URL(await opened.promise).searchParams.has("link_token")).toBe(true);
-        answer.reject(new DOMException("Cancelled by the user", "AbortError"));
-      }
-      await finished.promise;
-    });
-    expect(await finished.promise).toBe(outcome === "cancel" ? "settings" : "nothing");
-    await page.render(tab(true));
-    expect([...alerts()].map(text)).toEqual(outcome === "cancel" ? [] : ["Finish or cancel the account merge before adding another sign-in method."]);
-    expect(await indexedAccountStore.get("session")).toMatchObject({ account: existing.account, provider: "github" });
-  });
 
   it("offers the providers and signs in through the app's own loopback", async () => {
     const signedIn = Promise.withResolvers<void>();
@@ -713,6 +666,116 @@ describe("the relay tab's Sign in in the desktop app", () => {
     await act(async () => { await settled.promise; });
     expect(buttons().includes("Move this PC to this account")).toBe(refused);
     if (refused) expect(text(page.container)).toContain("remove it there if you don't want it.");
+  });
+
+  /**
+   * Signs in to "acct_new" on a PC in another account, "acct_gone", which no longer exists (`gone`, as the PC says
+   * itself) or still does, and draws the tab signed in. The answer draws it again, shown (`active`) or behind another tab.
+   */
+  const signedInBesideAccount = async (gone: boolean): Promise<(active: boolean) => Promise<void>> => {
+    pcAccountId = "acct_gone";
+    pcAccountGone = gone;
+    fake.signInAs("google", "acct_new");
+    fake.opensAll = true;
+    const account = { service: SERVICE, opensAll: () => true, onOpen: () => undefined, onSignedIn: () => undefined };
+    const tab = (signedIn: boolean, active = true) => <SettingsProvider><RelayTab relay={relay} closesGate={false} signedIn={signedIn} accountId={signedIn ? "acct_new" : null} joinBySignIn={false} account={account} phone={false} active={active} machines={[{ id: "local", kind: "local", name: "Mac", server_id: "srv_mac" } as never]} pcAddFromAccount onConnectMachine={() => {}} /></SettingsProvider>;
+    await page.render(tab(false));
+    await act(async () => { for (let turn = 0; turn < 20; turn++) await Promise.resolve(); });
+    await press("Continue with Google");
+    answer.resolve(await returned(await opened.promise));
+    await act(async () => { for (let turn = 0; turn < 20; turn++) await Promise.resolve(); });
+    await page.render(tab(true));
+    return (active) => page.render(tab(true, active));
+  };
+  const notice = () => [...page.container.querySelectorAll('[data-testid="connect-other-account"]')].map(text);
+  /** Lets the page run on, a turn at a time, until `reached` holds or the turns run out: the assertion after it says what never came. */
+  const turnsUntil = async (reached: () => boolean) => { await act(async () => { for (let turn = 0; turn < 500 && !reached(); turn++) await Promise.resolve(); }); };
+
+  it("says this PC is moving, with nothing to press, while it moves by itself out of an account that no longer exists", async () => {
+    const asked: AccountMoveRequest[] = [];
+    const moved = Promise.withResolvers<Response>();
+    moveRequest = (body) => { asked.push(body); return moved.promise; };
+    await signedInBesideAccount(true);
+    await turnsUntil(() => asked.length > 0);
+    try {
+      // the move is the one this PC makes by itself: it names the account it saw gone, so it leaves no other
+      expect(asked).toEqual([{ into: "acct_new", provider: "google", stage: "prepare", from: "acct_gone" }]);
+      expect(notice()).toEqual(["Moving this PC to this account…"]);
+      expect(buttons()).not.toContain("Move this PC to this account");
+      expect(buttons()).not.toContain("Sign in with the PC's account");
+      expect(buttons()).not.toContain("Cancel");
+    } finally {
+      // the PC answers that it moved, whatever was drawn meanwhile: a move left unanswered would be the next test's too
+      pcAccountId = "acct_new";
+      pcAccountGone = false;
+      moved.resolve(Response.json({ state: "moved", account: "acct_new" }));
+      await turnsUntil(() => notice().length === 0);
+    }
+    // moved: this PC is in the window's own account, and the notice is gone
+    expect(notice()).toEqual([]);
+  });
+
+  /** how often this PC's move journal was read (GET /api/account/move), which the tab does each time it comes up */
+  const journalReads = (): number => (fetch as unknown as { mock: { calls: [RequestInfo | URL, RequestInit?][] } }).mock.calls
+    .filter(([input, init]) => new URL(String(input instanceof Request ? input.url : input), "http://127.0.0.1:7317").pathname === "/api/account/move" && typeof init?.body !== "string").length;
+
+  it("gives Move this PC back, asking once, when the move out of an account that no longer exists could not be made, and a press then keeps its Cancel", async () => {
+    const asked: AccountMoveRequest[] = [];
+    const pressedMove = Promise.withResolvers<Response>();
+    moveRequest = (body) => {
+      asked.push(body);
+      return asked.length === 1 ? Response.json({ error: { code: "account_unavailable", message: "This PC cannot read its account" } }, { status: 503 }) : pressedMove.promise;
+    };
+    const draw = await signedInBesideAccount(true);
+    await turnsUntil(() => alerts().length > 0);
+    // behind another tab and back: the tab reads the PC's journal again, and asks for no second move by itself
+    const reads = journalReads();
+    await draw(false);
+    await draw(true);
+    await turnsUntil(() => journalReads() > reads);
+    expect(journalReads()).toBeGreaterThan(reads);
+    await act(async () => { for (let turn = 0; turn < 500; turn++) await Promise.resolve(); });
+    expect(asked).toHaveLength(1);
+    expect(notice()).toEqual(["This PC is in another account."]);
+    expect([...alerts()].map(text)).toEqual(["Couldn't move this PC. Try again."]);
+    // a pressed move is the person's own: it stays under its button, with Cancel, and is not said as the PC's own
+    await press("Move this PC to this account");
+    await turnsUntil(() => asked.length > 1);
+    try {
+      expect(asked.slice(1)).toEqual([{ into: "acct_new", provider: "google", stage: "prepare" }]);
+      expect(notice()).toEqual(["This PC is in another account."]);
+      expect(buttons()).toContain("Cancel");
+    } finally {
+      // the PC answers, whatever was drawn meanwhile: a move left unanswered would be the next test's too
+      pressedMove.resolve(Response.json({ state: "aborted", account: "acct_new", reason: "cancelled" }));
+      await turnsUntil(() => !buttons().includes("Cancel"));
+    }
+  });
+
+  it("asks for no move unseen when this PC cannot say how one stands: Move this PC is there to press", async () => {
+    const asked: AccountMoveRequest[] = [];
+    moveRequest = (body) => { asked.push(body); return Response.json({ state: "aborted", account: body.into, reason: "cancelled" }); };
+    moveStatusFails = true;
+    await signedInBesideAccount(true);
+    await turnsUntil(() => alerts().length > 0);
+    expect([...alerts()].map(text)).toEqual(["Couldn't move this PC. Try again."]);
+    expect(notice()).toEqual(["This PC is in another account."]);
+    expect(buttons()).toContain("Move this PC to this account");
+    expect(asked).toEqual([]);
+  });
+
+  it("leaves a PC alone whose account still exists: the line and its two buttons, and no move asked of the PC unpressed", async () => {
+    const asked: AccountMoveRequest[] = [];
+    moveRequest = (body) => { asked.push(body); return Response.json({ state: "aborted", account: body.into, reason: "cancelled" }); };
+    await signedInBesideAccount(false);
+    // the tab has read how a move stands, which is when it would ask for one
+    await turnsUntil(() => journalReads() > 0);
+    expect(journalReads()).toBeGreaterThan(0);
+    await act(async () => { for (let turn = 0; turn < 500; turn++) await Promise.resolve(); });
+    expect(asked).toEqual([]);
+    expect(notice()).toEqual(["This PC is in another account."]);
+    expect([...alerts()].map(text)).toEqual([]);
+    expect(buttons()).toEqual(expect.arrayContaining(["Move this PC to this account", "Sign in with the PC's account"]));
   });
 
   it("keeps no sign-in that comes back after Cancel", async () => {

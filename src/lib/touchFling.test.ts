@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
-  createTouchFling, createVelocityTracker, FLING_DECELERATION, FLING_HORIZON_MS, FLING_MAX_VELOCITY, FLING_MIN_VELOCITY,
+  TOUCH_GLIDE_STEP_INTERVAL_MS, createTouchFling, createVelocityTracker, FLING_DECELERATION, FLING_HORIZON_MS, FLING_MAX_VELOCITY, FLING_MIN_VELOCITY,
   FLING_SLOP_PX, FLING_STOP_VELOCITY, FLING_STOPPED_MS, flingStep,
 } from "./touchFling.ts";
 import type { FrameClock } from "./touchWheelPacer.ts";
@@ -56,6 +56,45 @@ describe("the finger's speed at the lift", () => {
     const { tracker, last } = swipe(3, 200);
     expect(tracker.release(last + FLING_STOPPED_MS + 1)).toBe(0);
     expect(tracker.release(last + FLING_STOPPED_MS)).not.toBe(0);
+  });
+
+  test("follows a finger that turned back before the lift, not the way it went before the turn", () => {
+    const tracker = createVelocityTracker();
+    let t = 0;
+    let position = 0;
+    tracker.add(t, position);
+    for (let n = 0; n < 6; n++) tracker.add(t += 10, position += 20);
+    for (let n = 0; n < 3; n++) tracker.add(t += 8, position -= 10);
+    expect(tracker.release(t)).toBeCloseTo(-30 / 24, 5);
+  });
+
+  test("keeps the stroke's way through a slip back smaller than the touch slop as the finger lifts", () => {
+    const tracker = createVelocityTracker();
+    let t = 0;
+    let position = 0;
+    tracker.add(t, position);
+    for (let n = 0; n < 10; n++) tracker.add(t += 10, position += 20);
+    tracker.add(t += 8, position -= 3);
+    expect(tracker.release(t)).toBeGreaterThan(1);
+  });
+
+  test("follows a turn back whose move shares the turn's timestamp", () => {
+    const tracker = createVelocityTracker();
+    tracker.add(0, 0);
+    tracker.add(10, 20);
+    tracker.add(10, 10);
+    expect(tracker.release(10)).toBeLessThan(0);
+  });
+
+  test("follows a finger that turned back through a move that went nowhere", () => {
+    const tracker = createVelocityTracker();
+    let t = 0;
+    let position = 0;
+    tracker.add(t, position);
+    for (let n = 0; n < 6; n++) tracker.add(t += 10, position += 20);
+    tracker.add(t += 8, position);
+    for (let n = 0; n < 3; n++) tracker.add(t += 8, position -= 10);
+    expect(tracker.release(t)).toBeCloseTo(-30 / 24, 5);
   });
 
   test("is none for a slow drag, which ends where the finger does", () => {
@@ -127,6 +166,33 @@ describe("the glide", () => {
     const whole = travel.reduce((sum, pixels) => sum + pixels, 0);
     expect(whole).toBeCloseTo(-3 / -Math.log(FLING_DECELERATION), -2);
     expect(Math.abs(travel.at(-1)! / FRAME_MS)).toBeLessThan(FLING_STOP_VELOCITY * 1.1);
+  });
+
+  test("the Codex cutoff skips the drawn-out one-row tail without changing the start of a glide", () => {
+    const row = 18;
+    const run = (cutoff?: number) => {
+      const frames = controlledFrames();
+      const fling = createTouchFling(frames.clock, frames.now);
+      const travel: number[] = [];
+      const reports: number[] = [];
+      let left = 0;
+      fling.start(1, (pixels) => {
+        travel.push(pixels);
+        left += pixels;
+        if (left >= row) { left -= row; reports.push(frames.now()); }
+        return true;
+      }, () => {}, cutoff);
+      while (frames.waiting && frames.now() < 5000) frames.frame();
+      return { travel, reports, duration: frames.now() };
+    };
+    const normal = run();
+    const codex = run(row / TOUCH_GLIDE_STEP_INTERVAL_MS);
+    const longestGap = (reports: number[]) => Math.max(...reports.slice(1).map((at, i) => at - reports[i]!));
+    expect(normal.duration).toBeGreaterThan(1500);
+    expect(longestGap(normal.reports)).toBeGreaterThan(300);
+    expect(codex.duration).toBeLessThan(850);
+    expect(longestGap(codex.reports)).toBeLessThan(TOUCH_GLIDE_STEP_INTERVAL_MS + FRAME_MS + 1);
+    expect(codex.travel.slice(0, 20)).toEqual(normal.travel.slice(0, 20));
   });
 
   test("stops at once on a cancel, and never says it ended", () => {

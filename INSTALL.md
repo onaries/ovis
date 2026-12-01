@@ -88,18 +88,20 @@ Then read the file every few seconds (`tail -n 30 ~/ovis-install.log`). As soon 
 `1. On any device, open: <address>` and `2. Enter this code: <code>` (or `Opening your browser at:`
 on a PC with a desktop), give the user that address and code at once: they sign in there with GitHub
 or Google, then press **Add** for this PC in Ovis on a device of that account. Keep reading until the
-file ends with `install-exit=<n>`, for at most 15 minutes: `install-exit=0` means the PC was added
-(`Added. Open (this PC) from My PCs.`), anything else means it was not, and the lines above it say why.
+file ends with `install-exit=<n>`, for up to 25 minutes (10 for the sign-in, 10 more for **Add**):
+`install-exit=0` means the PC was added (`Added. Open (this PC) from My PCs.`, or `Added: …` while its
+relay comes online), anything else means it was not, and the lines above it say why.
 After `install-exit=0` the user sees the PC in **My PCs** on their devices, and the installer's last
 lines say what runs (`Ovis runs now at …`). To confirm it yourself, run `ovis status --json` on the PC:
 `account` is the account's id (compare it with the one the user gave you), and `relay.connected` turns
 `true` once its relay is online, within seconds (the PC is in the account either way).
 
-**Set up a PC from an agent.** The way with nothing for the user to relay is an invite: the user makes
-one on a device signed in to their account (one line, `ovis-join:1:…`, which works once, for 15
-minutes) and gives it to you with the account's id. The line is a key: put it in a file only the user
-can read, with your file tool, never in a command line (that shows in the process list) or a log. Then
-run the one line for the PC's system, in the background with its output in a file, as above:
+**With an invite line the user already has.** The Ovis apps no longer make invites, so the way above is
+the one to use; do not ask the user for an invite. If they give you one of their own (one line,
+`ovis-join:1:…`, which works once, for 15 minutes) with the account's id, the PC can join with it and no
+sign-in. The line is a key: put it in a file only the user can read, with your file tool, never in a
+command line (that shows in the process list) or a log. Then run the one line for the PC's system, in the
+background with its output in a file, as above:
 
 ```bash
 curl -fsSL https://ovis.sh/install.sh | sh -s -- --join-file ~/ovis-invite.txt --account <id>
@@ -113,10 +115,11 @@ The PC joins with no sign-in. An invite made to add the PC at once ends within s
 up to 10 minutes for **Add**: when the file says `press Add for <name>`, tell the user to press it on a
 device of that account. The file ends with `install-exit=0` once the PC is in the account (`this PC
 is in the Ovis account the invite is for`), and `ovis status --json` confirms it as above; anything
-else means it did not join, and the last `Ovis:` line says why (a used or expired invite needs a new
-one). `OVIS_JOIN=<line>` gives the line where arguments cannot be given; `--join <line>` works too but
-puts it in the process list. Without `--account` the installer asks at a terminal whether the
-invite's account is the user's; where nobody can answer (no terminal, as from your tool) it refuses
+else means it did not join, and the last `Ovis:` line says why (with a used or expired invite, add the
+PC with `--add --account <id>` instead). `OVIS_JOIN=<line>` gives the line where arguments cannot be
+given; `--join <line>` works too but puts it in the process list. Without `--account` the installer asks
+at a terminal whether the invite's account is the user's; where nobody can answer (no terminal, as from
+your tool) it refuses
 before installing anything and names the flag to add. Never guess the id.
 
 Running it again keeps what is there (`nothing to do` for a version already installed); two runs at once
@@ -142,8 +145,23 @@ Where the herdr plugin already runs Ovis, it does not add a second one: it says 
 On Windows x64, use `irm https://ovis.sh/install.ps1 | iex` in PowerShell.
 It requires Git for Windows and installs missing herdr and Bun for the user, without Node or WSL.
 It starts the plugin when herdr runs. Phone access stays optional: use the **Phone setup** action.
-On Windows it starts on herdr even where herdr-core is installed; **Settings → About → Terminals**
-then switches to the Herdr app's terminals (herdr-core).
+Where herdr is installed, it installs the herdr plugin by default, even where herdr-core is installed;
+**Settings → About → Terminals** then switches to the Herdr app's terminals (herdr-core), and the next
+run moves that plugin to herdr-core as below.
+
+On a Windows PC that has herdr-core and no herdr, or with `OVIS_RUNTIME=herdr-core`, it installs neither
+herdr nor the plugin: the release's server goes to `%LOCALAPPDATA%\ovis\bin` as for the plugin, it
+writes `OVIS_RUNTIME=herdr-core` and the hc it found (`OVIS_HC_BIN`) to `~\.config\ovis\env`, and
+starts Ovis now and at every sign-in with no herdr: the value `Ovis on herdr-core` under
+`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (Task Manager's Startup apps) runs
+`%LOCALAPPDATA%\ovis\start-ovis.ps1`, which starts it only when it is not running. It is started now as
+herdr is below (a one-shot task in the signed-in desktop, `-Headless` with nobody signed in), and
+`-NoService` sets up no sign-in start. It installs releases only: a branch or `OVIS_FROM_SOURCE=1`
+needs `OVIS_RUNTIME=herdr`. An Ovis herdr plugin that already runs on herdr-core (switched in
+Settings, or `OVIS_RUNTIME=herdr-core` in its settings) is moved by the next run: its server stopped,
+its `env`/`.env` copied to `~\.config\ovis` (refused, changing nothing, where different settings are
+there already), the plugin uninstalled and herdr's sign-in start for it removed. Updates work as for
+the plugin's release: run the installer again.
 `OVIS_REF` selects a branch or tag for testing; otherwise it installs the latest release.
 
 Where herdr is not running, the Windows installer starts herdr's server with no window, and the app
@@ -185,21 +203,23 @@ command line would lose them.)
 
 Then read `~\ovis-install.log` every few seconds, give the user the address and code as soon as it
 shows `1. On any device, open: <address>` and `2. Enter this code: <code>`, and keep reading until it
-ends with `install-exit=<n>`, for at most 15 minutes: `install-exit=0` means the PC was added, and
+ends with `install-exit=<n>`, for up to 25 minutes (10 for the sign-in, 10 more for **Add**):
+`install-exit=0` means the PC was added, and
 `ovis status --json` on it then names the account (`account`) and says when its relay is online
 (`relay.connected`). `-Add` alone runs `ovis add` at a terminal, where the user answers it.
 
-With an invite the user made on a device of their account (one line, `ovis-join:1:…`, single use, 15
-minutes), the PC joins with no sign-in: put the line in a file only the user can read, with your file
-tool (never in a command line or a log), and pass `-JoinFile <file> -Account <id>`:
+With an invite line the user already has (one line, `ovis-join:1:…`, single use, 15 minutes; the Ovis
+apps no longer make invites, so do not ask for one), the PC joins with no sign-in: put the line in a file
+only the user can read, with your file tool (never in a command line or a log), and pass `-JoinFile <file> -Account <id>`:
 `& ([scriptblock]::Create((irm https://ovis.sh/install.ps1))) -JoinFile $HOME\ovis-invite.txt -Account <id>`.
 The background recipe above runs `irm … | iex`, which takes no arguments: there, set
 `$env:OVIS_JOIN = Get-Content -Raw "$HOME\ovis-invite.txt"` beside `$env:OVIS_ADD_ACCOUNT`, and
 afterwards `Remove-Item Env:\OVIS_JOIN` in your own session (the installer takes it out of its own). It runs `ovis join` once Ovis runs, with the line in its
-environment only, and fails unless the PC joined, its last `Ovis:` line saying why (a used or expired
-invite needs a new one). An invite that needs **Add** waits up to 10 minutes: when the log says
-`press Add for <name>`, tell the user to press it. `-Join <line>` works too, but a command line that
-holds the line shows in the process list. Without `-Account` the join runs only at a terminal, where it
+environment only, and fails unless the PC joined, its last `Ovis:` line saying why (with a used or
+expired invite, add the PC with `-Add -Account <id>` instead). An invite that needs **Add** waits up to
+10 minutes: when the log says `press Add for <name>`, tell the user to press it. `-Join <line>` works
+too, but a command line that holds the line shows in the process list. Without `-Account` the join runs
+only at a terminal, where it
 asks the user whether the invite's account is theirs; where nobody can answer (no terminal, as from your
 tool) the installer refuses before installing anything and names `-Account <id>`. `-Help` lists the
 options.
@@ -451,6 +471,20 @@ removes its own); herdr keeps running:
 $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if ("$((Get-ItemProperty $run -Name Ovis -ErrorAction SilentlyContinue).Ovis)" -like '*\ovis\start-herdr.ps1"') { Remove-ItemProperty $run -Name Ovis }
 Remove-Item "$env:LOCALAPPDATA\ovis\start-herdr.ps1" -ErrorAction SilentlyContinue
+```
+
+On herdr-core (no herdr), stop Ovis with its own settings and state, and remove its sign-in start (only
+the installer's) and its files; `~\.config\ovis` stays (on an install from before the rename, where only
+`~\.config\herdr-web-ui` exists, use the `herdr-web-ui` folders below). Where `herdr plugin list` still shows
+`devswha.ovis`, the plugin shares `%LOCALAPPDATA%\ovis`: remove only `start-ovis.ps1` and `runtime`
+there, not the folder.
+
+```powershell
+$env:HERDR_PLUGIN_CONFIG_DIR = "$HOME\.config\ovis"; $env:HERDR_PLUGIN_STATE_DIR = "$HOME\.local\state\ovis"
+& "$env:LOCALAPPDATA\ovis\bin\ovis-server.exe" plugin stop
+$run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
+if ("$((Get-ItemProperty $run -Name 'Ovis on herdr-core' -ErrorAction SilentlyContinue).'Ovis on herdr-core')" -like '*\ovis\start-ovis.ps1"') { Remove-ItemProperty $run -Name 'Ovis on herdr-core' }
+Remove-Item -Recurse "$env:LOCALAPPDATA\ovis"
 ```
 
 Uninstall removes herdr's managed checkout. It does not touch `~/.config/ovis` (push

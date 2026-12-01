@@ -251,7 +251,7 @@ describe("history scrolls by every wheel line while the view's own writes are sl
     jest.restoreAllMocks();
   });
 
-  async function mount(herdr: ReturnType<typeof fakeHerdr>) {
+  async function mount(herdr: ReturnType<typeof fakeHerdr>, onApplicationWheel?: (lines: number) => boolean) {
     spyOn(machineContext, "useMachineApi").mockReturnValue(herdr.api as unknown as ReturnType<typeof machineContext.useMachineApi>);
     const written: (() => void)[] = [], resized: (() => void)[] = [], wheeled: (() => void)[] = [];
     const listener = () => ({ dispose() {} });
@@ -284,6 +284,7 @@ describe("history scrolls by every wheel line while the view's own writes are sl
     await page.render(createElement(TerminalViewportTools, {
       viewportIntent: new ViewportIntentGate(), terminal, paneId: "w1:p1", lineScroll, pageScroll,
       onApplicationPage: (direction: -1 | 1) => { programPages.push(direction); programKeys.push(`${direction}@${Date.now() - start}`); },
+      ...(onApplicationWheel ? { onApplicationWheel } : {}),
       enabled: true, interactive: true, search: null, onError: (message: string) => { errors.push(message); },
     }));
     start = Date.now();
@@ -615,6 +616,121 @@ describe("history scrolls by every wheel line while the view's own writes are sl
     expect(view.programKeys).toEqual(["-1@2050"]);
   });
 
+  it("hands wheel lines to the program when herdr keeps no history and the program takes them", async () => {
+    const herdr = fakeHerdr(300);
+    herdr.enterAlternateScreen();
+    const asked: number[] = [];
+    const view = await mount(herdr, (lines) => { asked.push(lines); return true; });
+    await view.answerReads();
+    await view.at(10); await view.wheel(3);
+    await view.at(20); await view.wheel(-3);
+    await view.answerAll(3000);
+    expect(asked).toEqual([3, -3]);
+    expect(herdr.targets).toEqual([]);
+    expect(view.errors).toEqual([]);
+  });
+
+  it("does not hand the program a wheel whose held lines cancelled out before the read", async () => {
+    const herdr = fakeHerdr(300);
+    herdr.enterAlternateScreen();
+    const asked: number[] = [];
+    const view = await mount(herdr, (lines) => { asked.push(lines); return true; });
+    // Given: no metrics yet, so wheel lines wait for the first read
+    // When: an up and a down cancel while they wait
+    await view.at(10); await view.wheel(3);
+    await view.at(20); await view.wheel(-3);
+    await view.answerAll(3000);
+    // Then: nothing reaches the program
+    expect(asked).toEqual([]);
+  });
+
+  it("reads before handing the program a wheel on stale zero-history metrics, and scrolls the history it left", async () => {
+    const herdr = fakeHerdr(300);
+    herdr.enterAlternateScreen();
+    const asked: number[] = [];
+    const view = await mount(herdr, (lines) => { asked.push(lines); return true; });
+    await view.answerReads();
+    // Given: zero-history metrics, then the program leaves its alternate screen and its output overtakes them
+    await view.at(10); herdr.set({ alternateScreen: false }); await view.output();
+    // When: a wheel line past the busy cadence, before any read
+    await view.at(10 + SCROLL_POLL_BUSY_MS + 40); await view.wheel(3);
+    await view.answerAll(3000);
+    // Then: the read says there is history again, and herdr scrolls it
+    expect(asked).toEqual([]);
+    expect(herdr.offset).toBe(3);
+    expect(view.errors).toEqual([]);
+  });
+
+  it("hands the program a wheel held on stale metrics while it repaints, after the read", async () => {
+    const herdr = fakeHerdr(300);
+    herdr.enterAlternateScreen();
+    const asked: number[] = [];
+    const view = await mount(herdr, (lines) => { asked.push(lines); return true; });
+    await view.answerReads();
+    // Given: the program repaints its full-screen view, so its output overtakes the metrics
+    await view.at(10); await view.output();
+    // When: a wheel line past the busy cadence, then the program repaints again before the read answers
+    await view.at(10 + SCROLL_POLL_BUSY_MS + 40); await view.wheel(3); await view.output();
+    await view.answerAll(3000);
+    // Then: the line still reaches the program, once
+    expect(asked).toEqual([3]);
+    expect(herdr.targets).toEqual([]);
+  });
+
+  it("reads before handing the program a wheel when the program left its screen right after the read", async () => {
+    const herdr = fakeHerdr(300);
+    herdr.enterAlternateScreen();
+    const asked: number[] = [];
+    const view = await mount(herdr, (lines) => { asked.push(lines); return true; });
+    await view.at(100); await view.answerReads();
+    // Given: zero-history metrics, then the program leaves its alternate screen within the busy cadence
+    herdr.set({ alternateScreen: false }); await view.output();
+    // When: a wheel line before any read
+    await view.at(200); await view.wheel(3);
+    await view.answerAll(3000);
+    // Then: the read says there is history again, and herdr scrolls it
+    expect(asked).toEqual([]);
+    expect(herdr.offset).toBe(3);
+  });
+
+  it("keeps handing the program wheel lines while it repaints after each, without a read", async () => {
+    const herdr = fakeHerdr(300);
+    herdr.enterAlternateScreen();
+    const asked: number[] = [];
+    const view = await mount(herdr, (lines) => { asked.push(lines); return true; });
+    await view.answerReads();
+    // Given: the program repaints right after each wheel line it takes
+    // When: the wheel keeps going past the busy cadence, with no read answered
+    for (const ms of [100, 200, 300, 400]) { await view.at(ms); await view.wheel(3); await view.at(ms + 10); await view.output(); }
+    // Then: every line reaches the program as it comes
+    expect(asked).toEqual([3, 3, 3, 3]);
+    expect(herdr.targets).toEqual([]);
+  });
+
+  it("scrolls herdr's history without asking the program while there is history", async () => {
+    const herdr = fakeHerdr(300);
+    const asked: number[] = [];
+    const view = await mount(herdr, (lines) => { asked.push(lines); return true; });
+    await view.answerReads();
+    await view.at(10); await view.wheel(3);
+    await view.answerAll(3000);
+    expect(asked).toEqual([]);
+    expect(herdr.offset).toBe(3);
+  });
+
+  it("keeps a wheel line on herdr's path when the program does not take it", async () => {
+    const herdr = fakeHerdr(300);
+    herdr.enterAlternateScreen();
+    const asked: number[] = [];
+    const view = await mount(herdr, (lines) => { asked.push(lines); return false; });
+    await view.answerReads();
+    await view.at(10); await view.wheel(3);
+    await view.answerAll(3000);
+    expect(asked).toEqual([3]);
+    expect(herdr.targets).toEqual([0]);
+    expect(view.errors).toEqual([]);
+  });
+
   /** one order of the merge review: herdr's state at mount, then timed steps, each at its ms after mounting */
   async function runOrder(order: Order): Promise<OrderResult> {
     const herdr = fakeHerdr(order.start.max);
@@ -661,4 +777,82 @@ describe("history scrolls by every wheel line while the view's own writes are sl
       expect(result).toEqual(fix);
     });
   }
+});
+
+// The poll's pace under steady output, counted on the real component: herdr-core answers every read with no scroll
+// position, and a view with none to follow reads no more often than one following the bottom (#5047).
+describe("the scroll poll's pace while output flows", () => {
+  const globals = ["ResizeObserver", "Event", "CustomEvent"] as const;
+  let saved: (PropertyDescriptor | undefined)[] = [];
+  let spies: { mockRestore(): void }[] = [];
+  let page: Page;
+  let reads = 0;
+  let output: () => void = () => {};
+  let answer: () => Promise<PaneScrollInfo | null> = async () => null;
+
+  async function readsOver10s(answered: () => Promise<PaneScrollInfo | null>): Promise<number> {
+    answer = answered;
+    const disposable = { dispose() {} };
+    const terminalElement = page.window.document.createElement("div");
+    Object.defineProperty(terminalElement, "getClientRects", { configurable: true, value: () => [new page.window.DOMRect(0, 0, 800, 600)] });
+    const terminal = {
+      cols: 80, rows: ROWS, element: terminalElement,
+      buffer: { active: { viewportY: 0, baseY: 0, getLine: () => undefined } },
+      onWriteParsed: (listener: () => void) => { output = listener; return disposable; },
+      onScroll: () => disposable, onRender: () => disposable, onResize: () => disposable,
+    } as unknown as GhosttyTerminal;
+    await page.render(createElement(TerminalViewportTools, {
+      viewportIntent: new ViewportIntentGate(), terminal, paneId: "w1:p1",
+      enabled: true, interactive: true, search: null, onError: () => {},
+    }));
+    const tick = () => act(async () => { output(); jest.advanceTimersByTime(100); for (let turn = 0; turn < 10; turn++) await Promise.resolve(); });
+    // past the settle time of steady output, then output every 100 ms for 10 s
+    for (let step = 0; step < 30; step++) await tick();
+    const before = reads;
+    for (let step = 0; step < 100; step++) await tick();
+    return reads - before;
+  }
+
+  beforeEach(() => {
+    page = openPage();
+    Object.defineProperty(page.window.document, "visibilityState", { configurable: true, value: "visible" });
+    jest.useFakeTimers();
+    reads = 0;
+    saved = globals.map((name) => Object.getOwnPropertyDescriptor(globalThis, name));
+    Object.defineProperty(globalThis, "Event", { configurable: true, writable: true, value: page.window.Event });
+    Object.defineProperty(globalThis, "CustomEvent", { configurable: true, writable: true, value: page.window.CustomEvent });
+    Object.defineProperty(globalThis, "ResizeObserver", { configurable: true, writable: true, value: class { observe() {} disconnect() {} } });
+    spies = [
+      spyOn(machineContext, "useMachineApi").mockReturnValue({
+        fetchPaneScroll: () => { reads++; return answer(); },
+        scrollPane: async () => null,
+      } as unknown as ReturnType<typeof machineContext.useMachineApi>),
+      spyOn(settingsModule, "useSettings").mockReturnValue({
+        settings: settingsModule.DEFAULT_SETTINGS, resolvedLanguage: "en",
+      } as ReturnType<typeof settingsModule.useSettings>),
+    ];
+  });
+
+  afterEach(async () => {
+    jest.useRealTimers();
+    await page.close();
+    for (const spy of spies) spy.mockRestore();
+    globals.forEach((name, index) => {
+      const descriptor = saved[index];
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else Reflect.deleteProperty(globalThis, name);
+    });
+  });
+
+  it("reads a pane the server keeps no scroll position for no more often than one following the bottom", async () => {
+    const bottom = await readsOver10s(async () => metrics(100));
+    const none = await readsOver10s(async () => null);
+    expect(bottom).toBeLessThan(10_000 / SCROLL_POLL_BUSY_MS / 2);
+    expect(none).toBeLessThanOrEqual(bottom);
+  });
+
+  it("keeps the busy cadence while reads fail", async () => {
+    const failing = await readsOver10s(async () => { throw new Error("offline"); });
+    expect(failing).toBeGreaterThanOrEqual(10_000 / SCROLL_POLL_BUSY_MS / 2);
+  });
 });

@@ -237,6 +237,7 @@ describe("herdr socket", () => {
     "server/herdr-marker.ts": "a liveness probe: connects and ends at once, sends no request",
     "server/account/recovery.ts": "ovis recover's own private recovery socket in this PC's state folder, not herdr's",
     "server/herdr-core/socket-transport.ts": "herdr-core's socket, not herdr's: a line that never starts a core, for a client that must not",
+    "server/prime.ts": "Prime Agent's daemon socket, not herdr's: one read-only `list` per connection, named by the kernel as the pane's TUI's peer",
   };
   const NET_CONNECT_ALLOWED: Record<string, string> = {
     "server/line-call.ts": "one request to a private tool broker's socket, never herdr's",
@@ -247,6 +248,7 @@ describe("herdr socket", () => {
     "server/runtime-move-lock.ts": "the herdr-core move's own lock socket, not herdr's: asks which Ovis server holds it",
     "server/omo-control.ts": "OmO's own terminal-control socket, the one the pane's OmO process listens on, not herdr's: one request per connection",
     "server/acp/client.ts": "an ACP keeper's own socket in this server's state folder (crates/acp-keeper), not herdr's: one connection the keeper streams its log on",
+    "server/agent-tools/mcp.ts": "the agent tool hub's own private socket, not herdr's: the one connection its events stream keeps open (FAP)",
   };
 
   it("opens herdr's socket only in server/herdr/client.ts", () => {
@@ -379,7 +381,7 @@ describe("server entries", () => {
   // path works only from a checkout.
   const START_BY_PATH = /\bprocess\.execPath\s*,\s*\[?\s*(?:join\s*\(|resolve\s*\(|["'`][^"'`\n]*\.(?:ts|tsx|js|mjs)["'`])/;
   const ALLOWED: Record<string, string> = {
-    "server/supervisor.ts": "installs the Rust PTY host with the script of a release checked out from source, which only the source updater makes",
+    "server/rust-host-install.ts": "installs the Rust PTY host with the script of a release checked out from source, which only the source updater makes",
     "server/updater.ts": "builds a release checked out from source with that release's own scripts",
   };
 

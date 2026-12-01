@@ -12,7 +12,7 @@ import {
   type ReactNode,
 } from "react";
 import { flushSync } from "react-dom";
-import { ArrowUp, ClipboardList, ClipboardPaste, FileText, Folder, FolderGit2, GitBranch, LoaderCircle, Package, Plus, Puzzle, Square, TriangleAlert, UserRound, X, type LucideIcon } from "lucide-react";
+import { ArrowUp, ClipboardList, ClipboardPaste, FileText, FolderGit2, LoaderCircle, Package, Plus, Puzzle, Square, TriangleAlert, UserRound, X, type LucideIcon } from "lucide-react";
 
 import "./Composer.css";
 
@@ -23,6 +23,7 @@ import { useMachineApi, useMachineId } from "../lib/machineContext.tsx";
 import { composerDraftKey, composerDrafts, underSendLock } from "../lib/composerDraft.ts";
 import { tally, usageCounters, useShownCount } from "../lib/usageCounters.ts";
 import { onQuoted } from "../lib/chatQuote.ts";
+import { onComposerFiles } from "../lib/browserPick.ts";
 import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { commentsWait, holdsQuoteLine, messageWithComments, replyComments, replyCommentsKey, type ReplyComment } from "../lib/replyComments.ts";
 import { ReplyCommentsChip, useReplyComments } from "./ReplyComments.tsx";
@@ -40,13 +41,11 @@ import {
   composerStatusCompact,
   composerStatusHint,
   composerStatusWord,
-  contextLeftPercent,
   type DraftRefusal,
   draftSendNote,
   editBetween,
   followMention,
   followPlace,
-  formatTokens,
   imageMention,
   insertMentionAt,
   mentionWhole,
@@ -64,12 +63,12 @@ import {
   terminalCommand,
   typedTerminalCommand,
 } from "../lib/compose.ts";
-import { composerStrip } from "../lib/composerStrip.ts";
 import { composerLabelDraw } from "../lib/composerLabelFit.ts";
 import { composerFull, formatChars, pasteOverflow } from "../lib/composerLength.ts";
 import { normalizeComposerImageFile } from "../lib/composerImageMime.ts";
 import { paneStatus } from "../lib/status.ts";
-import { modelLabel } from "../lib/modelName.ts";
+import { ContextRing } from "./ComposerContextRing.tsx";
+import { ModelSwitch, reportedModelName, usePaneModel } from "./ComposerModel.tsx";
 import { useFacesArrived } from "../lib/fontFaces.ts";
 import { activeTrigger, applyCompletion, type ActiveTrigger } from "../lib/mentions.ts";
 import { resolveComposerMenuActiveItemId } from "../lib/composerMenuHighlight.ts";
@@ -111,9 +110,6 @@ export interface ComposerProps {
   role?: ClientRole;
   inert?: boolean;
   onOpenHistory?: () => void;
-  cwd?: string | null;
-  branch?: string | null;
-  worktreeRepo?: string | null;
   onSend: (text: string, clearDraft?: string, sendAnyway?: boolean, agentOnly?: boolean, now?: boolean, hold?: boolean) => boolean | string | DraftRefusal | Promise<boolean | string | DraftRefusal>;
   onClaim?: (delta: 1 | -1) => void;
   onAbort: () => void;
@@ -172,25 +168,6 @@ function readSlashUsage(): Record<string, number> {
   }
 }
 
-/** `focusable`: on desktop a keyboard reaches the ring and its focus shows the number; a phone keeps it inert */
-function ContextRing({ context, focusable }: { context: NonNullable<ConversationMetadata["context"]>; focusable: boolean }) {
-  const t = useT();
-  const left = contextLeftPercent(context);
-  if (left === null || context.window === null) return null;
-  const label = t("Context {percent}% left", { percent: left });
-  const detail = t("{used} of {window} tokens", { used: formatTokens(context.used), window: formatTokens(context.window) });
-  const radius = 6;
-  const circumference = 2 * Math.PI * radius;
-  return <span className={`composer-context${left <= 20 ? " is-low" : ""}`} tabIndex={focusable ? 0 : undefined} data-tooltip={`${label} · ${detail}`} title={`${label} · ${detail}`}>
-    <svg viewBox="0 0 16 16" aria-hidden="true">
-      <circle className="composer-context-track" cx="8" cy="8" r={radius} />
-      <circle className="composer-context-used" cx="8" cy="8" r={radius}
-        strokeDasharray={`${circumference * (100 - left) / 100} ${circumference}`} transform="rotate(-90 8 8)" />
-    </svg>
-    <span className="visually-hidden">{label} · {detail}</span>
-  </span>;
-}
-
 export function Composer({
   connected,
   connectedBefore = false,
@@ -212,9 +189,6 @@ export function Composer({
   role = "interact",
   inert = false,
   onOpenHistory,
-  cwd = null,
-  branch = null,
-  worktreeRepo = null,
   onSend,
   onClaim,
   onAbort,
@@ -505,13 +479,28 @@ export function Composer({
     element.style.height = `${measurement.scrollHeight}px`;
   }, []);
 
-  // A suggestion or prompt hint changes only the placeholder of a populated draft.
-  // Native values avoid controlled textarea defaultValue writes invalidating the long transcript's styles.
+  // A keystroke burst coalesces into one measure per frame: the first character schedules the
+  // frame, the rest leave it pending, and the callback clears its own id so the next burst re-arms.
+  const sizeFrame = useRef(0);
   useLayoutEffect(() => {
     const element = textareaRef.current;
     if (element && element.value !== text) element.value = text;
+    if (sizeFrame.current !== 0) return;
+    sizeFrame.current = requestAnimationFrame(() => {
+      sizeFrame.current = 0;
+      sizeTextarea();
+    });
+  }, [sizeTextarea, text]);
+  useEffect(() => () => cancelAnimationFrame(sizeFrame.current), []);
+
+  // Rare events (the placeholder showing or hiding, a box width change, a face arriving) resize in
+  // the same layout pass: a synchronous measure costs nothing there and avoids a frame of
+  // visibly-wrong height. It also drops any pending coalesced frame, which would only re-measure.
+  useLayoutEffect(() => {
+    cancelAnimationFrame(sizeFrame.current);
+    sizeFrame.current = 0;
     sizeTextarea();
-  }, [sizeTextarea, text, text.length === 0 ? placeholder : null, boxWidth, facesLoaded]);
+  }, [sizeTextarea, text.length === 0 ? placeholder : null, boxWidth, facesLoaded]);
 
   useEffect(() => {
     const frame = requestAnimationFrame(sizeTextarea);
@@ -1007,6 +996,13 @@ export function Composer({
     [pumpUploads, syncPlaces, t],
   );
 
+  useEffect(() => {
+    if (viewOnly) return;
+    return onComposerFiles(paneStorageId(machineId, paneId), (files) => {
+      uploadImages(files, textRef.current.length);
+    });
+  }, [machineId, paneId, uploadImages, viewOnly]);
+
   const retryUpload = useCallback((attachment: Attachment) => {
     setNote(null);
     setAttachments((current) => current.map((item) => (item.id === attachment.id ? { ...item, state: "uploading" } : item)));
@@ -1383,8 +1379,12 @@ export function Composer({
   const dictating = dictation.voice.state === "starting" || dictation.voice.state === "recording";
   useEffect(() => { if (dictating) tally(() => usageCounters.paneUse("composer_voice", machineId)); }, [dictating, machineId]);
   const hint = composerStatusHint({ uploading, connected, text, noRoom: roomless !== undefined });
-  const model = metadata?.model ? modelLabel(metadata.model) : null;
-  const modelShown = Boolean(metadata?.model || metadata?.reasoning_effort);
+  const paneModel = usePaneModel(paneId, agent, metadata, !viewOnly && agent !== null, agentStatus);
+  const { model: shownModel, effort: shownEffort } = paneModel.shown;
+  const listedModel = paneModel.state?.models.find((choice) => choice.id === shownModel);
+  const model = !shownModel ? null : listedModel ? { text: listedModel.label, named: listedModel.label !== shownModel } : reportedModelName(shownModel, paneModel.state?.models ?? []);
+  // a pane whose agent names nothing yet still shows the pill where there is something to say of its model (a read that failed, or why it is picked in its terminal)
+  const modelShown = Boolean(shownModel || shownEffort || paneModel.trouble);
   const usageDetail = usageWindows.map((window) => {
     const reset = formatResetIn(window.resets_at, Date.now());
     return `${windowLabel(window)} ${meterText(window, settings.usageCount)}${reset ? ` · ${t("Resets in {time}", { time: reset })}` : ""}`;
@@ -1405,30 +1405,7 @@ export function Composer({
   const noteLine = note === null ? null : typeof note === "string" ? note : "failure" in note
     ? [failedReason === null ? t("{name} could not be attached", { name: note.attachment.file.name }) : t("{name} could not be attached: {reason}", { name: note.attachment.file.name, reason: failedReason }), note.attachment.leftOut].filter((part) => part !== null).join(" ")
     : note.note;
-  const strip = mobile ? null : composerStrip({ cwd, branch, repo: worktreeRepo });
-  const worktree = worktreeRepo !== null;
-  const stripRef = useRef<HTMLDivElement | null>(null);
-  useLayoutEffect(() => {
-    const stripElement = stripRef.current;
-    if (!stripElement) return;
-    const fit = (): void => {
-      const folder = stripElement.querySelector<HTMLElement>(".composer-strip-folder");
-      if (!folder) return;
-      const branch = stripElement.querySelector<HTMLElement>(".composer-strip-branch");
-      stripElement.dataset.fullPath = "";
-      stripElement.dataset.measuring = "";
-      const styles = getComputedStyle(stripElement);
-      const available = stripElement.clientWidth - parseFloat(styles.paddingLeft) - parseFloat(styles.paddingRight);
-      const needed = folder.getBoundingClientRect().width + (branch ? branch.getBoundingClientRect().width + parseFloat(styles.columnGap) : 0);
-      stripElement.toggleAttribute("data-full-path", strip?.path != null && needed <= available);
-      delete stripElement.dataset.measuring;
-    };
-    fit();
-    const observer = new ResizeObserver(fit);
-    observer.observe(stripElement);
-    return () => observer.disconnect();
-  }, [strip?.branch, strip?.folder, strip?.path, worktree, facesLoaded, t]);
-  useLayoutEffect(fitStatus, [fitStatus, agent, metadata?.model, metadata?.reasoning_effort, metadata?.permission_mode,
+  useLayoutEffect(fitStatus, [fitStatus, agent, shownModel, shownEffort, paneModel.state !== null, metadata?.permission_mode,
     metadata?.context?.window, mobile, usageCaption, usage?.problem, hintText, dictation.shown, backgroundTasks,
     plan?.done, plan?.total, plan?.current, statusCompact, facesLoaded, t]);
   const menuId = `composer-menu-${paneId}`;
@@ -1443,6 +1420,23 @@ export function Composer({
   useEffect(() => {
     if (menuOpen) document.getElementById(`${menuId}-${selectedIndex}`)?.scrollIntoView({ block: "nearest" });
   }, [menuOpen, menuId, selectedIndex, choices]);
+
+  const modelInner = (
+    <>
+      {/* a name where one is known for certain, or the agent lists the model by one (reportedModelName); any other id is drawn as received, in the identifier face */}
+      <span className={`composer-model${model ? model.named ? "" : " is-id" : " is-none"}`} title={shownModel ?? t("Model not available")}>{model?.text ?? t("Model —")}</span>
+      {/* behind a name the id as received is still read; a touch cannot reach the title */}
+      {model?.named && <span className="composer-model-id visually-hidden">{shownModel}</span>}
+      {/* no level recorded: nothing is drawn for it, no dot and no dash; the sentence is still read */}
+      <span className={`composer-reasoning${shownEffort ? "" : " visually-hidden"}`} title={shownEffort ? t("Reasoning effort: {effort}", { effort: shownEffort }) : t("Reasoning effort not available")}>
+        <span className="composer-reasoning-full visually-hidden">{t("Reasoning {effort}", { effort: shownEffort ?? "—" })}</span>
+        {shownEffort && <>
+          <span className="composer-reasoning-dot" aria-hidden="true">·</span>
+          <span className="composer-reasoning-short" aria-hidden="true">{shownEffort}</span>
+        </>}
+      </span>
+    </>
+  );
 
   return (
     <div className={`composer${notices ? " has-notices" : ""}`} role="group" aria-label={t("Message composer")} data-dictating={dictation.voice.state !== "idle" ? "" : undefined} inert={inert || undefined}>
@@ -1761,7 +1755,7 @@ export function Composer({
             </button>
           )}
           {dictation.shown && <MicButton dictation={dictation} disabled={viewOnly} />}
-          <BackgroundTasks paneId={paneId} count={backgroundTasks} omo={kind === "omo"} subagents={kind === "claude" || kind === "opencode" || kind === "codex"} plan={plan} />
+          <BackgroundTasks paneId={paneId} count={backgroundTasks} omo={kind === "omo"} subagents={kind === "claude" || kind === "opencode" || kind === "pi" || kind === "agy" || kind === "codex"} plan={plan} />
           {agent === "claude" && <Artifacts paneId={paneId} status={agentStatus} />}
           {agent === "omp" && <OmpBtw paneId={paneId} />}
         </div>
@@ -1776,25 +1770,13 @@ export function Composer({
             <span className="composer-agent-label visually-hidden">{agentLabel}</span>
             <span className="composer-status-separator visually-hidden" aria-hidden="true">·</span>
             <strong className="visually-hidden">{t(composerStatusWord(shownStatus))}</strong>
-            {/* the mark, the model, the level and the context ring as one quiet pill. It only shows: no role,
-                no focus, nothing to press but the ring inside it. A pane that names no model draws no pill
+            {/* the mark, the model, the level and the context ring as one quiet pill. Nothing to press but the model where
+                its agent takes a change from here (ComposerModel.tsx), and on a touch screen the ring, which shows its
+                number (ComposerContextRing.tsx). A pane that names no model draws no pill
                 (.is-bare): the mark, a level if it has one, and the ring stand in the row as they are */}
-            <span className={`composer-pill${metadata?.model ? "" : " is-bare"}`}>
+            <span className={`composer-pill${shownModel ? "" : " is-bare"}`}>
               {agent && <AgentMark agent={agent} size={14} />}
-              {modelShown && <span className="composer-model-info" aria-label={t("Model and reasoning")}>
-                {/* a name only for an id modelLabel can name for certain; any other id is drawn as received, in the identifier face */}
-                <span className={`composer-model${model ? model.named ? "" : " is-id" : " is-none"}`} title={metadata?.model ?? t("Model not available")}>{model?.text ?? t("Model —")}</span>
-                {/* behind a name the id as received is still read; a touch cannot reach the title */}
-                {model?.named && <span className="composer-model-id visually-hidden">{metadata?.model}</span>}
-                {/* no level recorded: nothing is drawn for it, no dot and no dash; the sentence is still read */}
-                <span className={`composer-reasoning${metadata?.reasoning_effort ? "" : " visually-hidden"}`} title={metadata?.reasoning_effort ? t("Reasoning effort: {effort}", { effort: metadata.reasoning_effort }) : t("Reasoning effort not available")}>
-                  <span className="composer-reasoning-full visually-hidden">{t("Reasoning {effort}", { effort: metadata?.reasoning_effort ?? "—" })}</span>
-                  {metadata?.reasoning_effort && <>
-                    <span className="composer-reasoning-dot" aria-hidden="true">·</span>
-                    <span className="composer-reasoning-short" aria-hidden="true">{metadata.reasoning_effort}</span>
-                  </>}
-                </span>
-              </span>}
+              {modelShown && <ModelSwitch control={paneModel}>{modelInner}</ModelSwitch>}
               {/* plan mode (Claude Code's, or a Codex Ovis started) is the one mode the pill marks: in words on a desktop, as an
                   icon on a phone, where the row has no room for them; every other mode draws nothing */}
               {metadata?.permission_mode === "plan" && (mobile
@@ -1804,7 +1786,7 @@ export function Composer({
                 : <span className="composer-mode is-text">
                   <span className="composer-reasoning-dot" aria-hidden="true">·</span>{t("Plan mode")}
                 </span>)}
-              {metadata?.context && <ContextRing context={metadata.context} focusable={!mobile} />}
+              {metadata?.context && <ContextRing context={metadata.context} pressable={mobile} />}
               {usage !== undefined && isCurrent(usage) && usageLimit !== undefined && <span
                 className={`composer-usage${usageLimit.used_percent >= HIGH_PERCENT ? " is-high" : ""}${usage.recorded ? " is-recorded" : ""}`}
                 title={`${usageName(usage)}${usageRecorded ? `\n${usageRecorded.join("\n")}` : ""}\n${usageDetail}`}
@@ -1855,24 +1837,6 @@ export function Composer({
           )}
         </div>
       </div>
-      {/* the strip tucked under the card (t3code's composer context strip): the pane's working folder and its
-          branch, each drawn only when the caller passes it. It only names them; nothing in it is pressed */}
-      {strip !== null && (
-        <div ref={stripRef} className="composer-strip">
-          {strip.folder !== null && <span className="composer-strip-item composer-strip-folder" title={strip.path ?? undefined}>
-            {worktree ? <FolderGit2 aria-hidden="true" /> : <Folder aria-hidden="true" />}
-            <span className="visually-hidden">{t("Working folder")}: </span>
-            <span className="composer-strip-text composer-strip-folder-name">{strip.folder}</span>
-            {strip.path !== null && <span className="composer-strip-text composer-strip-path">{strip.path}</span>}
-            {worktree && <span className="composer-strip-kind">{t("Worktree")}</span>}
-          </span>}
-          {strip.branch !== null && <span className="composer-strip-item composer-strip-branch" title={strip.branch}>
-            <GitBranch aria-hidden="true" />
-            <span className="visually-hidden">{t("Branch")}: </span>
-            <span className="composer-strip-text">{strip.branch}</span>
-          </span>}
-        </div>
-      )}
       {/* above the whole composer: inside the surface it would cover the text being dictated */}
       {dictation.shown && <VoiceRecordingPill dictation={dictation} align="start" />}
     </div>

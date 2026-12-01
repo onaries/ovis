@@ -49,49 +49,7 @@
   justify-content: flex-end;
 }
 
-.my-device-check:empty {
-  display: none;
-}
 
-.my-device-self .settings-label {
-  overflow-wrap: anywhere;
-}
-
-/* this PC's name stands alone on its row (no ID line): it takes the row's height, so Check now beside it is never
-   the taller of the two (a finger-sized button on a phone included), and sits centred in it */
-.devices-row.my-device-self {
-  align-items: stretch;
-}
-
-.my-device-self .devices-name {
-  justify-content: center;
-}
-
-.my-device-self .my-device-check {
-  align-self: center;
-}
-
-.my-device-check .btn {
-  height: calc(var(--control-h) - var(--space-2));
-  padding: 0 var(--space-2);
-  font-size: var(--fs-xs);
-}
-
-@media (pointer: coarse), (any-pointer: coarse) {
-  .my-device-check .btn {
-    position: relative;
-    height: calc(var(--control-h) - var(--space-2));
-    min-width: var(--touch-target);
-  }
-
-  /* measured from inside the button's border (100% is its padding box), so the border's width is added back on
-     each side; from the button's own height, so a button already a finger tall (pointer: coarse) reaches no further */
-  .my-device-check .btn::before {
-    content: "";
-    position: absolute;
-    inset: min(calc(-1 * var(--hairline)), calc((100% + 2 * var(--hairline) - var(--touch-target)) / 2 - var(--hairline))) 0;
-  }
-}
 
 .devices-actions,
 .devices-rename {
@@ -156,13 +114,6 @@
   border-top: var(--hairline) solid var(--border);
 }
 
-.devices-open {
-  padding: var(--space-2) var(--space-3);
-  border: var(--hairline) solid var(--status-blocked);
-  border-radius: var(--radius-sm);
-  background: var(--danger-tint);
-  color: var(--danger-text);
-}
 
 .devices-link {
   display: flex;
@@ -205,6 +156,33 @@
   vertical-align: middle;
 }
 
+/* a held press opens the row's menu: no text selection or system callout under the finger */
+.devices-row.has-press-menu {
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+
+/* the row's menu button is for the keyboard and a screen reader: drawn only while the keyboard is on it */
+.devices-row-menu:not(:focus-visible) {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+button.devices-kind {
+  border: 0;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.devices-kind.is-outside {
+  background: var(--status-blocked-tint);
+  color: var(--status-blocked);
+}
+
 .devices-kind.is-self {
   background: var(--accent-tint);
   color: var(--accent);
@@ -221,10 +199,15 @@
   border-top: 0;
 }
 
+.my-device-self .settings-label {
+  overflow-wrap: anywhere;
+}
+
 .devices-add .btn {
   width: 100%;
   justify-content: center;
 }
+
 
 .devices-row.is-away > .devices-name > .settings-label {
   opacity: 0.55;
@@ -251,4 +234,9 @@
   align-items: baseline;
   flex-wrap: wrap;
   gap: var(--space-2);
+}
+
+/* the panel's last row closes on its card's edge, not on a line of its own */
+.devices-panel > .devices-row:last-child {
+  border-bottom: 0;
 }

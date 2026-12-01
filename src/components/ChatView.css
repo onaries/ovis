@@ -738,6 +738,13 @@ ol.markdown-list {
   text-underline-offset: var(--space-1);
 }
 
+/* the Home Screen app's own long press on a link selects its words; the app's sheet opens instead */
+:root[data-ios-link-menu] .markdown a[data-held] {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+}
+
 .markdown a:focus-visible {
   text-decoration-color: currentColor;
 }
@@ -1464,6 +1471,18 @@ ol.markdown-list {
 
   .chat-turn-meta { opacity: 1; pointer-events: auto; }
 
+  /* no hover to show them: a message's time and copy row wait for a tap on the message (useMetaTap
+     in ChatTurn.tsx), out of the way but still read by a screen reader and shown when focused */
+  .chat-turn:not([data-meta-open], .chat-turn-waiting) .chat-turn-meta:not(:focus-within) {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    min-height: 0;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
   .chat-user-row > .chat-turn-meta { height: var(--chip-h); }
 
   .chat-user-row .chat-copy,
@@ -1971,9 +1990,10 @@ ol.markdown-list {
   overflow: visible;
 }
 
-/* a folded output's tail, kept for the browser's find (hidden=until-found hides it by
+/* a folded output's or code block's tail, kept for the browser's find (hidden=until-found hides it by
    content-visibility, which a block takes): no room until a match unfolds it */
-.chat-tool-result-tail {
+.chat-tool-result-tail,
+.markdown-code-tail {
   display: block;
 }
 

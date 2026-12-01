@@ -1,7 +1,7 @@
 /**
  * Add a connection on a window shorter than its tabs (#24): on every tab the header and the tab bar stay put, the dialog
- * stays inside the window and its body scrolls to the tab's last part. The Tailscale tab, with six PCs of the tailnet,
- * shows the phone's QR code above them. The PC's ssh config and Tailscale status are fixtures, never the runner's own.
+ * stays inside the window and its body scrolls to the tab's last part. The Tailscale tab is its six PCs of the tailnet,
+ * with no QR code above them. The PC's ssh config and Tailscale status are fixtures, never the runner's own.
  * Imported by ui-regression.ts; runs alone too.
  */
 import "./test-herdr.ts";
@@ -13,6 +13,7 @@ import { chromium, type Browser } from "playwright-core";
 import { createServer } from "../server/index.ts";
 import { UsageService } from "../server/usage.ts";
 import type { RemoteAccess } from "../shared/protocol.ts";
+import { appContext } from "./app-context.ts";
 import { chromePath } from "./chrome-path.ts";
 import { openPhoneSettings } from "./relay-panel-regression.ts";
 
@@ -40,10 +41,12 @@ export async function checkConnectDialogScroll(browser: Browser): Promise<void> 
     port: 0, hostname: "127.0.0.1", stateDir, token: "", tailscaleOwner: null, sidecar: false, usage: new UsageService(undefined, []), registerBridge: false,
     tailnetPcs: { readStatus: async () => status }, sshCandidates: { sshDir, home: stateDir, readStatus: async () => status },
   });
-  const context = await browser.newContext({ viewport: { width: 1280, height: WINDOW_H }, locale: "en-US" });
+  const context = await appContext(browser, { viewport: { width: 1280, height: WINDOW_H } });
   try {
     await context.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en" })));
     await context.route("**/api/access", (route) => route.fulfill({ json: SERVED }));
+    // the relay tab's sign-in asks the account service which providers it offers: a fixture, not account.ovis.sh
+    await context.route("https://account.ovis.sh/v1/providers", (route) => route.fulfill({ headers: { "access-control-allow-origin": "*" }, json: { providers: ["github", "google", "apple"], device: ["github"] } }));
     await context.route("**/api/portal", (route) => route.request().method() === "GET" ? route.fulfill({ json: PORTAL }) : route.fulfill({ status: 403, json: { error: { code: "fixture" } } }));
     const page = await context.newPage();
     page.setDefaultTimeout(15_000);
@@ -60,6 +63,9 @@ export async function checkConnectDialogScroll(browser: Browser): Promise<void> 
         await panel.locator(".connect-picks").getByRole("button", { name: "box13", exact: true }).waitFor();
         await panel.getByTestId("portal-row").waitFor();
       }
+      // the sign-in is a disabled placeholder until the providers come, then their buttons: a taller dialog, centred
+      // again, whose tab bar moves up (#4026)
+      if (name === "relay") await panel.locator(".account-providers").getByRole("button", { name: "Continue with GitHub", exact: true }).waitFor();
       const measure = () => page.evaluate((name) => {
         const dialog = document.querySelector(".connect-phone-dialog")!;
         const body = dialog.querySelector<HTMLElement>(".connect-phone-body")!;
@@ -82,9 +88,7 @@ export async function checkConnectDialogScroll(browser: Browser): Promise<void> 
       await sheet.locator(".connect-phone-body").evaluate((body) => { body.scrollTop = 0; });
     }
     await sheet.locator('.connect-tabs [data-tab="tailscale"]').click();
-    const qr = await tailscaleTab.locator(".connect-phone-scan [role='img']").boundingBox();
-    const firstPc = await tailscaleTab.locator(".connect-found-row").first().boundingBox();
-    assert.ok(qr !== null && firstPc !== null && qr.y < firstPc.y, "the Tailscale tab's phone QR code comes before its PCs");
+    assert.equal(await tailscaleTab.locator(".connect-phone-scan, .compact-pair, [role='img']").count(), 0, "the Tailscale tab holds no phone QR code and no code: its PCs come first");
     // what each row opens is whole on its second line, broken after dots, never cut: in the dialog and on a phone
     const cut = () => tailscaleTab.locator(".connect-reach-list .connect-found-detail").evaluateAll((details) => details.flatMap((detail) => {
       const style = getComputedStyle(detail);
@@ -99,7 +103,7 @@ export async function checkConnectDialogScroll(browser: Browser): Promise<void> 
       const [name, detail] = await Promise.all([".connect-found-name", ".connect-found-detail"].map((part) => tailscaleTab.locator(".connect-found-row").first().locator(part).boundingBox()));
       assert.ok(name && detail && detail.y >= name.y + name.height - 1, `at ${width} px what it opens is the row's second line`);
     }
-    console.log("PASS Add a connection on a short window: header and tabs stay, the body scrolls to each tab's end, Tailscale's QR code before its six PCs");
+    console.log("PASS Add a connection on a short window: header and tabs stay, the body scrolls to each tab's end, Tailscale's six PCs with no QR code above them");
   } finally {
     await context.close();
     server.stop();

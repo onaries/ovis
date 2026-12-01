@@ -42,10 +42,11 @@
 #
 #   curl -fsSL https://ovis.sh/install.sh | sh -s -- --add --account <id>
 #
-# Or the PC joins the account with an invite a device signed in to it made (one line, ovis-join:1:…), with no sign-in
-# here: the installer ends with `ovis join`, which takes the line in its environment, never on a command line. The line
-# is a key, so give it in a file (--join-file <path>) or in OVIS_JOIN: `--join <line>` works too, but shows in the process
-# list to every user of this PC while the install runs. `ovis join` asks at a terminal whether the invite's account is
+# Or, with an invite line you already have (one line, ovis-join:1:…; the Ovis apps no longer make invites), the PC
+# joins the account with no sign-in here: the installer ends with `ovis join`, which takes the line in its environment,
+# never on a command line. The line is a key, so give it in a file (--join-file <path>) or in OVIS_JOIN: `--join <line>`
+# works too, but shows in the process list to every user of this PC while the install runs. `ovis join` asks at a
+# terminal whether the invite's account is
 # yours; --account <id> answers that where nobody can type (without it there, nothing is installed), and the installer
 # then exits non-zero unless the PC joined:
 #
@@ -88,7 +89,7 @@ HERDR_AGENT_LABEL="sh.ovis.herdr-server"
 # the first release whose `ovis add` takes --account (scripts/plugin-link.ts): an older one would not check the account
 ACCOUNT_SINCE="0.5.10"
 # the first release with `ovis join` (scripts/plugin-join.ts), and the shape of the line it takes
-# (shared/account-list-join.ts: JOIN_LINE_PREFIX, then base64url, JOIN_LINE_MAX_CHARS in all)
+# (shared/pc-invite.ts: JOIN_LINE_PREFIX, then base64url, JOIN_LINE_MAX_CHARS in all)
 JOIN_SINCE="0.5.10"
 JOIN_PREFIX="ovis-join:1:"
 JOIN_MAX=1024
@@ -764,19 +765,19 @@ join_lines() {
     none) ;;
     old) say "this Ovis release has no ovis join (it came in $JOIN_SINCE), so this PC did not join your Ovis account. Update Ovis in Settings → Updates, then run on this PC: $(join_command)" ;;
     waits) say "the app is not running, so this PC did not join your Ovis account. Once it runs, run on this PC: $(join_command)" ;;
-    unconfirmed) say "nobody here can confirm the account the invite is for, so this PC did not join it, and the invite was not used. Name that account: run this again with --account <id> (the id shown with the invite, or ovis status --json on a PC already in it), or run in a terminal on this PC: $(join_command)" ;;
+    unconfirmed) say "nobody here can confirm the account the invite is for, so this PC did not join it, and the invite was not used. Name that account: run this again with --account <id> (Settings → Manage account in Ovis shows it, or ovis status --json on a PC already in it), or run in a terminal on this PC: $(join_command)" ;;
     0) say "this PC is in the Ovis account the invite is for. Check: $(ovis_command) status --json" ;;
-    3) say "the invite did not work: it is mistyped, used or expired (an invite works once, for 15 minutes), or for another account service. Ask for a new one on a device signed in to your account" ;;
+    3) say "the invite did not work: it is mistyped, used or expired (an invite works once, for 15 minutes), or for another account service. Add this PC with --add --account <id> instead (the Ovis apps no longer make invites)" ;;
     4) say "the account the invite is for was not confirmed, so this PC did not join it, and the invite was not used" ;;
     5) say "the invite is for another Ovis account than --account names, so this PC did not join it, and the invite was not used" ;;
     6) say "this PC is in another Ovis account, so it did not join the invite's, and the invite was not used. To move it: $(ovis_command) logout, then run on this PC: $(join_command)" ;;
     7) say "the account service asks this PC to wait, so it did not join your Ovis account yet; what ovis join said is above" ;;
     8) say "your Ovis account has added as many PCs as it may for now, so this PC did not join it, and the invite was not used; what ovis join said is above" ;;
-    9) say "your Ovis account holds as many PCs as it can, so this PC did not join it: remove one in the Ovis app, then try again with a new invite" ;;
+    9) say "your Ovis account holds as many PCs as it can, so this PC did not join it: remove one in the Ovis app, then add this PC with --add --account <id>" ;;
     10) say "the account service did not answer, so this PC did not join your Ovis account. Try again in a moment (the invite works for 15 minutes): $(join_command)" ;;
     12) say "the relay or the account service is off on this PC, so it did not join your Ovis account; what ovis join said is above" ;;
     13) say "the app stopped running, so this PC did not join your Ovis account. Once it runs, run on this PC: $(join_command)" ;;
-    14) say "nobody pressed Add for this PC while its card showed, so it did not join your Ovis account. Ask for a new invite" ;;
+    14) say "nobody pressed Add for this PC while its card showed, so it did not join your Ovis account. Add this PC with --add --account <id> instead (the Ovis apps no longer make invites)" ;;
     *) say "this PC did not join your Ovis account; what ovis join said is above" ;;
   esac
 }
@@ -931,6 +932,10 @@ keeper_runs() {
   answers_usage "$1" "Usage: ovis-acp-keeper "
 }
 
+launcher_runs() {
+  answers_usage "$1" "Usage: ovis-launcher "
+}
+
 # the published SHA-256 of the official Node build for $platform, in $node_sha
 node_sha_for() {
   case "$platform" in
@@ -1067,23 +1072,30 @@ take() {
 
 # Reconstruct the exact signed format using only fixed file names, decimal sizes and lowercase digests.
 # A byte comparison rejects duplicates, extra fields, noncanonical JSON and a different server release.
-canonical_keeper() {
+# canonical_companion <document> <binary name> <builds...>: the companion each build's file (`<name>-<build>`, .exe on
+# Windows) is named in, in that order.
+canonical_companion() {
+  companion_doc=$1 companion_prefix=$2
+  shift 2
+  for last_key in "$@"; do :; done
   server_sha=$(sha256 "$stage/ovis-server.json") || return 1
   printf '{\n  "schema": 1,\n  "version": "%s",\n  "serverSha256": "%s",\n  "assets": {\n' "$version" "$server_sha"
-  for asset_key in linux-x64 linux-arm64 darwin-universal; do
-    manifest_entry "$1" "$asset_key"
-    [ "$entry_file" = "ovis-acp-keeper-$asset_key" ] && [ -n "$entry_sha" ] || return 1
+  for asset_key in "$@"; do
+    manifest_entry "$companion_doc" "$asset_key"
+    suffix=
+    [ "$asset_key" != windows-x64 ] || suffix=.exe
+    [ "$entry_file" = "$companion_prefix-$asset_key$suffix" ] && [ -n "$entry_sha" ] || return 1
     case "$entry_size" in ''|0[0-9]*) return 1 ;; esac
     comma=,
-    [ "$asset_key" != darwin-universal ] || comma=
+    [ "$asset_key" != "$last_key" ] || comma=
     printf '    "%s": {\n      "file": "%s",\n      "sha256": "%s",\n      "size": %s\n    }%s\n' "$asset_key" "$entry_file" "$entry_sha" "$entry_size" "$comma"
   done
   printf '  }\n}\n'
 }
 
-# The keeper is optional: all its transfers share the same clock, including redirects and the identity probe.
-keeper_fetch() {
-  left=$((keeper_end - $(date +%s)))
+# A companion binary is optional: all its transfers share the same clock, including redirects and the identity probe.
+companion_fetch() {
+  left=$((companion_end - $(date +%s)))
   [ "$left" -gt 0 ] && [ "$3" -le 33554432 ] || return 1
   case "$1" in
     file:///*)
@@ -1099,20 +1111,22 @@ keeper_fetch() {
   curl -gfsSL --path-as-is --proto '=https,file' --proto-redir '=https' --max-time "$left" --max-filesize "$3" -o "$2" "$1" </dev/null
 }
 
-checked_keeper_manifest() {
-  doc="$verify_dir/ovis-acp-keeper-server.json"
-  keeper_fetch "$at/ovis-acp-keeper-server.json" "$doc" 65536 && [ "$(wc -c <"$doc")" -le 65536 ] &&
-    keeper_fetch "$at/ovis-acp-keeper-server.json.sig" "$doc.sig" 1024 &&
+# checked_companion_manifest <binary name> <builds...>: <name>-server.json, signed and bound to this ovis-server.json
+checked_companion_manifest() {
+  doc="$verify_dir/$1-server.json"
+  companion_fetch "$at/$1-server.json" "$doc" 65536 && [ "$(wc -c <"$doc")" -le 65536 ] &&
+    companion_fetch "$at/$1-server.json.sig" "$doc.sig" 1024 &&
     [ "$(wc -c <"$doc.sig")" -eq 89 ] && [ "$(wc -l <"$doc.sig")" -eq 1 ] && LC_ALL=C grep -Eqx '[A-Za-z0-9+/]{85}[AQgw]==' "$doc.sig" &&
     "$checker" "$RELEASE_PUBLIC_KEY" "$doc" "$doc.sig" &&
-    canonical_keeper "$doc" >"$verify_dir/expected-keeper.json" && cmp -s "$doc" "$verify_dir/expected-keeper.json"
+    canonical_companion "$doc" "$@" >"$verify_dir/expected-companion.json" && cmp -s "$doc" "$verify_dir/expected-companion.json"
 }
 
 # Each optional native binary gets its own probe and record. Never remove its sibling on failure.
 binary_helper() {
   case "$1" in
     pty) helper_dir="$stage/bin" helper_name=ovis-pty-sidecar helper_label="Rust PTY host" helper_probe=rust_host_runs helper_fetch=fetch without="terminals are mirrored" ;;
-    acpKeeper) helper_dir="$keeper_work" helper_name=ovis-acp-keeper helper_label="ACP keeper" helper_probe=keeper_runs helper_fetch=keeper_fetch without="ACP children are unavailable" ;;
+    acpKeeper) helper_dir="$companion_work" helper_name=ovis-acp-keeper helper_label="ACP keeper" helper_probe=keeper_runs helper_fetch=companion_fetch without="ACP children are unavailable" helper_builds="linux-x64 linux-arm64 darwin-universal" ;;
+    launcher) helper_dir="$companion_work" helper_name=ovis-launcher helper_label="Ovis launcher" helper_probe=launcher_runs helper_fetch=companion_fetch without="the plugin keeps Ovis running with its Bun launcher" helper_builds="linux-x64 linux-arm64 darwin-universal windows-x64" ;;
     *) return 1 ;;
   esac
   case "$platform" in
@@ -1124,20 +1138,21 @@ binary_helper() {
     native_manifest=ovis-server.json
     manifest_entry "$stage/$native_manifest" "pty-$build"
   else
-    native_manifest=ovis-acp-keeper-server.json
-    if ! checked_keeper_manifest; then
+    native_manifest="$helper_name-server.json"
+    # shellcheck disable=SC2086 # the builds, one word each
+    if ! checked_companion_manifest "$helper_name" $helper_builds; then
       say "no verified $native_manifest for this release, so $without"
       return 1
     fi
     manifest_entry "$verify_dir/$native_manifest" "$build"
   fi
   target="$helper_dir/$helper_name"
-  if [ "$1" = acpKeeper ] && [ "$entry_size" -le 33554432 ]; then
+  if [ "$1" != pty ] && [ "$entry_size" -le 33554432 ]; then
     present="$stage/bin/$helper_name"
     if [ -f "$present" ] && [ ! -L "$present" ] && [ -x "$present" ] && [ -f "$present.json" ] && [ ! -L "$present.json" ] &&
       [ "$(wc -c <"$present" | tr -d ' ')" = "$entry_size" ] && [ "$(sha256 "$present")" = "$entry_sha" ] &&
       printf '{"sha256":"%s","version":"%s"}\n' "$entry_sha" "$version" | cmp -s - "$present.json"; then
-      say "verified ACP keeper already installed"
+      say "verified $helper_label already installed"
       return 0
     fi
   fi
@@ -1164,25 +1179,31 @@ binary_helper() {
 }
 
 # A failed or interrupted optional download is never inside the release being activated.
-stage_keeper() (
-  keeper_work=$(mktemp -d "$OVIS_HOME/releases/.keeper-XXXXXX") || { say "could not stage the optional keeper"; return 0; }
-  verify_dir=$keeper_work
-  keeper_end=$(($(date +%s) + 12))
-  prepare_keeper() {
-    if [ "$1" = repair ]; then
+# stage_companion <acpKeeper|launcher> [repair]
+stage_companion() (
+  case "$1" in
+    acpKeeper) companion_name=ovis-acp-keeper companion_label="ACP keeper" companion_kind=keeper ;;
+    launcher) companion_name=ovis-launcher companion_label="Ovis launcher" companion_kind=launcher ;;
+    *) return 0 ;;
+  esac
+  companion_work=$(mktemp -d "$OVIS_HOME/releases/.$companion_kind-XXXXXX") || { say "could not stage the optional $companion_kind"; return 0; }
+  verify_dir=$companion_work
+  companion_end=$(($(date +%s) + 12))
+  prepare_companion() {
+    if [ "$2" = repair ]; then
       pick_checker && "$checker" "$RELEASE_PUBLIC_KEY" "$stage/ovis-server.json" "$stage/ovis-server.json.sig" || return 1
     fi
-    binary_helper acpKeeper
+    binary_helper "$1"
   }
-  if bounded 12 prepare_keeper "${1:-install}"; then
-    if [ -f "$keeper_work/ovis-acp-keeper.json" ]; then
-      mkdir -p "$stage/bin" && mv -f "$keeper_work/ovis-acp-keeper.json" "$stage/bin/ovis-acp-keeper.json" &&
-        mv -f "$keeper_work/ovis-acp-keeper" "$stage/bin/ovis-acp-keeper" || say "could not install the optional keeper"
+  if bounded 12 prepare_companion "$1" "${2:-install}"; then
+    if [ -f "$companion_work/$companion_name.json" ]; then
+      mkdir -p "$stage/bin" && mv -f "$companion_work/$companion_name.json" "$stage/bin/$companion_name.json" &&
+        mv -f "$companion_work/$companion_name" "$stage/bin/$companion_name" || say "could not install the optional $companion_kind"
     fi
   else
-    say "no verified ACP keeper installed"
+    say "no verified $companion_label installed"
   fi
-  rm -rf "$keeper_work" || say "could not clean optional keeper files at $keeper_work"
+  rm -rf "$companion_work" || say "could not clean optional $companion_kind files at $companion_work"
 )
 
 # One install at a time in OVIS_HOME: $OVIS_HOME/.install.lock, a folder whose pid file, created only where none is,
@@ -1261,7 +1282,7 @@ install_binary() {
   fi
   install_lock
   if binary_current; then
-    (stage="$OVIS_HOME/bin"; stage_keeper repair)
+    (stage="$OVIS_HOME/bin"; stage_companion acpKeeper repair; stage_companion launcher repair)
     install_unlock
     say "Ovis $version is installed already in $OVIS_HOME; nothing to do"
     return 0
@@ -1295,7 +1316,8 @@ install_binary() {
   [ -f "$stage/dist/index.html" ] || refuse "ovis-dist.tar.gz holds no index.html"
   rm -f "$stage/ovis-dist.tar.gz"
   binary_helper pty || :
-  stage_keeper
+  stage_companion acpKeeper
+  stage_companion launcher
   rm -rf "$verify_dir"
   release_name="$version-${stage##*.stage-}"
   mv "$stage" "$OVIS_HOME/releases/$release_name" || refuse "could not move the checked release into place"
@@ -2061,8 +2083,8 @@ Installs Ovis for this user (and herdr where it is missing), and leaves it runni
   --add               end with \`ovis add\`: this PC signs in to your Ovis account, at a terminal you answer at
   --account <id>      your Ovis account's id (ovis status on a PC already in it shows it): the add asks nothing
                       (alone, it means --add), and a join checks the invite is for that account
-  --join-file <path>  join your Ovis account with an invite a device signed in to it made: a file holding its one
-                      line ($JOIN_PREFIX…). Nothing is signed in to on this PC
+  --join-file <path>  join your Ovis account with an invite line you already have (the Ovis apps no longer make
+                      them): a file holding it ($JOIN_PREFIX…). Nothing is signed in to on this PC
   --join <line>       the same with the line itself, which then shows in the process list to every user of this PC:
                       use --join-file or OVIS_JOIN instead
   --no-service        where herdr is not running, start it once and set up no service or lingering
@@ -2075,7 +2097,7 @@ EOF
 }
 
 # The invite's line, from where it was given ($join_given: argument, file or env), trimmed as `ovis join` trims it, and
-# refused before anything is installed unless it has a join line's shape (shared/account-list-join.ts): its prefix,
+# refused before anything is installed unless it has a join line's shape (shared/pc-invite.ts): its prefix,
 # then base64url only, at most JOIN_MAX characters. `ovis join` reads the rest. Nothing of it is ever printed: it holds the
 # invite's key. A file is read only when it is a regular file (a FIFO would hold the install), and never named back.
 read_join() {
@@ -2089,7 +2111,7 @@ read_join() {
   case "$join_line" in "$JOIN_PREFIX"?*) ;; *) join_shaped=0 ;; esac
   case "${join_line#"$JOIN_PREFIX"}" in *[!A-Za-z0-9_-]*) join_shaped=0 ;; esac
   [ "${#join_line}" -le "$JOIN_MAX" ] || join_shaped=0
-  [ "$join_shaped" = 1 ] || fail "that is not an Ovis invite: an invite is one line that starts with $JOIN_PREFIX, made on a device signed in to your account. Nothing was installed. $USAGE"
+  [ "$join_shaped" = 1 ] || fail "that is not an Ovis invite: an invite is one line that starts with $JOIN_PREFIX. Nothing was installed. $USAGE"
 }
 
 main() {
@@ -2161,7 +2183,7 @@ main() {
   # a join with no account named is confirmed by the person at this terminal: where nobody can answer, it is refused now,
   # not after the install
   if [ -n "$join_given" ] && [ -z "$account" ] && ! join_answerable; then
-    fail "a join where nobody can answer needs the account the invite is for: add --account <id> (the id shown with the invite, or ovis status --json on a PC already in it; OVIS_ADD_ACCOUNT=<id> where arguments cannot be given). Nothing was installed. $USAGE"
+    fail "a join where nobody can answer needs the account the invite is for: add --account <id> (Settings → Manage account in Ovis shows it, or ovis status --json on a PC already in it; OVIS_ADD_ACCOUNT=<id> where arguments cannot be given). Nothing was installed. $USAGE"
   fi
   if [ "$os" = linux ] && ldd --version 2>&1 | grep -qi musl; then
     fail "the terminal addon has no build for musl (Alpine); use a glibc distribution"

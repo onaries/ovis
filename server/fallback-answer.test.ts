@@ -8,7 +8,8 @@ import { agentPickerOwnsScreen } from "./dialogs/fallback.ts";
 import { handlePromptRequest, parseFallbackPrompt } from "./prompt.ts";
 import * as recordCards from "./record-cards.ts";
 
-interface Pane { agent: string; screen: string; sent: string[]; onRead?: () => void }
+// `front`: the pane's foreground process when it is the terminal's first program (pid 4100, its own group's leader)
+interface Pane { agent: string; screen: string; sent: string[]; front?: string[]; onRead?: () => void }
 
 async function withPane(agent: string, status: string, screen: string, run: (pane: Pane) => Promise<void>): Promise<void> {
   const root = mkdtempSync(join(tmpdir(), "herdr-fallback-answer-"));
@@ -27,7 +28,7 @@ async function withPane(agent: string, status: string, screen: string, run: (pan
       const answer = (result: unknown) => socket.end(`${JSON.stringify({ id: request.id, result })}\n`);
       if (request.method === "session.snapshot") return answer({ snapshot: { panes: [{ pane_id: "p_1", agent: pane.agent, agent_status: status }], layouts: [] } });
       if (request.method === "pane.read") { pane.onRead?.(); return answer({ read: { text: pane.screen } }); }
-      if (request.method === "pane.process_info") return answer({ process_info: { foreground_processes: [] } });
+      if (request.method === "pane.process_info") return answer({ process_info: { shell_pid: 4100, foreground_process_group_id: pane.front ? 4100 : 4545, foreground_processes: pane.front ? [{ pid: 4100, name: pane.front[0]!.replace(/^-/, ""), argv: pane.front }] : [] } });
       if (request.method === "pane.get") return answer({ pane: { pane_id: "p_1" } });
       if (request.method === "agent.get") return answer({ agent: {} });
       if (request.method !== "pane.send_keys" && request.method !== "pane.send_text") throw new Error(`unexpected fixture RPC: ${request.method}`);
@@ -71,7 +72,6 @@ test.each([
   ["copilot", "copilot-1.0.109-trust-logo-a", "Do you trust the files in this folder?"],
   ["copilot", "copilot-1.0.109-ask-32s", "Which color?"],
   ["grok", "grok-1.0.77-ask", "┃  Option A or option B?"],
-  ["agy", "agy-1.5.6-trust", "Do you trust the contents of this project?"],
 ])("answers %s's fallback card on a screen that stands still (%s)", async (agent, name, question) => {
   await withPane(agent, "blocked", recorded(name), async (pane) => {
     const prompt = (await card())!;
@@ -106,6 +106,32 @@ test("answers agy's question through its reader, as a card of its options", asyn
   await withPane("agy", "blocked", recorded("agy-1.5.6-ask"), async (pane) => {
     const prompt = (await card())!;
     expect(prompt.fallback).not.toBe(true);
+    expect(prompt.question).toBe("Which file would you like to create?");
+    expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+    expect(pane.sent).toEqual(["enter"]);
+  });
+});
+
+// agy's last question can stay above a shell row shaped like its model footer once it exits or is suspended: the
+// card is not offered while an idle shell holds the input, or its Enter would go to the shell (#3796)
+test("offers no agy card, and sends no key, while an idle shell holds the pane under agy's last question", async () => {
+  const ask = recorded("agy-1.5.6-ask");
+  const stale = `${ask.trimEnd().split("\n").slice(0, -1).join("\n")}\n${" ".repeat(20)}cat notes \u00b7 high\n`;
+  await withPane("agy", "blocked", stale, async (pane) => {
+    const live = (await card())!;
+    expect(live.question).toBe("Which file would you like to create?");
+    pane.front = ["-zsh"];
+    expect(await card()).toBeNull();
+    expect((await answer(live.id, { option_index: 0 })).status).toBe(409);
+    expect(pane.sent).toEqual([]);
+  });
+});
+
+// an agy the terminal started as its first program (`exec agy`, a template) leads its own group as a shell would
+test("keeps agy's card when agy is the terminal's first program", async () => {
+  await withPane("agy", "blocked", recorded("agy-1.5.6-ask"), async (pane) => {
+    pane.front = ["agy"];
+    const prompt = (await card())!;
     expect(prompt.question).toBe("Which file would you like to create?");
     expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
     expect(pane.sent).toEqual(["enter"]);
@@ -150,6 +176,50 @@ test("reads drawing glyphs outside Copilot's banner logo as written", () => {
   expect(id("blue \u2588")).not.toBe(id("blue \u2591"));
 });
 
+// agy's tool approval answers by keys that grant or refuse: the same idle-shell gate as its question card
+test("answers agy's approval card while agy holds the input, and offers none while an idle shell does", async () => {
+  const short = (JSON.parse(readFileSync(join(import.meta.dir, "fixtures/record-cards/agy.json"), "utf8")) as { turns: { turn: string; screen: string }[] }).turns
+    .find((recorded) => recorded.turn === "short-a1")!;
+  await withPane("agy", "blocked", short.screen, async (pane) => {
+    pane.front = ["-zsh"];
+    expect(await card()).toBeNull();
+    pane.front = ["agy"];
+    const prompt = (await card())!;
+    expect(prompt.kind).toBe("approval");
+    expect(prompt.fallback).not.toBe(true);
+    pane.front = ["-zsh"];
+    expect((await answer(prompt.id, { option_index: 0 })).status).toBe(409);
+    expect(pane.sent).toEqual([]);
+    pane.front = ["agy"];
+    const again = (await card())!;
+    expect(again.kind).toBe("approval");
+    expect(await answer(again.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
+    expect(pane.sent).toEqual(["enter"]);
+  });
+});
+
+// agy's record lookup copies its database and yields: a cursor moved in the terminal meanwhile must not take the Enter,
+// which would commit an "always allow" row instead of the one-time approval the card was answered for
+test("refuses Enter on agy's approval when the cursor moves during its record lookup", async () => {
+  const short = (JSON.parse(readFileSync(join(import.meta.dir, "fixtures/record-cards/agy.json"), "utf8")) as { turns: { turn: string; screen: string; command: string }[] }).turns
+    .find((recorded) => recorded.turn === "short-a1")!;
+  const moved = short.screen.replace("> 1. Yes, run command", "  1. Yes, run command").replace("  2. Yes, and always allow in this", "> 2. Yes, and always allow in this");
+  expect(moved).not.toBe(short.screen);
+  const request = { id: "agy\0step-1", command: short.command };
+  let onLookup: (() => void) | null = null;
+  const records = spyOn(recordCards, "recordRequest").mockImplementation(async () => { onLookup?.(); return request; });
+  try {
+    await withPane("agy", "blocked", short.screen, async (pane) => {
+      pane.front = ["agy"];
+      const prompt = (await card())!;
+      expect(prompt.body).toBe(short.command);
+      onLookup = () => { pane.screen = moved; };
+      expect((await answer(prompt.id, { option_index: 0 })).status).toBe(409);
+      expect(pane.sent).toEqual([]);
+    });
+  } finally { records.mockRestore(); }
+});
+
 // a menu that marks its selection with a filled block against a hollow one: the mark moving is another card, so an
 // Enter read for one row never lands on the other (merge-pass review of #3730)
 test.each([["\u2591", "\u2588"], ["\u2591\u2591", "\u2588\u2588"], ["\u28c0", "\u28ff"]])("still refuses an answer once a menu marked %s / %s moved its selection", async (hollow, filled) => {
@@ -158,6 +228,19 @@ test.each([["\u2591", "\u2588"], ["\u2591\u2591", "\u2588\u2588"], ["\u28c0", "\
     const prompt = (await card())!;
     pane.screen = menu([filled, hollow]);
     expect(parseFallbackPrompt("copilot", pane.screen).id).not.toBe(prompt.id);
+    expect(await answer(prompt.id, { option_index: labels(prompt).indexOf("Enter") })).toEqual({ status: 409, code: "prompt_changed" });
+    expect(pane.sent).toEqual([]);
+  });
+});
+
+// maki and kimi blank the spinner frame of their recorded waiting rows only: two frames marking a menu's rows are its
+// selection, so the mark moving is another card (#3795)
+test.each(["maki", "kimi"])("still refuses %s's answer once a menu marked with two spinner frames moved its selection", async (agent) => {
+  const menu = (marks: [string, string]) => `Remove the staging database?\n\n${marks[0]} Delete\n${marks[1]} Keep\n\n↑/↓ to move · enter to choose\n`;
+  await withPane(agent, "blocked", menu(["\u280b", "\u280f"]), async (pane) => {
+    const prompt = (await card())!;
+    pane.screen = menu(["\u280f", "\u280b"]);
+    expect(parseFallbackPrompt(agent, pane.screen).id).not.toBe(prompt.id);
     expect(await answer(prompt.id, { option_index: labels(prompt).indexOf("Enter") })).toEqual({ status: 409, code: "prompt_changed" });
     expect(pane.sent).toEqual([]);
   });
@@ -224,6 +307,26 @@ test.each([
   if (agent === "muse") expect(parseFallbackPrompt(agent, after.replace("\u25c7 Request", "\u25c6 Request")).id).toBe(parseFallbackPrompt(agent, before).id);
   expect(after.split(from).length).toBe(2);
   expect(parseFallbackPrompt(agent, after.replace(from, to)).id).not.toBe(parseFallbackPrompt(agent, before).id);
+});
+
+// two tool calls at once draw two tool rows, each with its own spinner frame
+test.each([
+  ["maki", "\u280f bash> List directory contents", "\u280b read> Read notes.txt"],
+  ["kimi", "\u280b Using Shell (ls -la)", "\u2819 Using ReadFile (notes.txt)"],
+])("keeps %s's card while the spinners of two tool rows turn", (agent, row, second) => {
+  const screen = recorded(`lab-${agent}-waiting-a`);
+  const line = screen.split("\n").find((each) => each.trimStart().startsWith(row))!;
+  const twice = screen.replace(line, `${line}\n${line.replace(row, second)}`);
+  const turned = twice.replace(row, `\u2839${row.slice(1)}`).replace(second, `\u283c${second.slice(1)}`);
+  expect(turned).not.toBe(twice);
+  expect(parseFallbackPrompt(agent, turned).id).toBe(parseFallbackPrompt(agent, twice).id);
+});
+
+// a wider pane pads maki's status bar after its mode: " ⠙ [BUILD]      /home/…/maki  anthropic/…"
+test("keeps maki's card while its spinner turns on a status bar padded after its mode", () => {
+  const screen = recorded("lab-maki-waiting-a").replace("[BUILD]../scratch", "[BUILD]        /home/me/scratch");
+  expect(screen).toContain("\u2807 [BUILD]        /home");
+  expect(parseFallbackPrompt("maki", screen.replace("\u2807 [BUILD]", "\u2819 [BUILD]")).id).toBe(parseFallbackPrompt("maki", screen).id);
 });
 
 // Grok 1.0.92 redraws the tool call its permission panel asks about every tenth of a second (server/fixtures/record-cards)
@@ -312,11 +415,6 @@ test("keeps the words Hermes's status bar echoes, blanking only its ticking segm
   expect(parseFallbackPrompt("hermes", after.replace("\u2624 gpt-6-luna \u2502", "\u2624 gpt-6-sol \u2502")).id).not.toBe(parseFallbackPrompt("hermes", before).id);
 });
 
-test("keeps the ids of Copilot's and Grok's cards as #3730 gave them", () => {
-  expect(parseFallbackPrompt("copilot", recorded("copilot-1.0.109-ask-32s")).id).toBe("2af485654211");
-  expect(parseFallbackPrompt("grok", recorded("grok-1.0.77-ask")).id).toBe("09168e691891");
-});
-
 // A picker of the agent's own that herdr reports at rest under (Devin's and Copilot's folder trust at start): the chat
 // shows its card, and a chat message is refused rather than picking the row under the cursor (core/composer.ts).
 test.each([
@@ -345,13 +443,78 @@ test("tells a picker whose worded key hint wraps inside a word", () => {
   expect(agentPickerOwnsScreen(screen)).toBe(true);
 });
 
-test("offers and answers Devin's folder trust while herdr reports Devin at rest", async () => {
-  await withPane("devin", "idle", recorded("devin-3000.12.43-trust"), async (pane) => {
+// Antigravity's and Devin's folder trust at start: a card of its two answers in the user's words, over the folder, the
+// row under the agent's cursor highlighted; herdr reports Devin at rest meanwhile
+test.each([
+  ["agy", "blocked", "agy-1.5.20-trust", "/home/user/projects/new-app"],
+  ["agy", "blocked", "agy-1.5.6-trust", "/home/user/scratch/agy"],
+  ["devin", "idle", "devin-3000.12.43-trust", "~/scratch/devin"],
+])("offers %s's folder trust as a trust card and trusts with Enter (%s, %s)", async (agent, status, name, folder) => {
+  await withPane(agent, status, recorded(name), async (pane) => {
     const prompt = (await card())!;
-    expect(prompt.fallback).toBe(true);
-    expect(prompt.question).toBe("\u2731 Do you trust the authors of this directory?");
-    expect(await answer(prompt.id, { option_index: labels(prompt).indexOf("Enter") })).toEqual({ status: 200, code: undefined });
+    expect(prompt.fallback).not.toBe(true);
+    expect(prompt.own_text?.question).toEqual({ key: "Trust this folder?" });
+    expect(Object.values(prompt.own_text?.labels ?? {})).toEqual([{ key: "Trust this folder" }, { key: "Cancel (exit)" }]);
+    expect(prompt.default_option_index).toBe(0);
+    expect(prompt.body?.split("\n")[0]).toBe(folder);
+    expect(await answer(prompt.id, { option_index: 0 })).toEqual({ status: 200, code: undefined });
     expect(pane.sent).toEqual(["enter"]);
+    // still drawn a moment after its Enter: not asked again, so no second Enter goes after it
+    expect(await card()).toBeNull();
+    expect((await answer(prompt.id, { option_index: 0 })).status).toBe(409);
+    expect(pane.sent).toEqual(["enter"]);
+    // redrawn by the agent, then the same trust again (another start in the folder) is asked again
+    pane.screen = "";
+    expect((await card())?.own_text?.question).not.toEqual({ key: "Trust this folder?" });
+    pane.screen = recorded(name);
+    expect((await card())?.own_text?.question).toEqual({ key: "Trust this folder?" });
+  });
+});
+
+// a narrow pane wraps the question, the hint (inside a word too) and the folder, whose rows stay as drawn
+test.each([
+  ["agy", "blocked", recorded("agy-1.5.20-trust").replace("contents of this project?", "contents of this\nproject?")
+    .replace("enter Confirm", "enter Con\n  firm").replace("/home/user/projects/new-app", "/home/user/My \nProject"), "/home/user/My\nProject"],
+  ["devin", "idle", recorded("devin-3000.12.43-trust").replace("authors of this directory?", "authors of\n   this directory?")
+    .replace("↵ confirm ·", "↵ con\n firm ·").replace("\n ~/scratch/devin\n", "\n ~/My \n Project\n"), "~/My\nProject"],
+])("reads %s's folder trust wrapped on a narrow pane", async (agent, status, screen, folder) => {
+  await withPane(agent, status, screen, async () => {
+    const prompt = (await card())!;
+    expect(prompt.own_text?.question).toEqual({ key: "Trust this folder?" });
+    expect(prompt.body?.startsWith(`${folder}\n`)).toBe(true);
+  });
+});
+
+// an interactive login shell (`bash -il`) back in front under agy's or Devin's trust takes no key
+test.each([
+  ["agy", "agy-1.5.20-trust"],
+  ["devin", "devin-3000.12.43-trust"],
+])("offers no %s trust card while a shell holds the pane", async (agent, name) => {
+  await withPane(agent, "blocked", recorded(name), async (pane) => {
+    const live = (await card())!;
+    pane.front = ["bash", "-il"];
+    expect(await card()).toBeNull();
+    expect((await answer(live.id, { option_index: 0 })).status).toBe(409);
+    expect(pane.sent).toEqual([]);
+  });
+});
+
+// Devin gone to the shell under its trust: neither the trust card nor raw keys for the shell
+test("offers no card for Devin's trust left above the shell it exited to", async () => {
+  await withPane("devin", "idle", `${recorded("devin-3000.12.43-trust").trimEnd()}\nuser@host:~/scratch/devin$ \n`, async (pane) => {
+    pane.front = ["bash"];
+    expect(await card()).toBeNull();
+  });
+});
+
+// agy's first start draws its color scheme over the trust's own hint, and a trust frame whose hint names another key is
+// not the one read: both stay with the fallback card
+test.each([
+  ["the first-start color scheme", recorded("agy-1.5.20-color-scheme")],
+  ["a trust frame whose Enter toggles", recorded("agy-1.5.20-trust").replace("enter Confirm", "space Toggle")],
+])("offers no trust card for agy's %s", async (_, screen) => {
+  await withPane("agy", "blocked", screen, async () => {
+    expect((await card())!.fallback).toBe(true);
   });
 });
 

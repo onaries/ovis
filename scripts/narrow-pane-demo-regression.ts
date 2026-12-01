@@ -6,7 +6,7 @@ import { withDemoBrowser } from "./demo-browser.ts";
 const BASE_PX = 13;
 const MIN_PX = 10;
 const COLS = 80;
-const APP_COMMANDS = ["direct", "paste", "keyboard", "more"];
+const APP_COMMANDS = ["direct", "paste", "keyboard"];
 
 interface Drawn { id: string; px: number; cols: number | null }
 interface Want { panes: number; font: "base" | "shrunk"; cols: "fits" | "narrow" }
@@ -120,7 +120,8 @@ await withDemoBrowser({ tempPrefix: "herdr-narrow-pane-demo-", afterTransport: `
 
   const phone = await newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
   try {
-    await phone.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "direct" })));
+    // a Custom bar: it keeps the Input line switch while typing goes straight to the terminal (Lean and Basic do not)
+    await phone.addInitScript(() => localStorage.setItem("ovis:settings", JSON.stringify({ language: "en", terminalInputMode: "direct", keyBarItems: [{ type: "key", key: "Escape" }] })));
     const phonePage = await phone.newPage();
     phonePage.on("pageerror", (error) => errors.push(error.message));
     await phonePage.goto(`${baseUrl}?pane=${encodeURIComponent(panes.shell)}&view=terminal`);
