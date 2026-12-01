@@ -280,7 +280,9 @@ describe("InboxList", () => {
       const machines = roster((pane) => {
         if (pane.pane_id === "w1C:p1") return { ...pane, label: undefined, title: "Claude Code", terminal_title: "Claude Code", terminal_title_stripped: "Claude Code" } as HerdrPane;
         if (pane.pane_id === "w1E:p1") return { ...pane, label: undefined, title: "gjc", terminal_title: "gjc", terminal_title_stripped: "gjc" } as HerdrPane;
-        if (pane.pane_id === "w1F:p1") return { ...pane, label: undefined, title: "jimmy@herdr: ~/projects/docs-site" } as HerdrPane;
+        if (pane.pane_id === "w1F:p1") return {
+          ...pane, label: undefined, title: "jimmy@herdr: ~/projects/docs-site", terminal_title: null, terminal_title_stripped: null,
+        };
         return pane;
       });
       machines[0]!.snapshot!.tabs = machines[0]!.snapshot!.tabs.map((tab) =>
