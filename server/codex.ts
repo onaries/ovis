@@ -31,6 +31,7 @@ import { codexAppServerSocket, type CodexConversationMode, isCodexExecutable, op
 import { tmuxCodexProcess, tmuxWrapper } from "./tmux-terminal.ts";
 import { codexUnixPeer } from "./codex-unix-peer.ts";
 import { descriptorTargets, sameDescriptors, socketInodes } from "./unix-peer.ts";
+import { windowsHeldFile } from "./windows-held-file.ts";
 
 type RecordValue = Record<string, unknown>;
 const record = (value: unknown): RecordValue => value !== null && typeof value === "object" && !Array.isArray(value) ? value as RecordValue : {};
@@ -3611,6 +3612,23 @@ async function tmuxRollout(paneId: string, home: string, found: Awaited<ReturnTy
   return after !== null && after !== "unproven" && after.path === proof.path && after.identity === proof.identity && after.server === proof.server ? after : null;
 }
 
+/**
+ * The rollout a pane's Codex shows, only where that is a fact (codexTranscriptPath's `held` and `served` answers): the
+ * one file its process holds open, or the one conversation its own app server runs. Never a screen match or a report.
+ */
+export async function codexShownRollout(paneId: string, home = defaultCodexHome()): Promise<string | null> {
+  const { codexProcesses, processes, open, held, complete } = await openRollouts(paneId, home);
+  if (codexProcesses.length === 0 || processes.startsWith("tmux:") || open.size > 1) return null;
+  // held only as codexTranscriptPath holds it proven: the whole descriptor scan read, the file's one identity known
+  if (open.size === 1) {
+    const [only] = open;
+    return complete && held.has(only!) ? only! : null;
+  }
+  if (!complete) return null;
+  const told = await servedRollouts(paneId, codexProcesses, home);
+  return told !== null && "only" in told ? told.only.path : null;
+}
+
 export async function codexOpenRollout(paneId: string, cwd: string | null | undefined, home = defaultCodexHome()): Promise<string | null> {
   const agent = await codexAgentInfo(paneId);
   const found = await openRollouts(paneId, home);
@@ -3885,6 +3903,8 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
     for (const pane of [...boundRollouts.keys()]) if (!open.has(pane)) boundRollouts.delete(pane);
     for (const key of [...lookupAnswers.keys()]) if (!open.has(key.slice(key.indexOf("\0") + 1))) lookupAnswers.delete(key);
   }
+  // before the processes are read: a holder the Restart Manager says started after it is a reused pid, no Codex of the pane
+  const askedAt = Date.now();
   const agent = await codexAgentInfo(paneId);
   const session = agent.agent_session;
   if (agent.processRead === undefined && !agent.nestedTerminal) return null;
@@ -3896,6 +3916,17 @@ export async function codexTranscriptPath(paneId: string, cwd: string, home = de
   const { codexProcesses, processes, open, held } = found;
   if (codexProcesses.length === 0) return null;
   const attached = processes.startsWith("tmux:");
+  // Windows lists no process's open files: the Restart Manager proves the one rollout of the store the pane's Codex
+  // holds open, as /proc does on Linux. Without it only a long answer on screen tied the pane to its conversation
+  if (process.platform === "win32" && !attached) {
+    const held = await windowsHeldFile({ sessions: join(home, "sessions"), depth: 4 }, codexProcesses.map(({ pid }) => pid), askedAt, paneId);
+    const path = held === null ? null : codexRolloutPath(held.name, home);
+    // and the pane still runs the Codex that holds it: another may have come to the front while the first held on
+    if (held !== null && path !== null && (await codexProcessesOf(paneId)).key === processes) {
+      proofs?.set(path, held.id);
+      return { path, how: "held" };
+    }
+  }
   const told = !attached && open.size === 0 ? await servedRollouts(paneId, codexProcesses, home) : null;
   if (told !== null) {
     if ("only" in told) {

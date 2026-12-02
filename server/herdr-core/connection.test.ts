@@ -1,10 +1,11 @@
-import { afterAll, expect, it } from "bun:test";
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { afterAll, expect, it, spyOn } from "bun:test";
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { legacyName } from "../legacy-env.ts";
+import * as windowsStart from "../windows-herdr-start.ts";
 import { spawnHcConnect } from "./hc-connect.ts";
-import { HcConnection, HcError } from "./connection.ts";
+import { HcConnection, HcError, HcReplyError } from "./connection.ts";
 import { FakeHcCore } from "./core.fake.ts";
 
 const dir = mkdtempSync(join(tmpdir(), "ovis-hc-connect-env-"));
@@ -41,6 +42,53 @@ it.skipIf(process.platform === "win32")("runs hc connect without the server's ow
   }
 });
 
+it.skipIf(process.platform === "win32").each([
+  ["starts a missing core outside Ovis, with only hc's settings over the user's own environment, then connects", false, 1, true],
+  ["leaves a running core to hc connect", true, 1, false],
+  ["leaves a services-session Ovis (no desktop) to hc connect's own start, and its refusals", false, 0, false],
+] as const)("on Windows %s", async (_name, running, session, started) => {
+  // regression (W20b): a core `hc connect` started was Ovis's descendant, and stopping Ovis (`taskkill /T`) ended it
+  const flag = join(dir, `core-${crypto.randomUUID()}`);
+  const connected = join(dir, `connected-${crypto.randomUUID()}`);
+  const bin = join(dir, `hc-${crypto.randomUUID()}`);
+  writeFileSync(bin, `#!/bin/sh\nif [ "$1 $2" = "server status" ]; then [ -f '${flag}' ] && echo '{"pid":42}' && exit 0; exit 1; fi\nif [ "$1" = connect ]; then touch '${connected}'; fi\n`);
+  chmodSync(bin, 0o755);
+  if (running) writeFileSync(flag, "");
+  const starts: unknown[][] = [];
+  const spies = [
+    spyOn(windowsStart, "windowsSessionId").mockReturnValue(session),
+    spyOn(windowsStart, "startInteractiveWindowsHerdr").mockImplementation(async (...args) => { starts.push(args.slice(0, 2).concat([args[3]])); writeFileSync(flag, ""); return "started"; }),
+  ];
+  const platform = process.platform;
+  Object.defineProperty(process, "platform", { value: "win32" });
+  try {
+    await spawnHcConnect(bin, { HC_SESSION: "qa", XDG_CONFIG_HOME: join(dir, "config"), PORT: "7317", OVIS_TOKEN: "secret", GITHUB_TOKEN: "ovis-process-only", PATH: process.env["PATH"] }).exited;
+  } finally {
+    Object.defineProperty(process, "platform", { value: platform });
+    for (const spy of spies) spy.mockRestore();
+  }
+  expect(starts).toEqual(started ? [[bin, ["server", "start"], { overlay: { HC_SESSION: "qa", XDG_CONFIG_HOME: join(dir, "config") } }]] : []);
+  expect(existsSync(connected)).toBe(true);
+});
+
+it("times the hello and the calls from when the transport is ready, so a core started first is not cut short", async () => {
+  const core = new FakeHcCore();
+  const { promise: ready, resolve: open } = Promise.withResolvers<void>();
+  // a Windows line starts its core before hc connect runs (hc-connect.ts): nothing reaches the core until then
+  const hc = new HcConnection(() => {
+    const line = core.transport();
+    return { ...line, ready, write: (bytes: Uint8Array) => void ready.then(() => line.write(bytes)) };
+  }, { timeoutMs: 40 });
+  const listed = hc.call("terminal.list", {}, 40);
+  setTimeout(open, 150);
+  try {
+    expect((await hc.hello()).core.id).toBe("fake0000");
+    expect(await listed).toHaveProperty("terminals");
+  } finally {
+    hc.close();
+  }
+});
+
 it("ends a line whole though its onEnd throws: the call waiting on it is refused and the transport killed, then the error reaches the caller", async () => {
   const core = new FakeHcCore();
   let kills = 0;
@@ -53,4 +101,25 @@ it("ends a line whole though its onEnd throws: the call waiting on it is refused
   const waiting = hc.call("machine.list", {}).then(() => "answered", (error: unknown) => (error instanceof HcError ? error.kind : "other"));
   expect(() => hc.close()).toThrow("the owner broke");
   expect({ call: await waiting, kills }).toEqual({ call: "closed", kills: 1 });
+});
+
+it("never sends a call cancelled before hc answered hello, and refuses it as its own cancel, not hc's", async () => {
+  const written: string[] = [];
+  let answer!: ReadableStreamDefaultController<Uint8Array>;
+  const hc = new HcConnection(() => ({
+    readable: new ReadableStream<Uint8Array>({ start: (controller) => { answer = controller; } }),
+    write: (bytes: Uint8Array) => { written.push(new TextDecoder().decode(bytes)); },
+    exited: new Promise(() => {}),
+    kill: () => {},
+  }));
+  const cancel = new AbortController();
+  const sending = hc.call("terminal.send", { terminal: "t1", text: "hello" }, 1_000, cancel.signal).then(() => null, (error: unknown) => error);
+  cancel.abort();
+  answer.enqueue(new TextEncoder().encode(`${JSON.stringify({ id: 0, jsonrpc: "2.0", result: { generation: 1, framed: true, version: "0.1.23", core: { id: "c1", name: "lab" }, methods: [], features: [] } })}\n`));
+  const refusal = await sending;
+  hc.close();
+  expect(refusal).toBeInstanceOf(HcError);
+  expect(refusal).not.toBeInstanceOf(HcReplyError);
+  expect((refusal as HcError).kind).toBe("cancelled");
+  expect(written.filter((frame) => frame.includes("terminal.send") || frame.includes("$/cancelRequest"))).toEqual([]);
 });

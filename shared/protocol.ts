@@ -1,6 +1,7 @@
 import type { HerdrKeys } from "./herdr-keys.ts";
 import type { ACCOUNT_OPENS_ALL_CAPABILITY, BlockReceipt, DeviceNotice, NoticeAnswer, NoticeReplay, NoticeSeen, SignInMethod } from "./account-devices-api.ts";
 import type { MachineEvent } from "./machines.ts";
+import type { BrowserInput } from "./browser-input.ts";
 /**
  * Ovis's own HTTP/WebSocket contract, shared by the Bun server and the React client.
  *
@@ -97,7 +98,11 @@ export type PaneContext = { used: number; window: number | null };
  */
 /** Display hint only: a confirmed terminal send has not yet received an hc report. */
 export interface SidebarWorkHint { fap_working?: true }
+/** The core's own status and the source machine's epoch time when it last changed. */
+export interface CoreStatusTime { state: AgentStatus; status_ms: number }
+
 export type HerdrPane = PaneInfo & SidebarWorkHint & {
+  core_status_time?: CoreStatusTime;
   /** Latest verified Copilot UI activity sample, for badges only. */
   copilot_processing?: boolean;
   background_tasks?: number; background_wait?: true; plan?: PlanSummary; context?: PaneContext;
@@ -125,10 +130,14 @@ export type HerdrPane = PaneInfo & SidebarWorkHint & {
    */
   changed_at?: number;
 };
+/** This PC's core confirmed that programs stop at the last logout. */
+export interface LogoutWarning { linger_user: string | null }
+
 /** Missing finish fields on an older bridge mean no finish can be acknowledged here. */
 export type SessionSnapshot = Omit<HerdrSnapshot, "panes" | "workspaces"> & {
   panes: HerdrPane[];
   workspaces: HerdrWorkspace[];
+  logout_warning?: LogoutWarning;
   /** Random per bridge start and observed herdr socket/marker replacement, independently per PC. */
   finish_epoch?: string;
   /**
@@ -447,6 +456,12 @@ export type { DevicePairedEvent, DevicePairedSeenEvent, DeviceRemovedEvent, Pair
  *  GET    /api/pane/btw?pane_id=        -> OmpBtwHistory (the side conversations an OMP pane's session
  *         saved with /btw, newest first, under hard caps; `more` when a cap left some out; empty for any
  *         other pane or one without any)
+ *  POST   /api/pane/side-question { pane_id, question, thread? } -> SideQuestionAnswer (a side question, the chat's
+ *         `/btw`: asked of a copy of the pane's conversation (Claude Code, Codex, OmO), or through agy's own /btw; the
+ *         conversation itself is not changed. `thread`: a follow-up in the side conversation an answer named.
+ *         422 side_question_unsupported for an agent with no such way, 409 side_question_busy while too many are
+ *         asked at once, 410 side_question_gone for a thread thrown away)
+ *  POST   /api/pane/side-question/close { thread } -> { ok: true } (the card closed: its copy is thrown away)
  *  GET    /api/pane/model?pane_id=      -> PaneModelState (shared/pane-model.ts: the models and reasoning efforts
  *         the pane's agent offers and runs, read from it as data: an ACP child, a Codex on Ovis's own server, an
  *         OmO terminal; 404 no_model_control for any other pane)
@@ -931,6 +946,31 @@ export interface OmpBtwHistory {
   more: boolean;
 }
 
+/** POST /api/pane/side-question */
+export interface SideQuestionRequest {
+  pane_id: string;
+  question: string;
+  /** a follow-up in the side conversation an earlier answer named */
+  thread?: string;
+}
+
+/**
+ * The answer to a side question. `via`: `fork`, a copy of the conversation asked and thrown away; `agent`, the agent's
+ * own side question (agy's /btw); `summary`, a new conversation given a short summary of this one (agy when its
+ * terminal cannot take /btw now).
+ */
+export interface SideQuestionAnswer {
+  answer: string;
+  via: "fork" | "agent" | "summary";
+  /**
+   * the side conversation kept for follow-ups until the card closes, 30 minutes pass without a question, the server
+   * keeps more than eight (the one asked longest ago goes, its card open or not: its next follow-up is answered 410), or
+   * the server starts again; null where none is kept, the copy thrown away as soon as it answered. A client from before
+   * this field reads none.
+   */
+  thread?: string | null;
+}
+
 /** How far a pane's plan has got, for the sidebar: `current` names the step in progress. */
 /** The keeper's hold a person's Stop set on an ACP child, as the release route takes it back. */
 export interface AcpHold { child_id: string; generation: number }
@@ -1282,7 +1322,7 @@ export interface PromptAnswer {
  *    | watch {pane_id, cols, rows} | unwatch {pane_id} | conversation-watch {pane_id, enabled, detached?}
  *    | prompt-watch {pane_id, enabled} | insert {id, pane_id, text}
  *  Server -> client frames: snapshot | pty-data | pty-exit | pane-geometry | role-ack
- *    | pane-status | pane-exited | session-changed | conversation-changed | prompt-changed | secret-result
+ *    | pane-status | pane-exited | terminals-lost | session-changed | conversation-changed | prompt-changed | secret-result
  *    | insert-result | input-result | watch-data | watch-end | error
  *
  *  attach {flow_control:"ack"} opts into per-subscription output credit.
@@ -1470,6 +1510,14 @@ export type ClientMessage =
    * and drops a socket that stays silent: a half-open one still reads OPEN in the browser. A remote
    * PC's socket relays it unchanged, so the remote server's snapshot decides whether it is sent. */
   | { type: "ping"; id: number }
+  /** feature "browser-control": take an agent's tab of the browser this PC runs for its agents from its agent, or give
+   * it back; its agent's commands wait meanwhile. A tab not given back goes back after a minute without input, or when
+   * this connection ends. Every connection hears a `browser-control` when its holder changes; refused with an error
+   * `browser_busy` (someone else holds it), `browser_tab_gone`, or `browser_refused` (a connection that may not type,
+   * or one the open LAN or Portal let in) */
+  | { type: "browser-control"; tab: string; action: "take" | "give" }
+  /** feature "browser-control": the holder's input in the tab (shared/browser-input.ts); `browser_not_held` without the tab */
+  | { type: "browser-input"; tab: string; input: BrowserInput }
   /** device table T57 (feature "account-opens-all/1"): this row has seen the notices up to `seq`; it decides nothing */
   | NoticeSeen
   /** device table T51, T53 (feature "account-opens-all/1"): "It's me", or "Not me" with its signed blocks, for one notice */
@@ -1526,7 +1574,25 @@ export interface ClientConnectionTrace {
  * table P10, P15, T57). Only then may the server send `device-notice` and `device-notice-replay`, and only then does a
  * client send `notice-seen` and `notice-answer`.
  */
-export type ServerFeature = typeof ACCOUNT_OPENS_ALL_CAPABILITY | "submit" | "pending-input" | "pending-hold" | "agent-queue" | "pending-agent-queue" | "codex-agent-queue" | "codex-capacity-retry" | "secret-input" | "input-ready" | "take-over" | "watch" | "conversation-watch" | "ping" | "terminal-insert" | "agent-only" | "machine-events" | "terminal-history" | "terminal-modes" | "input-receipt" | "conversation-search" | "conversation-watch-detached" | "prompt-watch" | "secret-prompts-2" | "secret-prompts-3" | "fap-events";
+export type ServerFeature = typeof ACCOUNT_OPENS_ALL_CAPABILITY | "submit" | "pending-input" | "pending-hold" | "agent-queue" | "pending-agent-queue" | "codex-agent-queue" | "codex-capacity-retry" | "secret-input" | "input-ready" | "take-over" | "watch" | "conversation-watch" | "ping" | "terminal-insert" | "agent-only" | "machine-events" | "terminal-history" | "terminal-modes" | "input-receipt" | "conversation-search" | "conversation-watch-detached" | "prompt-watch" | "secret-prompts-2" | "secret-prompts-3" | "fap-events"
+  | ServerBrowserFeature
+  /** a person may take an agent's tab of that browser: `browser-control` and `browser-input` */
+  | "browser-control";
+
+/**
+ * `server-browser`: the PC runs a browser of its own for its agents (server/browser-host/host.ts): Settings offers it as
+ * the desktop app's built-in one. `server-browser-download`: it would, but has no Chrome or Edge, so Settings offers
+ * its owner Chrome for Testing to download (POST /api/browser/chrome, server/browser-host/download.ts); once that is
+ * in, the PC lists `server-browser` instead in a new `features` frame.
+ */
+export type ServerBrowserFeature = "server-browser" | "server-browser-download";
+
+/** how the download of Chrome for Testing goes (GET and POST /api/browser/chrome): idle again once it is in, or failed with why */
+export type ChromeDownloadState =
+  | { state: "idle" }
+  | { state: "downloading"; received: number; total: number }
+  | { state: "installing" }
+  | { state: "failed"; error: string };
 
 export type ServerMessage =
   | { type: "machine-event"; event: MachineEvent }
@@ -1597,7 +1663,7 @@ export type ServerMessage =
   | { type: "secret-result"; id: number; pane_id: string; ok: boolean; code?: string }
   /** agent-status push for ANY pane, attached or not (server-side status collector) */
   | { type: "pane-status"; pane_id: string; agent_status: AgentStatus; finish_id?: number; finish_epoch?: string; /** a pane's running background tasks (OmO's, or a Claude Code pane's subagents and commands), when the frame is about them: it changes no status */ background_tasks?: number; /** every frame says it: absent, the pane does not wait on its turn's background work */ background_wait?: true; /** a pane's plan, when the frame is about it (null: it keeps none now); it changes no status */ plan?: PlanSummary | null; /** a pane's context, when the frame is about it (null: none reported now); it changes no status */ context?: PaneContext | null; /** the hub's time of this status change (HerdrPane.changed_at), when the frame changes the status */ changed_at?: number }
-    & SidebarWorkHint
+    & SidebarWorkHint & { core_status_time?: CoreStatusTime }
   /** Native transcript invalidation for an interested attached pane; signature is opaque, not a REST ETag. Refetch the existing conversation endpoint. */
   | { type: "conversation-changed"; pane_id: string; signature: string }
   /** the prompt on a watched pane's screen (`prompt-watch`) opened, closed or became another one: read GET /api/pane/prompt
@@ -1607,6 +1673,12 @@ export type ServerMessage =
   | { type: "fap"; line: Record<string, unknown> }
   /** a pane's process exited (pushed even when nobody is attached to it) */
   | { type: "pane-exited"; pane_id: string }
+  /**
+   * herdr-core's holder died and took every terminal's program with it (most often the OS ran out of memory and
+   * killed it): one notice for the PC instead of a `pane-exited` per pane. Kept terminals come back as shells in
+   * place. Older bridges never send it; older clients ignore it.
+   */
+  | { type: "terminals-lost" }
   /** session structure changed (pane created/closed): refetch /api/session */
   | { type: "session-changed" }
   /**
@@ -1636,6 +1708,13 @@ export type ServerMessage =
    * (device table T51, T60). Only `applied` and `already_applied` are done
    */
   | { type: "notice-answer-result"; id: string; receipts: readonly BlockReceipt[] }
+  /** feature "browser-control": who holds an agent's tab of this PC's own browser now, sent to every connection when it changes */
+  | { type: "browser-control"; tab: string; holder: "you" | "other" | null }
+  /** feature "browser-control": the tab's selected text, the answer to the holder's `copy` */
+  | { type: "browser-copied"; tab: string; text: string }
+  /** feature "browser-control": the tab's page opened a file chooser while this connection held it. The device picks
+   * files and sends them under `ticket` (server/browser-host/routes.ts), at most 200 MB in all */
+  | { type: "browser-file-chooser"; tab: string; ticket: string; multiple: boolean }
   /** `pane_id` names the pane an error is about, when it is about one (`attach_held`) */
   | { type: "error"; code: string; message: string; pane_id?: string };
 

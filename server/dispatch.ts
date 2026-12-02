@@ -12,7 +12,7 @@ import type { OrderSequence } from "./order-sequence.ts";
 import type { HealthAuth, ObservedIngress, SecuritySummary, SessionSnapshot } from "../shared/protocol.ts";
 import { DEFAULT_PORT } from "../shared/protocol.ts";
 import type { Machine } from "../shared/machines.ts";
-import { authClient, deviceAuthorizationValue, deviceCookieValue, bearerMatches, handleAuthRequest, isAuthenticated, isSecureRequest, parseCookies, presentedToken, presentedTokenHeld, recordPresentedTokenFailure, requiresAuth, unauthorizedJson } from "./auth.ts";
+import { authClient, deviceAuthorizationValue, deviceCookieValue, bearerMatches, handleAuthRequest, isAuthenticated, isSecureRequest, parseCookies, presentedToken, presentedTokenHeld, recordPresentedTokenFailure, requiresAuth, unauthorizedJson, windowSecretMatches } from "./auth.ts";
 import { bindScope, cameThroughProxy, decideAccess, decideMachineAccess, forwardingHeaders, inTailnet, isLoopbackAddress, isServeOwnerRequest, lanExposed, machineForwardingHeaders, observedIngress, ownerAccess } from "./access.ts";
 import { type DeviceStore, handleDeviceRequest, newStreamKey, streamCookie, streamKeys, type DeviceMatch } from "./devices.ts";
 import { handlePreferencesRequest, type PreferenceStore } from "./preferences.ts";
@@ -28,6 +28,8 @@ import { handlePlanRequest } from "./plan-routes.ts";
 import { handleArtifactsRequest } from "./claude-artifacts.ts";
 import { handleBtwRequest } from "./omp-btw.ts";
 import { CODEX_MANUAL_PATH, handleCodexManualRequest } from "./codex-manual.ts";
+import { catalogLocate, handleSideQuestionRequest } from "./side-question.ts";
+import { personTypedInto } from "./agent-tools/launch.ts";
 import { AGENT_MODELS_PATH } from "../shared/agent-models.ts";
 import { AGENT_MODEL_PROBE_MS } from "./agent-model-probe.ts";
 import { createAgentModelsHandler } from "./agent-models.ts";
@@ -35,7 +37,7 @@ import { AGENT_CATALOG, catalogPlatform } from "../shared/agent-catalog.ts";
 import { handlePaneModelRequest, paneModelControl } from "./pane-model.ts";
 import { terminalModelReason } from "./agent-tools/drivers/terminal-model.ts";
 import { paneTranscript } from "./conversation.ts";
-import { ConversationUnavailable } from "./conversation-shared.ts";
+import { ConversationNotStarted, ConversationUnavailable } from "./conversation-shared.ts";
 import type { ShellAgentLocator } from "./shell-agent.ts";
 import { handleAgentsRequest } from "./agents-routes.ts";
 import type { AgentDetector } from "./agent-catalog-detect.ts";
@@ -47,7 +49,7 @@ import { handleFileRequest } from "./file-routes.ts";
 import { handleMachineFileRequest } from "./herdr-core/machine-files.ts";
 import { paneContext } from "./pane-context.ts";
 import { BACKGROUND_AGENT_PATH, handleBackgroundAgentRequest } from "./background-agent.ts";
-import { paneGet, ping } from "./herdr/client.ts";
+import { agentPrompt, HerdrError, paneGet, ping } from "./herdr/client.ts";
 import { version } from "../package.json";
 import { RUNTIME_MOVE_PATH, RUNTIME_MOVE_ROUTE } from "./runtime-move.ts";
 import type { StopRefusal } from "./runtime-move-service.ts";
@@ -91,7 +93,7 @@ import { handleMemoryRequest } from "./memory/routes.ts";
 import { BRIDGE_PROTOCOL } from "../shared/machines.ts";
 import { bridgeIdentity } from "./bridge.ts";
 import { discoverHerdrSessions } from "./herdr-discovery.ts";
-import { ACCOUNT_PC_OWNER_ONLY, accountRoster, handleMachineRequest, nonCanonicalPath, slowMachinePath, type EventStreamBudget } from "./machine-api.ts";
+import { ACCOUNT_PC_OWNER_ONLY, accountRoster, handleMachineRequest, nonCanonicalPath, slowMachinePath, WINDOW_PC_PATH, windowPcOnly, type EventStreamBudget } from "./machine-api.ts";
 import { machinePairingEvents, remotePairingEvents } from "./machine-pairing-events.ts";
 import { handleJoinSeen, JOIN_SEEN_PATH, type JoinNotices, type JoinViewer } from "./join-notices.ts";
 import { handleSessionHistoryRequest, handleSessionResumeRequest, SESSION_HISTORY_PATH, SESSION_RESUME_PATH } from "./session-history-routes.ts";
@@ -109,6 +111,10 @@ import type { UsageLoginService } from "./usage-login.ts";
 import type { UsageService } from "./usage.ts";
 import type { VoiceService } from "./voice.ts";
 import type { MemoryStore } from "./memory/store.ts";
+import type { ServerBrowser } from "./browser-host/host.ts";
+import { handleServerBrowserRequest, SERVER_BROWSER_FILES, type ChromeDownloadService } from "./browser-host/routes.ts";
+import { DIRECT, LIVE_PATH, RELAY } from "./browser-host/live.ts";
+import { LiveProxy, liveTarget } from "./browser-host/live-proxy.ts";
 
 type PortalStartup = { ok: true } | { ok: false; error: unknown };
 
@@ -122,6 +128,8 @@ export interface RequestServices {
   readonly bridgeToken: string;
   readonly bootId: string;
   readonly devices: DeviceStore;
+  /** the desktop app's per-launch secret for its own window (shared/machines.ts WINDOW_SECRET_ENV); empty when none */
+  readonly windowSecret: string;
   /** the joins no window of this PC has seen yet (server/join-notices.ts) */
   readonly joins: JoinNotices;
   readonly accountMailbox: AccountMailbox;
@@ -162,6 +170,10 @@ export interface RequestServices {
   readonly voice: VoiceService;
   /** Settings → Memory's notes for agents (server/memory/store.ts) */
   readonly memory: MemoryStore;
+  /** the browser this PC runs for its agents (server/browser-host/host.ts), null without one */
+  readonly serverBrowser: ServerBrowser | null;
+  /** Chrome for Testing for this PC's own browser where it has no Chrome or Edge (browser-host/download.ts) */
+  readonly chromeDownload?: ChromeDownloadService | null;
   readonly browserSnapshot: <S extends SessionSnapshot>(snapshot: S) => S;
   readonly core: ReturnType<typeof createCore>;
   readonly seen: SeenStore;
@@ -233,7 +245,7 @@ function agentModelsHandler(detector: AgentDetector): ReturnType<typeof createAg
 
 export async function handleRequest(request: Request, ctx: ServerContext): Promise<Response | undefined> {
   const { options, hostname, token, bridgeToken, bootId, devices, preferences, herdrSidebar, identityOf, serveOnly, portalGuards, shellAgents, agentDetector, agentOffered, agentInstaller, openCodeState, approvals, acp, cliProxyRoutes, usageLogin, usage, voice, browserSnapshot, core, seen, piReader, orderSequence, clientConnectionLog, requestLog, portalStartupResult, portalStartup } = ctx.services;
-  const { sidecar, serialize, push, alertWebhook, logPushError, omo, claudeAgents, opencodeAgents, codexTasks, taskAgents, plans, clientSnapshot, machines, broadcastAll, collector, queueFirstMessage, askFirstMessage } = core;
+  const { sidecar, serialize, push, alertWebhook, logPushError, omo, gjc, claudeAgents, opencodeAgents, codexTasks, taskAgents, plans, clientSnapshot, machines, broadcastAll, collector, queueFirstMessage, askFirstMessage } = core;
   return requestLog.handle(request, async (headers) => {
   if (options.profile === "machine") wordHerdrFailures(machineFailure, machineLayoutReason);
   const startup = portalStartupResult ?? await portalStartup;
@@ -245,6 +257,19 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   const url = new URL(request.url);
   let { pathname } = url;
   const relayPeer = ctx.peer.kind === "relay" ? ctx.peer.device : undefined;
+  const windowPcAction = WINDOW_PC_PATH.exec(pathname)?.[1];
+  const machineAsked = /^\/api\/machines\/([^/]+)(?:\/|$)/.exec(pathname)?.[1];
+  const mutating = !["GET", "HEAD", "OPTIONS"].includes(request.method);
+  // A relay principal is never the own window. Answer these before the account row's narrower route gate.
+  if (relayPeer && windowPcAction) {
+    setRequestRoute(pathname);
+    return windowPcOnly();
+  }
+  // the account PCs the own window opened are its alone: another device neither drives nor reads them
+  if (relayPeer && machineAsked !== undefined && machines?.ownWindowDrives(machineAsked)) {
+    setRequestRoute("window-pc-refusal");
+    return windowPcOnly();
+  }
   const accountRefusal = accountDispatchRefusal(request, ctx);
   if (accountRefusal !== null) return accountRefusal;
   // the machine profile on TCP: its liveness for every caller; no credential or header of the request is read
@@ -265,7 +290,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   // the same server runs the move to herdr-core here for the person on its side (docs/runtime-move.md,
   // "On another PC"); each move route still asks for the app's own header and no query (updateRequestAllowed)
   const bridgeMovePath = RUNTIME_MOVE_ROUTE.test(pathname);
-  const bridgePath = pathname === "/api/bridge" || pathname === "/api/session" || pathname === SESSION_HISTORY_PATH || pathname === SESSION_RESUME_PATH || pathname === "/api/agents" || pathname === "/api/agent-catalog" || pathname === INSTALL_PATH || pathname === SIGN_IN_PATH || pathname === "/api/agent/rename" || pathname === "/api/agent/commands" || pathname === "/api/integrations" || (pathname === "/api/system" && request.method === "GET") || pathname === "/api/usage/statusline" || pathname === "/api/plugins/actions" || pathname === "/api/plugin/action" || pathname.startsWith("/api/pane/") || pathname.startsWith("/api/workspace/") || pathname.startsWith("/api/worktree/") || pathname.startsWith("/api/tab/") || pathname === "/api/layout/ratio" || pathname.startsWith("/api/fs/") || pathname === "/ws" || bridgeUpdatePath || bridgeMovePath;
+  const bridgePath = pathname === "/api/bridge" || pathname === "/api/session" || pathname === SESSION_HISTORY_PATH || pathname === SESSION_RESUME_PATH || pathname === "/api/agents" || pathname === "/api/agent-catalog" || pathname === INSTALL_PATH || pathname === SIGN_IN_PATH || pathname === "/api/agent/rename" || pathname === "/api/agent/commands" || pathname === "/api/integrations" || (pathname === "/api/system" && request.method === "GET") || pathname === "/api/usage/statusline" || pathname === "/api/plugins/actions" || pathname === "/api/plugin/action" || pathname.startsWith("/api/pane/") || pathname.startsWith("/api/workspace/") || pathname.startsWith("/api/worktree/") || pathname.startsWith("/api/tab/") || (request.method === "GET" && (pathname.startsWith("/api/browser/tabs") || pathname.startsWith("/api/browser/results") || pathname === LIVE_PATH)) || ((request.method === "PUT" || request.method === "POST") && SERVER_BROWSER_FILES.test(pathname)) || pathname === "/api/layout/ratio" || pathname.startsWith("/api/fs/") || pathname === "/ws" || bridgeUpdatePath || bridgeMovePath;
   const ip = relayPeer === undefined ? ctx.requestIP(request) : null;
   const loopback = ip !== null && isLoopbackAddress(ip.address);
   const forwarded = relayPeer === undefined && cameThroughProxy(request.headers);
@@ -344,6 +369,17 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   // this PC's own window may still read the lock and ask for an unlock: both only ask the screen, which grants
   // (on a PC with an access token, that window comes in with the token: the same window, loopback and not forwarded)
   const ownWindow = access.level === "full" && (access.via === "local" || (access.via === "token" && loopback && !forwarded));
+  // the desktop app's own window, by the secret it started this server with: any other program on this PC reaches
+  // loopback too, so only this opens, signs for, drives and lists the account PCs that window opened
+  const windowCredential = ownWindow && windowSecretMatches(request, ctx.services.windowSecret);
+  if (!windowCredential && machineAsked !== undefined && machines?.ownWindowDrives(machineAsked) === true) {
+    setRequestRoute("window-pc-refusal");
+    return windowPcOnly();
+  }
+  if (!windowCredential && windowPcAction) {
+    setRequestRoute(pathname);
+    return windowPcOnly();
+  }
   // who is told of a join that waits to be seen, and may mark it seen (server/join-notices.ts shownTo)
   const joinViewer: JoinViewer = { ownWindow, since: access.level === "full" && access.device ? devices.addedAt(access.device.id) : undefined };
   // a lock or unlock is asked only from this PC's own window: any other is told so, before any other refusal (S36-1)
@@ -416,7 +452,6 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   const readOnly = access.level === "full" && access.role === "watch";
   // who started a followed sign-in: only that device (or that signed-in browser) reaches it again
   const loginOwner = access.level === "full" ? (access.device ? `device:${access.device.id}` : `${access.via}:${access.login ?? ""}`) : null;
-  const mutating = !["GET", "HEAD", "OPTIONS"].includes(request.method);
   if (pathname.startsWith("/api/") && mutating && !sameOrigin(request)) {
     setRequestRoute("origin-refusal");
     return jsonResponse({ error: { code: "invalid_origin", message: "Use controls from this app" } }, 403);
@@ -513,6 +548,10 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     setRequestRoute("owner-refusal");
     return jsonResponse({ error: { code: "owner_only", message: "Add this PC to your account on this PC itself." } }, 403);
   }
+  if (pathname === "/api/account/approval" && (!ownWindow || funnel || forwarded || ctx.peer.kind === "relay")) {
+    setRequestRoute("owner-refusal");
+    return jsonResponse({ error: { code: "owner_only", message: "Use this PC's own window." } }, 403);
+  }
   if (pathname === "/api/account/move" && (!ownWindow || funnel)) {
     setRequestRoute("owner-refusal");
     return jsonResponse({ error: { code: "owner_only", message: "Move this PC from its own window." } }, 403);
@@ -606,11 +645,31 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
         return jsonResponse(roster, 200, { "cache-control": "no-store" });
       } catch (error) { return machineReadError(error, options.machineEngine ?? "herdr", engineRefusal); }
     }
+    // another PC's browser cards, as this PC's own: a device of this PC's sees them, an open install or Portal does not
+    if (/^\/api\/machines\/[^/]+\/browser\//.test(pathname) && !bridgeAuthorized && (access.level !== "full" || access.via === "open" || access.via === "portal")) {
+      setRequestRoute("/api/browser");
+      return jsonResponse({ error: { code: "forbidden", message: "Only a device of this PC's sees its browser" } }, 403);
+    }
+    // a download's bytes are a file of that PC: never to a device that only watches
+    if (readOnly && /^\/api\/machines\/[^/]+\/browser\/results\//.test(pathname)) return jsonResponse({ error: { code: "read_only", message: "this device can only watch" } }, 403);
     if (!machines) return jsonResponse({ error: { code: "bridge_only", message: "Manage PCs on the connection server" } }, 404);
+    // another PC's tab as it changes: a socket to that PC's own live path, carried as it is (browser-host/live-proxy.ts)
+    const liveOn = /^\/api\/machines\/([^/]+)\/browser\/live$/.exec(pathname)?.[1];
+    if (liveOn !== undefined && liveOn !== "local") {
+      setRequestRoute("/api/browser");
+      if (!sameOrigin(request)) return jsonResponse({ error: { code: "invalid_origin", message: "Use the browser from this app" } }, 403);
+      const endpoint = machines.endpoint(liveOn);
+      if (!endpoint) return jsonResponse({ error: { code: "machine_unavailable", message: "This PC is disconnected" } }, 404);
+      // ended as /ws is when a lock or a blocked tailnet node refuses what let it in
+      const data = connectionData({ deviceId: access.level === "full" ? access.device?.id : undefined, readOnly, ...(untilRefused ? { untilLock: untilRefused } : {}) });
+      data.browserLive = new LiveProxy(liveTarget(endpoint.url, url.search, ctx.peer.kind === "relay"), endpoint.token, ctx.peer.kind === "relay");
+      const upgraded = ctx.upgrade(request, { data });
+      return upgraded ? undefined : new Response("websocket upgrade required", { status: 426 });
+    }
     if (pathname.startsWith("/api/machines/local/")) {
       if (!sameOrigin(request) || (request.method !== "GET" && request.headers.get("x-herdr-machine") !== "1")) return jsonResponse({ error: { code: "invalid_origin", message: "Use PC controls from this app" } }, 403);
       pathname = pathname.replace("/api/machines/local/", "/api/");
-      if (!/^\/api\/(session|agents|agent-catalog$|agent-catalog\/(?:install|sign-in)$|integrations|pane\/|workspace\/|worktree\/|tab\/|layout\/ratio$|agent\/(?:rename|commands)$|plugins\/actions$|plugin\/action$|sessions\/(?:history|resume)$)/.test(pathname)) return badRequest("invalid_route", "Unknown PC endpoint");
+      if (!/^\/api\/(session|agents|agent-catalog$|agent-catalog\/(?:install|sign-in)$|integrations|pane\/|workspace\/|worktree\/|tab\/|layout\/ratio$|agent\/(?:rename|commands)$|plugins\/actions$|plugin\/action$|sessions\/(?:history|resume)$|browser\/tabs(?:\/[A-Za-z0-9_-]{1,64}\/(?:picture|files(?:\/\d{1,2})?))?$|browser\/results(?:\/[A-Za-z0-9_-]{1,64})?$|browser\/live$)/.test(pathname)) return badRequest("invalid_route", "Unknown PC endpoint");
       url.pathname = pathname;
     } else {
       // a worktree made with an agent waits on git and then agent.start, up to 150 s on the PC, and a
@@ -618,7 +677,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       // a move's install there is waited for 200 s (machine-api.ts), and so is that PC's comparison with another PC of
       // the account (it holds it 180 s): this connection is held a little longer still
       const machinePathAsked = pathname.split("/").slice(4).join("/");
-      ctx.timeout(request, pathname === "/api/machines/events" ? 0 : machinePathAsked === "runtime/move/install" || machinePathAsked === "machines/relay/account/pair" ? 210 : slowMachinePath(machinePathAsked) || pathname === "/api/machines/relay/account/pair" ? 180 : 80);
+      ctx.timeout(request, pathname === "/api/machines/events" || windowPcAction === "signs" ? 0 : machinePathAsked === "runtime/move/install" || machinePathAsked === "machines/relay/account/pair" ? 210 : slowMachinePath(machinePathAsked) || pathname === "/api/machines/relay/account/pair" ? 180 : 80);
       const deviceId = access.level === "full" ? access.device?.id : undefined;
       // Tabs opening at once each get a cookie of their own name; a later pairing carries all of them.
       const presentedKeys = streamKeys(request);
@@ -630,7 +689,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
       const endsWith = deviceId ? (close: () => void) => devices.onRevoke(deviceId, close) : openAccess ? (close: () => void) => devices.endWithGate(close) : portalRecheckMs !== undefined ? (close: () => void) => { const timer = setTimeout(close, portalRecheckMs); return () => clearTimeout(timer); } : undefined;
       // and with a lock, when what let it in is a grant the lock refuses, or with a block of the tailnet node it came from
       const ends = untilRefused === undefined ? endsWith : (close: () => void) => { const stops = [untilRefused(close), endsWith?.(close)]; return () => { for (const stop of stops) stop?.(); }; };
-      const response = await handleMachineRequest(request, machines, ends, preferences, readOnly, herdrSidebar, seen, pairings, ctx.relayBodyBudget, ownerAccess(access), ctx.services.safetyLog !== null, devices, relayPeer !== undefined && devices.isAccountRow(relayPeer.id), ctx.port);
+      const response = await handleMachineRequest(request, machines, ends, preferences, readOnly, herdrSidebar, seen, pairings, ctx.relayBodyBudget, ownerAccess(access), ctx.services.safetyLog !== null, devices, relayPeer !== undefined && devices.isAccountRow(relayPeer.id), ctx.port, windowCredential);
       response.headers.set("cache-control", "no-store");
       if (issuedKey !== null && response.ok) response.headers.append("set-cookie", streamCookie(issuedKey, isSecureRequest(request)));
       return response;
@@ -646,6 +705,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     const commandBrowser = browser && RECEIPT_RESUME_ID.test(browser) ? browser : undefined;
     if (machineId && machineId !== "local") {
       if (access.level === "none") return unauthorizedJson(access.reason);
+      if (!windowCredential && machines?.ownWindowDrives(machineId)) return windowPcOnly();
       if (!machines?.endpoint(machineId)) return jsonResponse({ error: { code: "machine_offline", message: "This PC is disconnected" } }, 503);
       // whose receipts these are: the paired device, else the Portal user or Tailscale login the request proved
       const principal = deviceId !== undefined ? JSON.stringify(["device", deviceId])
@@ -653,10 +713,13 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
         : access.login !== undefined ? JSON.stringify(["tailscale", access.login.toLowerCase()]) : undefined;
       let relay: MachineRelay | undefined;
       try {
-        relay = new MachineRelay(machines, machineId, readOnly, browserSnapshot,
-          (browser) => ctx.services.relayReceiptIds.scope(machineId, principal, browser), commandBrowser);
+        const watch = readOnly;
+        // whoever the open LAN or Portal let in takes no agent's browser tab there, as here (server/core/browser-control.ts)
+        const takesTabs = !(access.level === "full" && access.via === "open") && portalRecheckMs === undefined;
+        relay = new MachineRelay(machines, machineId, watch, browserSnapshot,
+          (browser) => ctx.services.relayReceiptIds.scope(machineId, principal, browser), commandBrowser, takesTabs);
         await relay.ready;
-        const upgraded = ctx.upgrade(request, { headers, data: connectionData({ relay, deviceId, readOnly, ...(access.level === "full" && access.via === "open" ? { open: true } : {}), ...recheck, ...(untilRefused ? { untilLock: untilRefused } : {}) }) });
+        const upgraded = ctx.upgrade(request, { headers, data: connectionData({ relay, deviceId, readOnly: watch, ...(access.level === "full" && access.via === "open" ? { open: true } : {}), ...recheck, ...(untilRefused ? { untilLock: untilRefused } : {}) }) });
         if (upgraded) return undefined;
         relay.close();
       } catch { relay?.close(); return new Response("remote websocket unavailable", { status: 502 }); }
@@ -683,6 +746,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     const openAccess = access.level === "full" && access.via === "open";
     const machineEvents = useMachineEvents ? {
       manager: machines, preferences, herdrSidebar, seen,
+      ...(windowCredential ? {} : { hidden: (id: string) => machines.ownWindowDrives(id) }),
       pairings: machinePairingEvents(ctx, access, keys, joinViewer),
     } : undefined;
     const managedReceipts = options.bridgeOnly === true && ctx.peer.kind !== "relay" && bearerMatches(request, token);
@@ -777,6 +841,32 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   if (pathname === "/api/cliproxy" || pathname.startsWith("/api/cliproxy/")) { ctx.timeout(request, 60); return cliProxyRoutes.handle(request); }
   // a long clip can keep the provider silent past Bun's 10 s idle limit before the first line
   if (pathname === "/api/voice" || pathname.startsWith("/api/voice/")) { ctx.timeout(request, 120); return handleVoiceRequest(request, pathname, voice); }
+  // the right panel's cards of this PC's own browser: a device that only watches sees them, an open install or Portal does not;
+  if (pathname.startsWith("/api/browser/")) {
+    setRequestRoute("/api/browser");
+    // the connection server asks for another PC's cards with that PC's bridge token (machine-api.ts)
+    if (!bridgeAuthorized && (access.level !== "full" || access.via === "open" || access.via === "portal")) return jsonResponse({ error: { code: "forbidden", message: "Only a device of this PC's sees its browser" } }, 403);
+    // a download's bytes are a file of this PC: never to a device that only watches
+    if (readOnly && pathname.startsWith("/api/browser/results/")) return jsonResponse({ error: { code: "read_only", message: "this device can only watch" } }, 403);
+    // a tab as it changes, on a socket of its own: through the relay, few small pictures (server/browser-host/live.ts)
+    if (pathname === LIVE_PATH) {
+      // as /ws: a page of another site never opens it, whatever let its visitor in
+      if (!sameOrigin(request)) return jsonResponse({ error: { code: "invalid_origin", message: "Use the browser from this app" } }, 403);
+      const tab = url.searchParams.get("tab") ?? "";
+      const browser = ctx.services.serverBrowser;
+      if (browser === null || !browser.enabled || !/^[A-Za-z0-9_-]{1,64}$/.test(tab)) return jsonResponse({ error: { code: "no_server_browser", message: "This PC runs no browser of its own" } }, 404);
+      // through the relay, here or at the PC that carried the watch to this one (live-proxy.ts liveTarget): the relay's limits
+      const relayed = ctx.peer.kind === "relay" || url.searchParams.get("limits") === "relay";
+      // a PC carrying the watch acks each picture as it delivers it (live-proxy.ts), within the relay's limits
+      const viewer = browser.viewer(tab, relayed ? { ...RELAY, ack: url.searchParams.get("acks") === "carrier" } : DIRECT);
+      // ended as /ws is when a lock or a blocked tailnet node refuses what let it in
+      const data = connectionData({ deviceId: access.level === "full" ? access.device?.id : undefined, readOnly, ...(untilRefused ? { untilLock: untilRefused } : {}) });
+      data.browserLive = viewer;
+      const upgraded = ctx.upgrade(request, { data });
+      return upgraded ? undefined : new Response("websocket upgrade required", { status: 426 });
+    }
+    return handleServerBrowserRequest(request, pathname, ctx.services.serverBrowser, ctx.services.chromeDownload ?? null, ownerAccess(access));
+  }
   // Settings → Memory: every change is a person's on a screen; the bridge token never reaches it (not a bridge path)
   if (pathname === "/api/memory" || pathname.startsWith("/api/memory/")) {
     const by = access.level !== "full" ? "unknown" : access.device ? `device:${access.device.id}` : access.via;
@@ -1090,7 +1180,7 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
   const paneResponse = await handlePaneRequest(request, url, pathname, { ...options, approvals, closer: fapWho });
   if (paneResponse) return paneResponse;
 
-  const tasksResponse = await handleTasksRequest(request, url, pathname, { omo, claudeAgents, opencodeAgents, taskAgents, codexTasks, plans });
+  const tasksResponse = await handleTasksRequest(request, url, pathname, { omo, claudeAgents, opencodeAgents, taskAgents, codexTasks, plans, gjc });
   if (tasksResponse) return tasksResponse;
 
   // a GET a watching device may make on purpose: a subagent's prose and tool-call arguments (which can carry file
@@ -1119,6 +1209,33 @@ export async function handleRequest(request: Request, ctx: ServerContext): Promi
     ),
   });
   if (btwResponse) return btwResponse;
+
+  const sideQuestionResponse = await handleSideQuestionRequest(request, pathname, {
+    pane: (paneId) => paneContext(paneId),
+    transcript: (paneId) => paneTranscript(paneId, options.codexHome, undefined, options.devinDbPath, options.opencodeDb, options.hermesHome, options.grokHome, options.museData).catch(
+      (error: unknown) => { if (error instanceof ConversationUnavailable || error instanceof ConversationNotStarted) return null; throw error; },
+    ),
+    codexHome: options.codexHome,
+    // agy's own /btw, typed on the person's send as a chat message is: their FAP child in this pane is theirs from now on
+    terminal: {
+      prompt: async (paneId, text, session) => {
+        // a /btw waiting its turn is typed only into the agy conversation it was asked about
+        const now = await paneTranscript(paneId, options.codexHome).catch(() => null);
+        if (now?.source !== "agy-transcript" || !("agy" in now) || now.agy?.session !== session) throw new Error("the pane no longer runs that agy conversation");
+        // held before the prompt goes, so a parent's queued send cannot slip in; a prompt that typed nothing hands it back
+        const handBack = personTypedInto(paneId);
+        let wrote = false;
+        await agentPrompt(paneId, text, undefined, () => (wrote = true)).catch((error: unknown) => {
+          // nothing went, or herdr answered with a refusal: the prompt was not typed
+          if (!wrote || error instanceof HerdrError && error.fromReply) handBack();
+          throw error;
+        });
+      },
+    },
+    holdOpen: (seconds) => ctx.timeout(request, seconds),
+    locate: catalogLocate(agentDetector),
+  });
+  if (sideQuestionResponse) return sideQuestionResponse;
 
   if (pathname === SESSION_HISTORY_PATH) {
     setRequestRoute(SESSION_HISTORY_PATH);

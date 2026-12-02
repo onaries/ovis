@@ -75,10 +75,12 @@ import {
   ERROR_NOTIFICATION_BODY,
   PERMISSION_NOTIFICATION_BODY,
   paneNotificationTag,
+  pcNotificationTag,
   pushPaneTitle,
   parseAlerts,
   shouldNotifyStatus,
   statusNotificationBody,
+  TERMINALS_LOST_NOTIFICATION_BODY,
 } from "../shared/notify-policy.ts";
 import { cleanLine, isDivider, parsedByPublicPrompt } from "./dialogs/shared.ts";
 import { badRequest, jsonResponse, setRequestRoute } from "./http.ts";
@@ -213,6 +215,8 @@ export interface PushService {
   firstStatus(paneId: string, created: AgentStatus, status: AgentStatus, machineId?: string): Promise<void>;
   onStatus(paneId: string, status: AgentStatus, machineId?: string): Promise<void>;
   onEnded(paneId: string, machineId?: string): Promise<void>;
+  /** every terminal of the PC lost its program at once (herdr-core's holder died): one alert for the PC, as an ended one */
+  onTerminalsLost(machineId?: string): Promise<void>;
   onFailed(paneId: string, machineId?: string, failedBeforeQueuedTurn?: true): Promise<void>;
   mutesChanged(): void;
   settled(): Promise<void>;
@@ -1262,6 +1266,19 @@ export function createPushService(options: PushServiceOptions): PushService {
     viewed() {
       for (const key of [...waiting.keys(), ...hooked.keys()]) callOff(key);
       hooked.clear();
+    },
+
+    async onTerminalsLost(machineId = "local") {
+      const to = [...store().values()].filter((subscription) => {
+        const prefs = subscription.alerts ?? DEFAULT_ALERTS;
+        return alertKindAllowed(prefs, "ended") && alertPcAllowed(prefs, ...pcKeys(machineId));
+      });
+      const hook = options.webhook?.wants("ended") === true;
+      if ((to.length === 0 && !hook) || options.inUse?.()) return;
+      const title = pcKeys(machineId)[0];
+      if (hook) options.webhook!.send({ kind: "ended", title, body: TERMINALS_LOST_NOTIFICATION_BODY, ...(machineId === "local" ? {} : { machine_id: machineId }), current: () => options.inUse?.() !== true });
+      if (to.length === 0) return;
+      await broadcast({ ...(machineId === "local" ? {} : { machine_id: machineId }), pane_id: null, title, body: TERMINALS_LOST_NOTIFICATION_BODY, tag: pcNotificationTag(machineId), kind: "ended" }, "normal", to);
     },
 
     mutesChanged() {

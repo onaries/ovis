@@ -19,6 +19,7 @@ const WRAP_PREVIEW_CODE = "const total = items.reduce(sum, 0);";
 
 export function ChatPage() {
   const { settings, update } = useSettings();
+  // outside the desktop app, which lends its own built-in browser
   const t = useT();
   const touch = useMediaQuery("(pointer: coarse)");
   const filePanelAvailable = useMediaQuery(FILE_PANEL_DOCK_QUERY);
@@ -137,7 +138,6 @@ export function ChatPage() {
   );
 }
 
-/** The desktop app's built-in browser (app/electron/src/browserTabs.ts): only the desktop app offers it. */
 function languageName(names: Intl.DisplayNames | null, tag: string): string {
   try { return names?.of(tag) ?? tag; } catch { return tag; }
 }

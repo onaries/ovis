@@ -57,6 +57,8 @@ const mount = async (machines: Machine[], watching = false) => {
       machines, selectedMachineId: "local", selectedPaneId: null, activity, actions, watching,
       onSelect: () => {}, onNew: () => {}, onSetup: () => {}, onUsageLogin: () => {},
     })));
+  const offline = page.container.querySelector<HTMLButtonElement>('.machine-offline-toggle[aria-expanded="false"]');
+  if (offline) await act(async () => { offline.click(); });
 };
 const recheckButtons = () => [...page.container.querySelectorAll<HTMLButtonElement>("button.machine-recheck")];
 // a PC's menu follows its row and closes once the row has no room in view: happy-dom lays nothing out, so every box gets one
@@ -106,13 +108,18 @@ it("tells a failed ask on the off row, and drops it for good when the PC answers
   const failures = () => [...page.container.querySelectorAll('p[role="alert"]')].map((node) => node.textContent);
   try {
     await mount([local, sshPc({ id: "gw" })]);
-    await act(async () => { recheckButtons()[0]!.click(); });
+    await act(async () => {
+      const [check] = recheckButtons();
+      check?.focus();
+      check?.click();
+    });
     expect(failures()).toEqual([expect.stringContaining("Temporary gateway error")]);
     await page.render(createElement(SettingsProvider, null, createElement(MachineSidebar, {
       machines: [local, sshPc({ id: "gw", state: "connected", error: null })], selectedMachineId: "local", selectedPaneId: null, activity, actions,
       onSelect: () => {}, onNew: () => {}, onSetup: () => {}, onUsageLogin: () => {},
     })));
     expect(failures()).toEqual([]);
+    expect(document.activeElement?.getAttribute("aria-label")).toBe("Collapse HostHatch");
     await page.render(createElement(SettingsProvider, null, createElement(MachineSidebar, {
       machines: [local, sshPc({ id: "gw" })], selectedMachineId: "local", selectedPaneId: null, activity, actions,
       onSelect: () => {}, onNew: () => {}, onSetup: () => {}, onUsageLogin: () => {},
@@ -228,6 +235,15 @@ it("opens a PC's menu from the button a screen reader reads, and leaves a Tailsc
   await act(async () => { header.querySelector<HTMLButtonElement>(".machine-menu-reader")!.click(); });
   expect(document.querySelector(".machine-menu-state")?.textContent).toBe("Connected \u00b7 Direct connection");
   expect(header.querySelector(".machine-title")!.getAttribute("aria-haspopup")).toBeNull();
+});
+
+it("names the PC Remove PC asks about with the tail that tells it from another PC of its name", async () => {
+  await mount([local, sshPc({ id: "d", name: "Box", state: "connected", error: null, server_id: `0105${"a".repeat(28)}` }), sshPc({ id: "e", name: "Box", state: "connected", error: null, server_id: `29c6${"b".repeat(28)}` })]);
+  const title = page.container.querySelectorAll('section[aria-label="PC Box"]')[1]!.querySelector<HTMLButtonElement>("button.machine-title")!;
+  laidOut();
+  await act(async () => { title.dispatchEvent(new page.window.KeyboardEvent("keydown", { key: "F10", shiftKey: true, bubbles: true, cancelable: true }) as unknown as Event); });
+  await act(async () => { document.querySelector<HTMLElement>('[data-item="remove"]')!.click(); });
+  expect(document.querySelector('[role="alertdialog"]')!.textContent).toStartWith("Remove PC Box · 29c6?");
 });
 
 it("opens a PC's menu on Ctrl+click, where no contextmenu comes, without folding the PC", async () => {

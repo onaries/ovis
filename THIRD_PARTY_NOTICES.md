@@ -64,14 +64,6 @@ validation approach from
 The MIT license text below applies. Ovis uses independent server IDs,
 bounded private storage and absent-only response defaults.
 
-## orca accessibility snapshot
-
-`app/electron/src/browserAxTree.ts` adapts the accessibility-tree walk (its role sets and the
-outline it makes) from [stablyai/orca](https://github.com/stablyai/orca),
-`src/main/browser/cdp/snapshots/snapshot-ax-tree-walk.ts`, at revision
-`0854480f88dbc495dc7c2b95dc35844916e4b296`, under MIT, Copyright (c) 2026 Lovecast Inc. The MIT
-license text below applies.
-
 ## Agent of Empires IME rewrite sequences
 
 The dictation hypotheses and SwiftKey word-commit sequences in
@@ -97,7 +89,7 @@ The desktop app (`app/electron`) ships these programs unmodified, downloaded at 
 their official releases and checked against the SHA-256 pinned in `app/electron/scripts/runtimes.ts`.
 None of them is in this repository.
 
-- [herdr-core](https://github.com/herdrdev/herdr-core) 0.1.17 (`hc`), under Apache-2.0, from
+- [herdr-core](https://github.com/herdrdev/herdr-core) 0.1.23 (`hc`), under Apache-2.0, from
   `releases.herdr.dev`. Its `LICENSE` and `THIRD-PARTY-NOTICES` ship beside it, in the app's
   `resources/ovis/licenses/herdr-core/`.
 - [Bun](https://github.com/oven-sh/bun) 1.4.4, under MIT. Its `LICENSE.md` ships beside it, in

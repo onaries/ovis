@@ -77,7 +77,7 @@ export class AcpDriver implements SessionDriver {
     const { client } = child;
     const last = row.turns.at(-1);
     const turn_id = last ? `${row.id}.${last.n}` : null;
-    if (turn !== undefined && turn !== turn_id) return row.turns.some(t => `${row.id}.${t.n}` === turn) ? { outcome: "already_ended", turn_id: String(turn) } : refuse("unknown_session", "Unknown turn.");
+    if (turn !== undefined && turn !== turn_id) return row.turns.some(t => `${row.id}.${t.n}` === turn) ? { outcome: "already_ended", turn_id: String(turn) } : refuse("unknown_session", "Unknown turn.", "no_turn");
     if (row.held || client.terminalReady || client.holdGeneration !== null) return refuse("taken_over", "A person holds this child.");
     if (client.pending().length || client.questions.current) return refuse("waiting_human", "Stopping the turn now would cancel a request a person must answer.");
     if (!client.turn?.running) return { outcome: "already_ended", turn_id };
@@ -104,11 +104,11 @@ export class AcpDriver implements SessionDriver {
     this.turns.forget(child);
     return null;
   }
-  async open({ run, kind, cwd, key, args, regranted }: Launch): Promise<ToolChild | Refusal> {
+  async open({ run, kind, cwd, key, args, regranted, browser }: Launch): Promise<ToolChild | Refusal> {
     const { acp, ledger, runs } = this.options;
     const command = (this.options.resolve ?? resolveHarness)(kind);
     if (!command) return refuse("start_failed", "This harness has no supported ACP adapter.");
-    const launch = { ...command, cwd, env: { ...command.env, OVIS_AGENT_SOCKET: this.options.address, OVIS_AGENT_TOKEN_FILE: key.tokenFile } };
+    const launch = { ...command, cwd, env: { ...command.env, ...browser?.env, OVIS_AGENT_SOCKET: this.options.address, OVIS_AGENT_TOKEN_FILE: key.tokenFile } };
     let started: { id: string } | null = null;
     try {
       const executable = harnessVersionExecutable(kind, command);

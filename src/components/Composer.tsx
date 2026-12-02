@@ -77,7 +77,10 @@ import { composerUsage, formatPercent, formatResetIn, HIGH_PERCENT, isCurrent, m
 import { AgentMark } from "./AgentMark.tsx";
 import { Artifacts } from "./Artifacts.tsx";
 import { OmpBtw } from "./OmpBtw.tsx";
+import { SideQuestions } from "./SideQuestions.tsx";
+import { sideQuestionOf, sideQuestions } from "../lib/sideQuestions.ts";
 import { BackgroundTasks } from "./BackgroundTasks.tsx";
+import { isTaskAgent } from "../../shared/task-agents.ts";
 import { MicButton, VoiceRecordingPill, useDictation } from "./VoiceInput.tsx";
 import { usePaneCommands } from "../lib/usePaneCommands.ts";
 import { useT } from "../lib/i18n.ts";
@@ -198,7 +201,7 @@ export function Composer({
   const activeRef = useRef(active);
   activeRef.current = active;
   const machineId = useMachineId();
-  const { fetchPaneFiles } = useMachineApi();
+  const { fetchPaneFiles, askSideQuestion, closeSideQuestion } = useMachineApi();
   const { settings, resolvedLanguage } = useSettings();
   const mobile = useMediaQuery("(max-width: 640px), (pointer: coarse)");
   const viewOnly = role === "observe";
@@ -1041,6 +1044,19 @@ export function Composer({
     if (composingRef.current) return false;
     if (viewOnly || !connected || uploading || roomless || sending || (text.trim().length === 0 && carried.length === 0)) return false;
     if (terminalTyped?.name === "resume" && onOpenHistory) { setMenuDismissed(true); onOpenHistory(); return true; }
+    // `/btw <question>` asks beside the conversation and never enters it; OMP answers its own /btw in its terminal
+    const side = agent !== null && kind !== "omp" ? sideQuestionOf(text) : null;
+    if (side !== null) {
+      if (carried.length > 0 || attachments.length > 0) { setNote(t("A side question can't carry files or comments.")); return false; }
+      if (!side) { setNote(t("Write your question after /btw.")); return false; }
+      sideQuestions.ask(paneStorageId(machineId, paneId), side, (question, signal, thread) => askSideQuestion(paneId, question, signal, thread),
+        (thread) => { closeSideQuestion(thread).catch((error: unknown) => console.error("side question close", error)); });
+      replaceText("");
+      setCaret(0);
+      caretRef.current = 0;
+      setNote(null);
+      return true;
+    }
     // the pick alone, unchanged: its space only closed the menu here, and OpenCode would send `/new ` as a prompt
     const picked = carried.length === 0 && text === barePick.current && /^\/\S+ $/u.test(text);
     const message = carried.length > 0 ? messageWithComments(carried, text) : picked ? text.trimEnd() : text;
@@ -1116,7 +1132,18 @@ export function Composer({
     return underSendLock(draftKey, () => {
       try { return claim(); } finally { release(); }
     });
-  }, [attachments, carried, commentsKey, connected, dictation.forget, draftKey, forgetErased, machineId, movePlaces, onClaim, onOpenHistory, onSend, releasePreview, roomless, sending, syncPlaces, t, terminalTyped, text, uploading, viewOnly]);
+  }, [agent, askSideQuestion, attachments, closeSideQuestion, carried, commentsKey, connected, dictation.forget, draftKey, forgetErased, kind, machineId, movePlaces, onClaim, onOpenHistory, onSend, paneId, releasePreview, replaceText, roomless, sending, syncPlaces, t, terminalTyped, text, uploading, viewOnly]);
+  /** a side question's answer put in the box, quoted, after what is there: the person sends it, or not */
+  const addToMessage = useCallback((quoted: string) => {
+    const current = textRef.current.trimEnd();
+    const next = current ? `${current}\n\n${quoted}` : quoted;
+    // never cut: a side conversation that does not fit whole leaves the box as it was
+    if (next.length > MAX_COMPOSER_CHARS) { setNote(t("The side conversation does not fit in the box")); return; }
+    setTextAndCaret(next, next.length);
+    // quoted lines go to an agent only: a shell would read `> quote` as a redirect
+    composerDrafts.markAgentOnly(draftKey);
+    textareaRef.current?.focus({ preventScroll: true });
+  }, [draftKey, setTextAndCaret, t]);
   const sendRef = useRef(send);
   sendRef.current = send;
   const connectedRef = useRef(connected);
@@ -1383,8 +1410,9 @@ export function Composer({
   const { model: shownModel, effort: shownEffort } = paneModel.shown;
   const listedModel = paneModel.state?.models.find((choice) => choice.id === shownModel);
   const model = !shownModel ? null : listedModel ? { text: listedModel.label, named: listedModel.label !== shownModel } : reportedModelName(shownModel, paneModel.state?.models ?? []);
-  // a pane whose agent names nothing yet still shows the pill where there is something to say of its model (a read that failed, or why it is picked in its terminal)
-  const modelShown = Boolean(shownModel || shownEffort || paneModel.trouble);
+  // a pane whose agent names nothing yet still shows the pill where there is something to say of its model (a read that
+  // failed, or why it is picked in its terminal) or something to pick (its agent listed choices)
+  const modelShown = Boolean(shownModel || shownEffort || paneModel.trouble || paneModel.state);
   const usageDetail = usageWindows.map((window) => {
     const reset = formatResetIn(window.resets_at, Date.now());
     return `${windowLabel(window)} ${meterText(window, settings.usageCount)}${reset ? ` · ${t("Resets in {time}", { time: reset })}` : ""}`;
@@ -1494,6 +1522,8 @@ export function Composer({
             </div>)}
         </div>
       )}
+
+      <SideQuestions paneId={paneId} readOnly={viewOnly} onAddToMessage={addToMessage} />
 
       <div
         ref={surfaceRef}
@@ -1755,7 +1785,7 @@ export function Composer({
             </button>
           )}
           {dictation.shown && <MicButton dictation={dictation} disabled={viewOnly} />}
-          <BackgroundTasks paneId={paneId} count={backgroundTasks} omo={kind === "omo"} subagents={kind === "claude" || kind === "opencode" || kind === "pi" || kind === "agy" || kind === "codex"} plan={plan} />
+          <BackgroundTasks paneId={paneId} count={backgroundTasks} omo={kind === "omo"} subagents={kind === "claude" || kind === "opencode" || kind === "codex" || isTaskAgent(kind)} plan={plan} />
           {agent === "claude" && <Artifacts paneId={paneId} status={agentStatus} />}
           {agent === "omp" && <OmpBtw paneId={paneId} />}
         </div>

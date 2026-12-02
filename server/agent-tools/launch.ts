@@ -1,10 +1,12 @@
 import { refuse } from "../../shared/harness-tool.ts";
-import { join } from "node:path";
-import { browserToolChoices, browserToolCommand, isBrowserToolAgent, mcpLaunchArgs, mcpLaunchConfig, withBrowserToolArgs } from "../../shared/browser-tools.ts";
-import { coreConnection, hcMachine } from "../herdr-core/runtime.ts";
+import { dirname, join } from "node:path";
+import { BROWSER_TOOL_SERVER, BUILT_IN_BROWSER_TOOL, browserToolChoices, browserToolCommand, isBrowserToolAgent, mcpLaunchArgs, mcpLaunchConfig, takesMcpArgs, withBrowserToolArgs, type BuiltInBrowserLaunch } from "../../shared/browser-tools.ts";
+import { coreConnection, hcMachine, terminalPath } from "../herdr-core/runtime.ts";
+import { paneProofOffered } from "./pane-proof.ts";
 import { capabilities } from "../runtime/capabilities.ts";
 import type { AgentToolHub } from "./hub.ts";
 import { privateDir, writePrivate } from "./runs.ts";
+import { projectSafeCommand } from "../entries.ts";
 
 /**
  * Agents that take the relay from an extension Ovis writes for the launch and adds with `-e <file>`, which loads it for
@@ -19,12 +21,12 @@ const EXTENSION_AGENTS: Record<string, object> = {
   omo: { lifecycle: "eager", requestTimeoutMs: 100_000 },
   pi: { timeout: 100 },
 };
-const extensionSource = (server: { name: string; command: string; args: readonly string[] }, fields: object) => [
-  "// Ovis's agent tool for one launch of this agent (server/agent-tools/launch.ts). Written by Ovis; pi reads it again on /new and /reload, so it stays until the run ends.",
-  `const SERVER = ${JSON.stringify({ type: "stdio", command: server.command, args: server.args, exposure: "direct", ...fields })};`,
+const extensionSource = (servers: readonly { name: string; command: string; args: readonly string[] }[], fields: object) => [
+  "// Ovis's agent tools for one launch of this agent (server/agent-tools/launch.ts). Written by Ovis; pi reads it again on /new and /reload, so it stays until the run ends.",
+  `const SERVERS = ${JSON.stringify(Object.fromEntries(servers.map(({ name, command, args }) => [name, { type: "stdio", command, args, exposure: "direct", ...fields }])))};`,
   "export default function ovisAgentTool(pi) {",
   "  if (typeof pi.registerMcpServer !== \"function\") return;",
-  `  pi.registerMcpServer(${JSON.stringify(server.name)}, SERVER);`,
+  "  for (const [name, server] of Object.entries(SERVERS)) pi.registerMcpServer(name, server);",
   "}",
   "",
 ].join("\n");
@@ -67,8 +69,8 @@ export function personHeldReceipt(pane: string, who: string): object | null {
 export function typeAgentCommand(pane: string, harness: string, text: string, runs: () => Promise<boolean>): Promise<ReturnType<typeof refuse> | null> | null {
   return hub?.typeCommand(pane, harness, text, runs) ?? null;
 }
-/** A person typed into `pane` through Ovis: a FAP terminal child there becomes theirs (G9). */
-export function personTypedInto(pane: string): void { hub?.personTyped(pane); }
+/** A person typed into `pane` through Ovis: a FAP terminal child there becomes theirs (G9). Returns what hands it back when nothing they sent reached it. */
+export function personTypedInto(pane: string): () => void { return hub?.personTyped(pane) ?? (() => {}); }
 /** A person closed `pane` in Ovis: an agent's child there is written as their close (AgentToolHub.personClosed). */
 export function personClosedPane(pane: string, who: string): void {
   // the pane is closed already: a record that cannot be written costs the record, never the close's answer
@@ -82,21 +84,25 @@ export async function markLocalAgentLaunch(pane: string, platform: string): Prom
   await coreConnection().call("terminal.label", { terminal: pane, labels: { [OVIS_AGENT_LAUNCH_LABEL]: "1" } });
   hub?.runs.forgetPaneRun(pane);
 }
-export function launchHarnessTool(pane: string, kind: string, options: { args?: string[]; platform: string; browsers: unknown }) {
+/** `builtIn` issues the desktop app's built-in browser launch (server/agent-launch.ts), asked only when it is the agent's choice; null leaves the tool out. */
+export function launchHarnessTool(pane: string, kind: string, options: { args?: string[]; platform: string; browsers: unknown; builtIn?: () => BuiltInBrowserLaunch | null }) {
   if (!hub || hcMachine() !== null || !capabilities().acpChildren || options.platform === "win32") return null;
   const extension = Object.hasOwn(EXTENSION_AGENTS, kind) ? EXTENSION_AGENTS[kind] : null;
-  if (!(extension || isBrowserToolAgent(kind)) || hub.setting.level === "off") return null;
-  const r = hub.runs.reserve();
+  if (!(extension || takesMcpArgs(kind)) || hub.setting.level === "off") return null;
+  const r = hub.runs.reserve(0, kind);
   try {
     const relay = hub.command(r.tokenFile);
     const tools = [{ name: relay.name, command: relay.command, args: relay.args }];
+    const browser = isBrowserToolAgent(kind) ? browserToolChoices(options.browsers)[kind] : undefined;
+    // the built-in browser comes through this door's own browser calls; its grant is issued for the agent's environment
+    if (browser === BUILT_IN_BROWSER_TOOL) options.builtIn?.();
+    else if (browser !== undefined && browser !== "none" && !npxFound()) console.warn(`browser tool: not added to ${kind}: it is started with npx, which neither this server nor its terminals find (install Node.js)`);
+    else if (browser !== undefined && browser !== "none") {
+      const [command, ...rest] = browserToolCommand(browser, options.platform);
+      tools.push({ name: BROWSER_TOOL_SERVER, command, args: rest });
+    }
     let args: string[];
-    if (isBrowserToolAgent(kind)) {
-      const browser = browserToolChoices(options.browsers)[kind];
-      if (browser) {
-        const [command, ...rest] = browserToolCommand(browser, options.platform);
-        tools.push({ name: "ovis-browser", command, args: rest });
-      }
+    if (takesMcpArgs(kind)) {
       let file = "";
       if (kind !== "codex") {
         file = privateFile(hub, `${r.id}.json`);
@@ -105,7 +111,7 @@ export function launchHarnessTool(pane: string, kind: string, options: { args?: 
       args = withBrowserToolArgs(options.args ?? [], mcpLaunchArgs(kind, tools, file));
     } else {
       const file = privateFile(hub, `${r.id}.js`);
-      writePrivate(file, extensionSource(tools[0]!, extension!));
+      writePrivate(file, extensionSource(tools, extension!));
       args = ["-e", file, ...options.args ?? []];
     }
     r.bind({ self: pane, depth: 0, started_by: null, root: r.id, harness: kind });
@@ -118,6 +124,48 @@ export function launchHarnessTool(pane: string, kind: string, options: { args?: 
     };
     return { id: r.id, args, cancel: r.cancel, socket: hub.address, tokenFile: r.tokenFile, confirmed };
   } catch (error) { r.cancel(); throw error; }
+}
+
+/**
+ * Whether npx, which starts the MCP server of a browser tool's package, is on this server's PATH or the one its
+ * terminals get from the login shell (an agent's shell may find Node through nvm when the server does not). Windows
+ * finds `npx.cmd` through PATHEXT, as `cmd /c npx` does.
+ */
+export function npxFound(): boolean {
+  // the herdr runtime's terminals take their PATH from herdr, and another machine's from that machine, neither of which
+  // this server reads: the tool is given there, as before
+  if (capabilities().attach !== "hc" || hcMachine() !== null) return true;
+  return [process.env["PATH"], terminalPath()].some((path) => path !== undefined && path !== "" && Bun.which("npx", { PATH: path }) !== null);
+}
+
+/**
+ * The `ovis-agent` door with the browser calls alone (mcp.ts PaneDoor), for an agent this PC starts with the built-in
+ * browser while its agent tools give it no door (they are off): its calls are made as the pane it runs in. Null where
+ * this PC has no agent tool socket (Windows, a server on another machine of the core).
+ */
+export function browserPaneDoor(platform: string): { name: string; command: string; args: string[] } | null {
+  // a door whose pane cannot be proved here (Windows, Linux before 6.5) would list calls it can never make
+  if (!hub || hcMachine() !== null || !paneProofOffered(platform)) return null;
+  const [command, ...args] = projectSafeCommand("agent-mcp");
+  return command ? { name: "ovis-agent", command, args: [...args, "--socket", hub.address, "--pane"] } : null;
+}
+
+/**
+ * The arguments that give an agent of a launch extension the built-in browser alone, for a launch without the agent tools
+ * (they are off): its own extension with the browser door, written at `file`; where this PC has no agent tool socket,
+ * Playwright MCP on the browser's endpoint, while npx is there to start it. Null for an agent that takes no extension.
+ */
+export function browserExtension(kind: string, file: string, builtIn: BuiltInBrowserLaunch, platform: string): string[] | null {
+  const fields = Object.hasOwn(EXTENSION_AGENTS, kind) ? EXTENSION_AGENTS[kind]! : null;
+  if (fields === null) return null;
+  const door = browserPaneDoor(platform);
+  const playwright = door === null && npxFound()
+    ? (([command, ...args]) => ({ name: BROWSER_TOOL_SERVER, command, args }))(browserToolCommand(BUILT_IN_BROWSER_TOOL, platform, builtIn)) : null;
+  const server = door ?? playwright;
+  if (server === null) return null;
+  privateDir(dirname(file));
+  writePrivate(file, extensionSource([server], fields));
+  return ["-e", file];
 }
 
 function privateFile(current: AgentToolHub, name: string): string {

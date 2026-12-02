@@ -148,7 +148,22 @@ Messages say only what the person needs now, not everything the app knows:
   `lib/api.ts`, by the 502 code). Nothing new is drawn. None of the reference apps (the Codex and
   Claude apps, Paseo, T3 Code) relays a second PC's bridge, so there is no app precedent to follow;
   this applies the known-cause rule above.
+- A PC that herdr-core says stops programs at logout follows `hc machine ls`: one warning mark
+  beside its existing name. For a lone PC, use the desktop status bar or the phone drawer's top
+  bar, where that PC is already named. The tooltip gives the fix; no row or control is added.
 - One situation, one message, one place.
+- A registered device signing in is one account event, not one question per PC. Use the existing
+  device notice row: the sign-in first, its name, system, place, time and method below. **That was
+  me** closes it here and confirms matching open admissions on connected PCs; **Not me** is
+  available only to an older device. Keep both controls in place while sending. Each PC decides
+  whether to accept its admission answer; the card does not authorize commands.
+- A PC's optional new-device approval belongs in **PCs & devices** as one switch.
+  The approval card names the waiting device and the target PC; the older device shows
+  the system, location and time beside its single Allow action. The PC's own card
+  also offers Decline to revoke the key here. Turning the switch off does not decide
+  cards already waiting. Use the existing Ovis
+  pairing card rather than a terminal permission dialog: this decision is about a PC
+  connection, not an agent tool call.
 - The resting screen is calm: a destructive control looks neutral until it asks to confirm;
   danger color is for the moment of risk. PC removal is the exception: its red tint and border
   stay visible before and after the first click arms the second, so the destructive consequence is
@@ -563,20 +578,21 @@ pre-fill. The CSS blocks remain the color source; explicit repairs are recorded 
 
 ### Terminal theme
 
-xterm.js reads a JavaScript theme, not CSS, so `bun run generate:themes` copies these four tokens
-of every supported entry into `src/lib/themes.generated.ts`, and `terminalTheme()` hands them to
-xterm (`settings.test.ts` checks the match).
+The terminal (libghostty, `src/lib/ghostty/`) reads a JavaScript theme, not CSS, so
+`bun run generate:themes` copies these four tokens of every supported entry into
+`src/lib/themes.generated.ts`, whose `terminal` colors the app hands to the terminal;
+`terminalTheme()` returns the same colors, and `settings.test.ts` checks the match.
 
 The amber dark and light values are generated in the Terminal rows of the table above.
 
-The xterm keys are `background` for `--term-bg`, `foreground` for `--term-fg`, `cursor` for
+The theme keys, which keep xterm's names, are `background` for `--term-bg`, `foreground` for `--term-fg`, `cursor` for
 `--term-cursor` and `selectionBackground` for `--term-selection`.
 
-Programs pick their own colors for one background, so xterm keeps a cell's text at 4.5:1 or more
+Programs pick their own colors for one background, so the terminal keeps a cell's text at 4.5:1 or more
 against the cell's background (`minimumContrastRatio`, WCAG AA): a foreground below it moves toward
-black or white. Dim text needs half that ratio, and box-drawing, block and powerline glyphs keep the
+black or white. Dim text is mixed halfway toward its background, then held to the same ratio, and box-drawing, block and powerline glyphs keep the
 program's color so borders and bars still meet the background. Claude Code's default dark theme draws its question titles in `#ffffff`,
-which a light palette's terminal shows at 1.04 to 1.13:1.
+which would read at 1.04 to 1.13:1 on a light palette's terminal without that rule.
 
 ### Syntax highlighting
 
@@ -815,7 +831,7 @@ floor of `--fs-meta` holds at scale 1 and only grows with it.
   same Mac showed 17px rows in Chrome and 16.5px in the app. It is never a `local()` copy,
   which the app's canvas cannot measure either. A font typed in Settings still goes ahead of it. The
   terminal opens without it until it has loaded and the font effect then sets it, as for a typed
-  font: xterm measures a cell once, when the family is set. A new terminal's pane is attached only
+  font: the terminal measures a cell once, when the family is set. A new terminal's pane is attached only
   once that first font is set (within the font effect's 3 s wait), so its pty is sized for the
   face's grid, not for a fallback's and then again. Zed likewise draws its terminal in a
   face it ships (`.ZedMono`) rather than the system's.
@@ -841,18 +857,18 @@ floor of `--fs-meta` holds at scale 1 and only grows with it.
   with no row given up. Terminal.app and iTerm2 draw a fallback syllable at its own size and leave
   the gap beside it; this keeps its height and closes the gap.
 - A row is as tall as Hangul's ink and a gap of 0.35em below it, and never shorter than the
-  Latin font's line (xterm's `lineHeight`, from `terminalLineHeight` in
+  Latin font's line (the terminal's `lineHeight`, from `terminalLineHeight` in
   `lib/terminalLineHeight.ts`, set again after every change of the font's family or size).
   Hangul fills the height of its line where Latin's lowercase does not, and even at D2Coding's own
   height Korean lines read crowded in Menlo's 15px row (2.5px between them at 13px). The row is
   computed rather than a fixed factor because Latin lines differ: Menlo and Consolas give 15px at
   13px and get 16.5px rows on a 2x screen (16px on 1x), about a tenth of the rows; Noto Sans Mono
   CJK KR's 19px line (Linux) and JetBrains Mono's 17px already leave Hangul 5-6px and keep every
-  row, where a fixed 1.1 took a tenth of them for nothing. The row is counted in whole device pixels as xterm counts
-  it. Zed's terminal also draws taller rows than its font's line ("comfortable", 1.618, by
+  row, where a fixed 1.1 took a tenth of them for nothing. The row is counted in whole device pixels, as xterm
+  counts it (`src/lib/ghostty/cellMetrics.ts`). Zed's terminal also draws taller rows than its font's line ("comfortable", 1.618, by
   default), and Warp defaults to 1.2.
 - Except in Ovis for Mac's window: WebKit there draws a font the user installed, but its canvas,
-  which xterm and the glyph fit measure with, sees only the system's fonts. The terminal leaves
+  which the terminal's cell size and the glyph fit measure with, sees only the system's fonts. The terminal leaves
   such a font out of its stack (`measurableFontStack`) and draws what Safari draws, Menlo with
   Hangul in Ovis Hangul Mono, rather than a grid measured in one font and drawn in another. It follows
   Zed and Warp, whose terminals size a cell with the font that draws it. VS Code's xterm.js
@@ -2227,9 +2243,10 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   needs a successful fresh read for the displayed finish and a loaded timeline, not just cached
   turns or a loading/error placeholder. Any agent's DONE can precede its transcript flush.
   The newest real assistant turn must end in native `final_answer` evidence: Claude `end_turn`,
-  Codex `final_answer`, Pi/OMP/OmO/GJC `stopReason: stop`, OpenCode `finish: stop`, or Grok
-  `turn_completed`. Devin, Hermes and Agy adapters do not currently supply that proof, so their
-  chats keep the dot; Terminal can acknowledge actual output. Only informational/local-command
+  Codex `final_answer`, Pi/OMP/OmO/GJC `stopReason: stop`, OpenCode `finish: stop`, Grok
+  `turn_completed`, or Agy's dated tool-free planner reply with no step, empty step or unanswered
+  wake after it (the step its status ends the turn on). Devin and Hermes adapters do not currently
+  supply that proof, so their chats keep the dot; Terminal can acknowledge actual output. Only informational/local-command
   notices are skipped after an answer, not real user messages or runtime wakes.
   A completed answer is bound to a finish within its PC/pane/epoch. A later finish must have
   a different completed-answer identity with a later native completion timestamp, not just
@@ -3047,9 +3064,10 @@ Alert rows of the table above from the `--droplet-*` roles in `src/styles.css`.
   ShellAgentLocator), and the start types the same absolute path the offer found. The login shell
   runs only on demand: when `/api/agents` or a shell-agent start asks for an agent its own PATH
   misses and the last answer is more than a minute old, never from a timer, and concurrent askers
-  share one run. Each run is bounded (2 s, 64 KiB of output, a short wait after a kill or the
-  shell's exit); a run that finds no PATH is a miss, and the server logs why once each time the
-  reason changes. A server run as a service with a bare PATH therefore still offers an agent
+  share one run. Each run is bounded (2 s for the plain login shell, 10 s for the interactive one,
+  whose .zshrc may load nvm or Oh My Zsh; 64 KiB of output, a short wait after a kill or the
+  shell's exit); a run that finds no PATH is a miss, which a lookup a minute on gets at once while
+  it runs the shell again behind it, and the server logs why once each time the reason changes. A server run as a service with a bare PATH therefore still offers an agent
   installed under `~/.local/bin` or a version manager. The agents herdr starts keep their own
   environment's answer. The picker itself is unchanged. Directory defaults to
   the selected pane cwd and name is an optional workspace label. **Browse** updates Directory as
@@ -3747,6 +3765,35 @@ the existing presentation rather than introducing another visual pattern from an
   **You have control** in `--accent` while a person holds the tab.
 - Empty sections say what will show there in one dim line. The panel never polls the browser:
   it follows main's change events.
+- A PC that runs a browser of its own for its agents (no desktop app there; it lists the
+  `server-browser` feature) fills the same panel on every device that opens it, a phone or the desktop
+  app looking at that PC included: its agents' tabs, read every 4 s while the panel can show
+  (`GET /api/browser/tabs`), each card with the 96px picture that PC takes on request, and the PC's
+  name beside the heading when it is another PC. These cards have no **x**: closing an agent's tab is
+  the agent's.
+- Results lists what those tabs downloaded, kept on that PC (at most 50, 200 MB each, from this run of
+  its browser), as the desktop app's own rows: pressing a finished one saves it to this device (a device
+  that only watches sees the row, not the file).
+- Pressing such a card opens the tab large in the file panel's place, as the desktop app's own agent
+  tab opens: read-only address, `<agent> is using it · <PC>`, and the page drawn from the pictures that
+  PC sends while the view shows (`/api/browser/live`, up to 15 a second direct, 2 through the relay).
+  It closes its socket while the window is hidden. Through the relay it pauses after 5 minutes with
+  **Keep watching** (`계속 보기`) in the holder line, and ends after 30; why a watch ended is one line
+  under the header. Same idea as the Claude app's computer-use view: the agent's screen beside the
+  conversation, watched, not driven.
+- Settings → Browser, an agent's browser tool row shows no start command: Ovis adds the tool only to an agent
+  it starts (the built-in browser's with an endpoint and token it fills in then), so a copied command did
+  nothing, and a person who pasted one into an agent typed in a terminal was misled. One `.settings-condition`
+  line takes its place. For the built-in browser: agents Ovis starts get it as tools, and one typed in a terminal
+  uses the `ovis browser` command. For Playwright MCP or Chrome DevTools MCP: agents Ovis starts (**+**,
+  **New worktree**) get the tool, and the agent's own command (`claude`, `codex`) typed in a terminal does not;
+  nothing can add an MCP server there without changing the agent's own settings, which Ovis never does. It follows
+  Claude Code's `/mcp`: a tool is named with who has it, never shown as a command line to copy.
+- With **Ovis built-in browser** chosen, a second `.settings-condition` line says how many of that agent's
+  running launches hold the browser now
+  (read from main when the row opens and when the window comes back to the front, never polled), or
+  that none does yet and a new one has to be started from Ovis. Claude Code's `/mcp` list follows the
+  same idea: a configured server is not shown as working until a running session has it.
 
 ### Browser element picker (`.browser-panel-pick`)
 - In the desktop app's built-in browser panel (`BrowserPanel.tsx`), a single **Pick element**
@@ -4522,6 +4569,15 @@ the existing presentation rather than introducing another visual pattern from an
   `--card-glass` and `--glass-blur`.
   The input box is a card: `--bg-elevated`, hairline border, `--radius-2xl`, `--shadow-card`
   (the only other card on this surface is the prompt card docked over it, while an agent asks);
+  on a rounded-screen iPhone in portrait with a bottom safe-area inset (`lib/deviceCorner.ts`,
+  `lib/viewport.ts`) the card keeps one even gap from the screen's side, corner and bottom edge,
+  following Apple's concentric corners (the gap a bottom bar keeps from the display's rounded corner):
+  the composer's side gap is its bottom one (`--composer-edge-gap`, 18px over a 34px home
+  indicator; the held list and the prompt card keep that column) and, without a soft keyboard, the
+  card's corner is `--device-corner-radius` less that gap (44px on an iPhone 16 Pro, 37px on an
+  iPhone 15, floored at `--radius-2xl`). Its insides stay as they are (the text clears the larger
+  corner), so it is as tall for the same number of lines; being 12px narrower, a long line wraps a
+  little sooner. Above a soft keyboard the corner returns to `--radius-2xl`;
   focus turns its border `--accent` (no inner outline). Above it the notices (below), the
   completion popover and the background-task list; inside, the image strip is its own row at the top, then the auto-growing
   message box as a row of its own at the card's full width (each tile's X is a `--chip-h` circle
@@ -4601,7 +4657,8 @@ the existing presentation rather than introducing another visual pattern from an
   away, as it is one focus away on a desktop. The `title` of the model is the id as received, and the level's is its
   sentence; behind a name the id is also repeated as `.visually-hidden` text, since a touch
   cannot reach a title. A pane that names no model draws no pill: the mark and the ring stand
-  alone, with a dim `Model —` and the level between them if the pane records only a level.
+  alone, with a dim `Model —` and the level between them if the pane records only a level, or as
+  the button where its agent lists models to pick from.
 - Where the agent does take a change (`GET /api/pane/model` answers: an ACP child, a Codex on Ovis's own server, an
   OmO terminal, and a Claude Code terminal where Ovis runs agent tools), the model and the level are one button in the
   pill (`.composer-model-switch`, `ComposerModel.tsx`) with a `--icon-size-xs` chevron after them. The chevron's slot
@@ -4677,7 +4734,7 @@ the existing presentation rather than introducing another visual pattern from an
   |---|---|---|---|---|---|
   | Not known yet: the pane's first read is out | the model and the level as words | nothing to press | `GET /api/pane/model` | a chevron; a button that opens nothing | the answer |
   | No change from here: the read answered 404 `no_model_control` | the model and the level as words | nothing to press | the read again when the pane's model, level or status moves | a chevron; a menu; an error | a read that answers |
-  | Picked in its terminal: 404 `model_in_terminal` (omp, Copilot, a Claude Code where Ovis runs no agent tools) | the button with its chevron; its panel says why in one line | the panel | the read, as above | lists; a spinner | a read that answers |
+  | Picked in its terminal: 404 `model_in_terminal` (omp, Copilot, a Claude Code where Ovis runs no agent tools or that gave it no models) | the button with its chevron; its panel says why in one line | the panel | the read, as above, and again as the panel opens | lists; a spinner | a read that answers |
   | First read failed, for another reason than a 404 | the button with the alert; its panel says it could not read, and the reason | **Try again** | the read again on Try again, or when the pane's model, level or status moves | lists; a chevron | a read that answers |
   | A later read failed | the button and, if open, the panel, with what this pane's agent listed last | what was offered | the read again, as above | the button leaving; an open panel closing; another agent's lists | a read that answers |
   | The lists: the read answered and the button is pressed | models each behind its maker's mark (the field and six over **Show more** when more than seven), the levels' row, the check and highlight on what the agent runs, **Default** on the level the agent names as that model's own, Claude Code's note | a model, a level, a word to filter by on a long list | none | another agent; a check or a **Default** on anything the agent did not report | a pick, or closing |
@@ -5567,11 +5624,12 @@ the existing presentation rather than introducing another visual pattern from an
   the next open. The detail (`KeyBarEditor`) is a palette over a phone. The palette scrolls; the
   phone's lower end stays at the bottom at a phone's own width (`390px`, the whole sheet on a
   phone): a strip of terminal, then the real `KeyBar` with this device's layout, so what is
-  arranged is what the terminal draws: on a touch screen with its Input line switch, Paste and
-  keyboard control (and the mic where dictation is on), on a desktop the keys alone. Its keys type
-  nothing there: a press picks a key.
-  The palette has three groups: **Basic keys**, **Function keys** (the three panel keys by name,
-  then the rest of the key catalog) and **My keys** (the person's own, each with a delete button,
+  arranged is what the terminal draws: on a touch screen with its keyboard control (and the mic
+  where dictation is on), on a desktop without them. The Input line switch, Paste and Attach files
+  the bar holds are drawn there on a desktop too, being keys of the bar to arrange. Its keys type nothing there:
+  a press picks a key.
+  The palette has three groups: **Basic keys**, **Function keys** (the three panel keys and the
+  Input line switch, Paste and Attach files by name, then the rest of the key catalog) and **My keys** (the person's own, each with a delete button,
   then **New key**, which opens the form for a text key or a combination in place). A palette key
   that is on the bar is filled (`--accent-tint`, `aria-pressed`); a tap puts it at the bar's end
   or takes it off.
@@ -5587,8 +5645,8 @@ the existing presentation rather than introducing another visual pattern from an
   Dropped on the bar it is added or moved there. A bar key let go off the bar is taken off, and
   while one is up the terminal strip says so (**Drop here to take it off the bar**, in
   `--danger-tint` once the pointer has left the bar). Release saves once; Escape or a cancelled
-  touch leaves the bar as it was, and while a key is up the keyboard edits nothing. The mic, the keyboard control, the Input line switch, Paste and
-  Attach are not keys of the bar: they cannot be lifted, and a press says why in the status line.
+  touch leaves the bar as it was, and while a key is up the keyboard edits nothing. The mic and the
+  keyboard control are not keys of the bar: they cannot be lifted, and a press says why in the status line.
   No drag is required. The palette's taps add and remove; a picked key gets **Move left**, **Move
   right** and **Remove** beside its cap and place (`^C · 3/12`); with a keyboard the bar is one
   tab stop, where the arrow keys choose a key, Shift with an arrow moves it and Delete takes it
@@ -5624,9 +5682,14 @@ the existing presentation rather than introducing another visual pattern from an
   Device 3", the device left out where the service numbers none), drawn only when there are any, as
   Google Account's Security page keeps recent security activity beside how you sign in. Left out on
   purpose: a box or a rule around the entries, a full history, and a way to join two accounts. Then
-  the plan, when known; **Devices**, a status dot, the name and **Disconnect** on
-  each other device of the account (on the hosted app first **This device**, whose Disconnect leaves
-  the account); **PCs**, a dot and the name on each PC in the directory, with **Remove** only on one
+  the plan, when known; **My devices**, each registered sign-in's name, system when reported,
+  last use and one confirmed **Remove**. The current sign-in is marked inline; no live status is
+  inferred from a past use. An older service keeps its PC-based **Devices** and **Disconnect**.
+  In the hosted app, removing this device still disconnects its PC pairings and closes the sheet,
+  unless a PC kept a pairing and needs to be named. A plain browser on a PC's own address does
+  not offer Remove for other devices: it does not hold the hosted app's registered-key and
+  device-removal reauthentication flow.
+  **PCs**, a dot and the name on each PC in the directory, with **Remove** only on one
   not heard from for 15 minutes; **Delete account** last. Each action asks once in a
   `ConfirmDialog` ("Disconnect {name}?", "Remove {name} from your account?"); Delete account on the
   hosted app asks twice. Where Add a connection's relay tab signs in (a page
@@ -6264,8 +6327,7 @@ the existing presentation rather than introducing another visual pattern from an
   floating **Arrow pad** (below), which any layout can carry.
 - That is the default row. Settings → Terminal → Key bar can add, remove and reorder every
   terminal key and register exact combinations. Removing a held modifier clears it immediately.
-  A deliberately empty row retains only the Input line switch, Paste and the keyboard control on a
-  touch screen.
+  A deliberately empty row retains only the keyboard control on a touch screen.
 - Three of the editor's **Function keys** open a panel over the bar, beside the key, instead
   of typing (`KeyPanel`, fixed in `document.body` so the scrolling row cannot clip it): **Arrow
   pad** (`Move`), thumb-sized arrows round Enter, with Backspace and Clear line (Ctrl+U) above
@@ -6275,6 +6337,11 @@ the existing presentation rather than introducing another visual pattern from an
   (Ctrl+B, then T), for a multiplexer's prefix.
 - A third panel key, **History** (`History`), is in both fixed layouts (a bar stored before it
   that is exactly Lean or Basic gets it once, `withHistoryKey`; one saved without it stays so).
+  The Input line switch, Paste and Attach files are keys of the bar the same way (`type: "control"`):
+  a bar no tab of this build wrote (no `controls` mark in `ovis:key-bar`; an older tab's save drops
+  the mark with the three, which it draws itself) gets them once where that build drew them,
+  `withControls`: Lean's Paste and Attach files last and Basic's first (the switch they showed while
+  the input line was on is no key of theirs), any other bar's all three first.
   It lists what was sent to this PC's terminals from this device, newest first (`sentHistory.ts`):
   input-line sends (a quick reply and a text key's line too) and lines typed straight into the
   terminal and ended with Enter, followed as they are typed and let go when an arrow, Tab, Escape
@@ -6305,21 +6372,20 @@ the existing presentation rather than introducing another visual pattern from an
   bar across the screen). The choice is `keyBarCustomStyle` (this device only, `ovis:key-bar-
   custom-style`, Basic until chosen) and `keyBarFloats` reads it for the terminal, the editor and
   the Terminal page's preview alike. A bar edited out of Lean or Basic starts in that layout's
-  style, so an edit never changes how the bar looks. A floating Custom bar keeps Paste beside its
-  Input line switch at the row's start (Lean, which has no switch there, keeps Paste at its end),
-  so Paste's note shows where the tap was.
+  style, so an edit never changes how the bar looks. The note Paste and the Input line switch speak
+  through (**Tap Input line to paste.**) follows the buttons the row starts with, where they usually
+  are, or starts the row.
 - Settings → Terminal → **Key bar layout** offers three cards, each with its keys drawn as tiny
-  caps: **Lean**, **Basic** (the default row
-  above, still the default) and **Custom** (whatever the editor holds; any edit there makes the bar
-  Custom). Choosing Lean or Basic keeps a custom bar aside (`keyBarCustomItems`) and Custom
+  caps: **Lean** (the default: a device with no bar saved starts on it, and Restore defaults brings
+  it back), **Basic** (the row above) and **Custom** (whatever the editor holds; any edit there
+  makes the bar Custom). A bar saved before Lean was the default keeps its layout. Choosing Lean or Basic keeps a custom bar aside (`keyBarCustomItems`) and Custom
   brings it back; with none kept, Custom opens the editor.
 - **Lean** draws the bar as one rounded row floating over the keyboard (`.key-bar.is-floating`:
   `--radius-pill`, `--bg-elevated`, `--shadow-pop`, `--space-2` from the screen's sides), its
   keys at least `--touch-target` wide and high, growing to fill the row: Ctrl (its latch drawn as
-  on every bar), Esc and Tab as text, then Arrow pad (`Move`), Quick replies (`TextQuote`),
-  History (`History`) and Paste; the mic and the keyboard control (`KeyboardOff` / `Keyboard`)
-  are pinned at its right end. It shows the Input line switch only while the input line is on
-  (Settings → Terminal input mode keeps it), so with typing going straight to
+  on every bar), Esc and Tab as text, then Arrow pad (`Move`), Quick
+  replies (`TextQuote`), History (`History`), Paste and Attach files; the mic and the keyboard
+  control (`KeyboardOff` / `Keyboard`) are pinned at its right end. With typing going straight to
   the terminal its Paste reads the clipboard in the tap and opens the input line with the text in
   it, never typing into the grid and sending nothing. Its mic (`KeyBarMic`) shows only where
   dictation is on; while typing goes straight to the terminal it holds what is said until the take
@@ -6337,12 +6403,19 @@ the existing presentation rather than introducing another visual pattern from an
   dictation can record and typing goes straight to the terminal) and the keyboard control. A touch
   that turns into the row's scroll brings no click and cancels a held key's repeat; the mic's
   recording pill above it is never clipped by the scroller.
-- On a touch screen the row starts with controls that are not keys: the **Input line** switch
-  (`TextCursorInput`, the input line's own glyph, `aria-pressed` while the input line is on) and **Paste** (below). Lean and
-  Basic show the switch only while the input line is on, to put it away: typing straight into
-  the terminal keeps Korean and Japanese composition, and Settings → Terminal input mode and Chat
-  keep the line reachable. Their Paste, with typing going straight in, reads the clipboard in the
-  tap and opens the input line with it (Lean's below). A Custom bar keeps the switch. Pinned at
+- On a touch screen the bar carries three buttons that type nothing, keys of the bar like any
+  other (Termux's extra-keys row, where Paste and the keyboard are keys of the row, is the model):
+  the **Input line** switch (`TextCursorInput`, the input line's own glyph, `aria-pressed` while
+  the input line is on), **Paste** (below) and **Attach files** (`Paperclip`, while typing goes
+  straight in and its setting is on). Each shows wherever the bar holds it; the editor moves them,
+  takes them off and adds them. Lean and Basic hold Paste and Attach files but not the switch, in
+  either input mode: it is a key a person adds in Edit key bar, and without it Settings → Terminal
+  → Terminal input mode switches between Direct typing and Input line (typing straight into the
+  terminal keeps Korean and Japanese composition). A line that a bar without the switch opens (its
+  Paste, History or a text key) is for that one use: once it is sent or put in, typing goes straight
+  to the terminal again, so no tap leaves a bar with no way back. Paste, with typing going
+  straight in, reads the clipboard in the tap and opens the input line with it (Lean's below); a
+  bar that holds the switch says to tap it instead (**Tap Input line to paste.**). Pinned at
   the right end, **Show keyboard** / **Hide keyboard** (#1046), which moves the soft keyboard without changing the input mode. Its glyph
   is the same on every layout and says what the tap does next (`Keyboard` to show, `KeyboardOff`
   to hide; a keyboard glyph like the iPad's own keyboard-dismiss key), its name says the same, and its `aria-pressed` is its tap's word

@@ -1,4 +1,4 @@
-import type { AgentStatus, HerdrPane } from "../shared/protocol.ts";
+import type { AgentStatus, CoreStatusTime, HerdrPane } from "../shared/protocol.ts";
 import { focusFromMove, HerdrError, sessionSnapshot, subscribeEvents, type EventFrame, type Subscription } from "./herdr/client.ts";
 
 /**
@@ -60,7 +60,7 @@ const REPLAY_SETTLE_MS = 150;
 
 export interface StatusCollectorHandlers {
   /** `replay.askedAt`: when the snapshot the replayed status was read from was asked for (`Date.now()`) */
-  onStatus: (paneId: string, status: AgentStatus, agent: string | null, replay?: { before: AgentStatus; agent: string | null; askedAt?: number }) => void;
+  onStatus: (paneId: string, status: AgentStatus, agent: string | null, replay?: { before: AgentStatus; agent: string | null; askedAt?: number }, time?: CoreStatusTime) => void;
   /**
    * `newer`: panes with an event or an exit since the snapshot was asked for, whose reading here is older than that.
    * `askedAt`: when it was asked for (`Date.now()`).
@@ -78,6 +78,12 @@ export interface StatusCollectorHandlers {
    */
   onPaneClosed?: (paneId: string) => void;
   onPaneMoved?: (previousPaneId: string, paneId: string, status: AgentStatus) => void;
+  /**
+   * herdr-core's holder died and took every terminal's program with it (an OOM killer, hc 0.1.23): each
+   * terminal also closes or comes back as a shell, without a "terminal ended" alert of its own. Told once
+   * per terminal it ended, in one burst.
+   */
+  onHolderLost?: () => void;
   onStructureChange: () => void;
   /**
    * A herdr that died closes it, while its socket file can stay behind; a file replaced meanwhile names none.
@@ -120,15 +126,19 @@ export interface StatusCollector {
 /**
  * `displayAgent` is the line a plugin reports for the agent (`report-metadata --display-agent`), absent from the frame when none is.
  */
-export function parseStatusFrame(frame: EventFrame): { paneId: string; status: AgentStatus; agent: string | null; displayAgent: string | null } | null {
+export function parseStatusFrame(frame: EventFrame): { paneId: string; status: AgentStatus; agent: string | null; displayAgent: string | null; time?: CoreStatusTime } | null {
   if (frame.event !== "pane.agent_status_changed") return null;
-  const data = frame.data as { pane_id?: unknown; agent_status?: unknown; agent?: unknown; display_agent?: unknown } | undefined;
+  const data = frame.data as { pane_id?: unknown; agent_status?: unknown; agent?: unknown; display_agent?: unknown; core_status_time?: { state?: unknown; status_ms?: unknown } | null } | undefined;
   if (typeof data?.pane_id !== "string" || typeof data.agent_status !== "string") return null;
-  return { paneId: data.pane_id, status: data.agent_status as AgentStatus, agent: typeof data.agent === "string" ? data.agent : null, displayAgent: typeof data.display_agent === "string" ? data.display_agent : null };
+  const { state, status_ms } = data.core_status_time ?? {};
+  const time = (state === "working" || state === "blocked" || state === "idle" || state === "done")
+    && typeof status_ms === "number" && Number.isSafeInteger(status_ms) && status_ms >= 0 ? { state, status_ms } : undefined;
+  return { paneId: data.pane_id, status: data.agent_status as AgentStatus, agent: typeof data.agent === "string" ? data.agent : null, displayAgent: typeof data.display_agent === "string" ? data.display_agent : null, ...(time ? { time } : {}) };
 }
 
 export type StructureEvent =
   | { kind: "pane-ended"; paneId: string }
+  | { kind: "holder-lost" }
   | { kind: "structure-changed"; closed?: string; moved?: { previousPaneId: string; paneId: string; status: AgentStatus; agent: string | null }; created?: { paneId: string; status: AgentStatus }; scopedClose?: true };
 
 export function parseFocusFrame(frame: EventFrame): string | null {
@@ -141,6 +151,8 @@ export function parseStructureFrame(frame: EventFrame): StructureEvent | null {
   switch (data?.type) {
     case "pane_exited":
       return typeof data.pane_id === "string" ? { kind: "pane-ended", paneId: data.pane_id } : null;
+    case "holder_lost":
+      return { kind: "holder-lost" };
     case "pane_closed":
       return typeof data.pane_id === "string" ? { kind: "structure-changed", closed: data.pane_id } : { kind: "structure-changed" };
     case "pane_moved":
@@ -325,7 +337,7 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
           lastEventOf.set(parsed.paneId, ++statusEvents);
           heard.set(parsed.paneId, { status: parsed.status, agent: parsed.agent });
           born.delete(parsed.paneId);
-          handlers.onStatus(parsed.paneId, parsed.status, parsed.agent);
+          handlers.onStatus(parsed.paneId, parsed.status, parsed.agent, undefined, parsed.time);
           const shown = displayAgents.get(parsed.paneId);
           displayAgents.set(parsed.paneId, parsed.displayAgent);
           if (shown !== undefined && shown !== parsed.displayAgent) scheduleStructureChange();
@@ -437,7 +449,7 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
           if (newerThan(pane.pane_id, askedAt) || before === undefined || before.status === pane.agent_status) continue;
           const agent = pane.agent ?? null;
           heard.set(pane.pane_id, { status: pane.agent_status, agent });
-          handlers.onStatus(pane.pane_id, pane.agent_status, agent, { before: before.status, agent: before.agent, askedAt: askedTime });
+          handlers.onStatus(pane.pane_id, pane.agent_status, agent, { before: before.status, agent: before.agent, askedAt: askedTime }, pane.core_status_time);
         }
       }
       handlers.onReconciled?.(snapshot.panes.filter((pane) => !newerThan(pane.pane_id, askedAt)));
@@ -502,6 +514,7 @@ export function startStatusCollector(handlers: StatusCollectorHandlers, override
         born.delete(parsed.paneId);
         handlers.onPaneEnded(parsed.paneId);
       }
+      else if (parsed.kind === "holder-lost") handlers.onHolderLost?.();
       else {
         // a move inside one workspace keeps the pane ID: its subscription and status history stay as they are
         if (parsed.moved !== undefined && parsed.moved.previousPaneId !== parsed.moved.paneId) {

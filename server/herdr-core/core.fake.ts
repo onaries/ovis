@@ -29,8 +29,9 @@
  *   follows the mark may share its frame; 256 KiB of credit, chunks of at most 16 KiB, nothing past
  *   the credit; a program's CLOSE waits behind its output; a viewer's own CLOSE is answered at once.
  * - A core that is stopped (`hc server stop`): each live terminal finishes with reason `server_stop`
- *   (signal 1), its viewers' streams hear that CLOSE first and the `finished` event after it, and then
- *   every line ends; the event stream gets no CLOSE of its own (core.fake.live.test.ts, both versions).
+ *   (signal 1), its viewers' streams hear that CLOSE first and the `finished` event after it (from
+ *   0.1.23 on, which sends the two apart in either order, this fake sends the event first), and then
+ *   every line ends; the event stream gets no CLOSE of its own (core.fake.live.test.ts, every version).
  * - Calls and errors in hc's shapes (codes, `data.kind`, `hint`), as an isolated core answered them.
  *
  * Not modelled: plain mode past hello, observers' `resize_notifications` repaints, the 4 MiB
@@ -55,7 +56,7 @@ export const FEATURES_0_1_18: readonly string[] = [...FEATURES_0_1_17, AUTOMATIC
 /** the frames a viewer sends as its user's (or its terminal's) input: what "nothing was sent" counts */
 export const INPUT_KINDS: readonly number[] = [FRAME_DATA, FRAME_RESIZE, FRAME_FOCUS, FRAME_FACTS, FRAME_AUTOMATIC_INPUT];
 
-const ANSWERED = ["hello", "terminal.list", "terminal.get", "terminal.run", "terminal.kill", "terminal.rm", "terminal.label", "terminal.attach", "doc.get", "doc.set", "events.subscribe", "machine.list", "machine.exec"] as const satisfies readonly HcMethod[];
+const ANSWERED = ["hello", "terminal.list", "terminal.get", "terminal.run", "terminal.kill", "terminal.rm", "terminal.label", "terminal.attach", "doc.get", "doc.set", "events.subscribe", "machine.list", "machine.exec", "server.status"] as const satisfies readonly HcMethod[];
 type Answered = Exclude<(typeof ANSWERED)[number], "hello">;
 /** what the fake answers a method with: hc's result type, except that a 0.1.17-like core leaves `automatic_input` out of the attach reply, as 0.1.17 does */
 type Reply<M extends HcMethod> = M extends "terminal.attach" ? Omit<AttachResult, "automatic_input"> & { automatic_input?: boolean } : HcMethods[M]["result"];
@@ -73,6 +74,8 @@ export interface FakeCoreOptions {
   machines?: MachineView[];
   /** Opt-in process execution, owned by the test. */
   readonly exec?: (params: MachineExecParams) => ExecResult;
+  /** the core's pid in `server.status`, which only a fake given one answers */
+  pid?: number;
   /**
    * Asked once for each `size` event and line that hears it (default: never): true holds the event back on that line until the
    * event loop turns or the line sends a frame. An attach the line asks meanwhile gets its reply and first bytes ahead of the held
@@ -281,6 +284,7 @@ export class FakeHcCore {
   /** called for every program the fake starts (`terminal.run`, a restart): the test scripts it here */
   onStart: ((program: FakeProgram) => void) | null = null;
   private readonly exec?: (params: MachineExecParams) => ExecResult;
+  private readonly corePid: number | undefined;
   private readonly version: string;
   private readonly features: readonly string[];
   private readonly methods: readonly string[];
@@ -301,7 +305,8 @@ export class FakeHcCore {
     this.version = options.version ?? "0.1.18";
     this.features = options.features ?? FEATURES_0_1_18;
     this.exec = options.exec;
-    this.methods = options.methods ?? ANSWERED.filter(method => method !== "machine.exec" || this.exec !== undefined);
+    this.corePid = options.pid;
+    this.methods = options.methods ?? ANSWERED.filter(method => (method !== "machine.exec" || this.exec !== undefined) && (method !== "server.status" || this.corePid !== undefined));
     this.info = options.core ?? { id: "fake0000", name: "fake" };
     this.machines = options.machines ?? [];
     this.late = options.late ?? null;
@@ -348,12 +353,15 @@ export class FakeHcCore {
   }
 
   /**
-   * The core is stopped: every live terminal finishes with reason `server_stop`, each of its streams
-   * closing with that reason before the `finished` event goes out, and then every line ends.
+   * The core is stopped: every live terminal finishes with reason `server_stop`, and then every line
+   * ends. Before hc 0.1.23 each of its streams closes with that reason before the `finished` event
+   * goes out; from 0.1.23 on the two go out apart, in either order, and here the event comes first.
    */
   stop(): void {
+    const [major = 0, minor = 0, patch = 0] = this.version.split(".").map(Number);
+    const closeFirst = major === 0 && (minor < 1 || (minor === 1 && patch < 23));
     for (const held of this.terminals.values()) {
-      if (held.terminal.state === "live") this.finish(held, { exit_code: null, reason: "server_stop", signal: 1 }, true);
+      if (held.terminal.state === "live") this.finish(held, { exit_code: null, reason: "server_stop", signal: 1 }, closeFirst);
     }
     this.restart();
   }
@@ -664,6 +672,11 @@ export class FakeHcCore {
         if (this.exec === undefined) throw new CallError(-32601, "unknown_method", 'unknown method "machine.exec"', "see `hc schema`");
         return { result: this.exec(params) };
       },
+      "server.status": () => {
+        if (this.corePid === undefined) throw new CallError(-32601, "unknown_method", 'unknown method "server.status"', "see `hc schema`");
+        const live = [...this.terminals.values()].filter((held) => held.terminal.state === "live").length;
+        return { result: { core: this.info, finished: this.terminals.size - live, holders: [], live, pid: this.corePid, uptime_ms: 0, version: this.version } };
+      },
       "terminal.list": () => {
         const { all, labels } = params as TerminalListParams;
         const matching = [...this.terminals.values()].map((held) => held.terminal).filter((record) => matches(record, labels));
@@ -828,7 +841,7 @@ export class FakeHcCore {
     announce(() => this.emit("size", held.terminal.address, { cols, rows }));
   }
 
-  /** A terminal ends: the `finished` event, then its streams' CLOSE; a stopping core (`closeFirst`) closes the streams first. */
+  /** A terminal ends: the `finished` event, then its streams' CLOSE; a core before 0.1.23 that stops (`closeFirst`) closes the streams first. */
   private finish(held: Held, end: { exit_code: number | null; reason: string; signal: number | null }, closeFirst = false): void {
     const payload = { exit_code: end.exit_code, finished_ms: Date.now(), reason: end.reason, signal: end.signal };
     Object.assign(held.terminal, payload, { state: "finished" });

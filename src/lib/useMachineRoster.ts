@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { pcHeld } from "./relay/newPcHere.ts";
 import type { DevicePairedEvent, DeviceRemovedEvent, Machine, MachineEvent, PendingKey, RelayPairingRequest, RemotePairingRequest } from "../../shared/machines.ts";
 import type { ServerMessage } from "../../shared/protocol.ts";
@@ -59,7 +59,7 @@ type PaneStatus = Extract<ServerMessage, { type: "pane-status" }>;
 
 function withPaneStatus(machine: Machine, message: PaneStatus): Machine {
   if (!machine.snapshot) return machine;
-  const snapshot = applyPaneStatus(machine.snapshot, message.pane_id, message.agent_status, message.background_tasks, message.background_wait === true, message.plan, message.finish_id, message.finish_epoch, message.context, message.changed_at, message.fap_working);
+  const snapshot = applyPaneStatus(machine.snapshot, message.pane_id, message.agent_status, message.background_tasks, message.background_wait === true, message.plan, message.finish_id, message.finish_epoch, message.context, message.changed_at, message.fap_working, message.core_status_time);
   return snapshot === machine.snapshot ? machine : { ...machine, snapshot };
 }
 
@@ -69,10 +69,17 @@ interface Recovering { entered: number; dropped: number; held: { told: number; m
 
 const REFETCH_DEBOUNCE_MS = 500;
 
-export function useRosterState() {
+export function useRosterState(desktopDrive = false) {
   const [machineSessions] = useState(() => new MachineSessionRegistry());
   useEffect(() => () => machineSessions.closeAll(), [machineSessions]);
-  const [machines, setMachines] = useState<Machine[]>([]);
+  const [roster, setMachines] = useState<Machine[]>([]);
+  // Keep the wire roster intact. Every view in the own desktop window sees these PCs as driving.
+  const machines = useMemo<Machine[]>(() => desktopDrive && roster.some((pc) => pc.own_window_drives === true && pc.view_only === true)
+    ? roster.map((pc) => {
+      if (pc.own_window_drives !== true || pc.view_only !== true) return pc;
+      const { view_only, ...driving } = pc;
+      return driving;
+    }) : roster, [desktopDrive, roster]);
   const [machineRosterLoaded, setMachineRosterLoaded] = useState(false);
   return { machineSessions, machines, setMachines, machineRosterLoaded, setMachineRosterLoaded };
 }
@@ -298,7 +305,7 @@ export function useRosterLoader({ locked, healthFailing, rosterIn, setMachines, 
   return { snapshotRequests, recovery, reorderCoordinator, load, scheduleRefetch, onRosterStream, rosterConnection };
 }
 
-export function useRosterEvents({ onPaneMoved, machineSessions, locked, onRosterStream, receivePreferencesRef, snapshotRequests, recovery, onRoster, reorderCoordinator, setMachines, rosterIn, setMachineRosterLoaded, machinesRef, onPaneStatus, onPaneExited, followFocusRef, selectionRef, splitShownRef, splitRef, pendingLink, selectionHint, setSelectedPaneId, setNotificationViewTarget, setTerminalPeek, setAutoSelected, scheduleRefetch, preferencesResubscribedRef, preferencesDisconnectedRef, preferencesClosedRef, dropIn, chime, setPairedNotices, setRelayPairings, setRemotePairings, setRemovedNotices, setPendingKeys, getTakeNotificationTargetRef }: {
+export function useRosterEvents({ onPaneMoved, machineSessions, locked, onRosterStream, receivePreferencesRef, snapshotRequests, recovery, onRoster, reorderCoordinator, setMachines, rosterIn, setMachineRosterLoaded, machinesRef, onPaneStatus, onPaneExited, onTerminalsLost, followFocusRef, selectionRef, splitShownRef, splitRef, pendingLink, selectionHint, setSelectedPaneId, setNotificationViewTarget, setTerminalPeek, setAutoSelected, scheduleRefetch, preferencesResubscribedRef, preferencesDisconnectedRef, preferencesClosedRef, dropIn, chime, setPairedNotices, setRelayPairings, setRemotePairings, setRemovedNotices, setPendingKeys, getTakeNotificationTargetRef }: {
   machineSessions: MachineSessionRegistry;
   locked: boolean | null;
   onRosterStream: (update: RosterStreamUpdate) => void;
@@ -313,6 +320,7 @@ export function useRosterEvents({ onPaneMoved, machineSessions, locked, onRoster
   machinesRef: RefObject<Machine[]>;
   onPaneStatus: ReturnType<typeof useAlertSignals>["onPaneStatus"];
   onPaneExited: ReturnType<typeof useAlertSignals>["onPaneExited"];
+  onTerminalsLost: ReturnType<typeof useAlertSignals>["onTerminalsLost"];
   /** herdr moved a pane of a PC under a new ID (the server's pane-moved, #1503) */
   onPaneMoved: (machineId: string, from: string, to: string) => void;
   followFocusRef: RefObject<boolean>;
@@ -402,6 +410,7 @@ export function useRosterEvents({ onPaneMoved, machineSessions, locked, onRoster
         if (machine.id === "local") window.dispatchEvent(new Event("herdr-usage-changed"));
         onPaneExited(machine, message, takeNotificationTargetRef);
       }
+      if (message.type === "terminals-lost") onTerminalsLost(machine);
       // C3 pin 1 (#16): herdr's focus selects nothing of a PC new in the account here
       if (message.type === "pane-focused" && !(machine.id === "local" && pcHeld()) && followsHerdrFocus({
         enabled: followFocusRef.current, machineId: machine.id, paneId: message.pane_id, selection: selectionRef.current,

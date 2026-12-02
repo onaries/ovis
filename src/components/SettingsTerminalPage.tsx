@@ -7,7 +7,7 @@ import { useMediaQuery } from "../lib/useMediaQuery.ts";
 import { KeyBarLayoutPreview, KeyBarLayouts, KeyBarToggles } from "./KeyBarSettings.tsx";
 import { SettingsBare, Segmented, SettingsFold, SettingsGroup, SettingsQuery, SettingsRow, SettingsSelect, Stepper, Toggle } from "./SettingsControls.tsx";
 import { HERDR_WINDOW_CHOICES, type HerdrWindowChoice } from "../lib/herdrWindow.ts";
-import { chooseKeyBarLayout, keyBarLayoutOf } from "../lib/keyBar.ts";
+import { chooseKeyBarLayout, DEFAULT_KEY_BAR_LAYOUT, keyBarLayoutOf } from "../lib/keyBar.ts";
 
 /** `picturesArrive`: a PC Ovis reaches runs herdr-core, the one runtime that passes a pane's pictures on (herdr's TUI redraws
  *  a pane from its own grid, which keeps none), so only then is there a picture switch to show */
@@ -32,7 +32,7 @@ export function TerminalPage({ keyBarButtonRef, onEditKeyBar, picturesByDefault,
       <SettingsRow label={t("Terminal scroll speed")} description={t("How far a wheel turn or touch swipe scrolls the terminal")} icon={Mouse} reset={["terminalWheelSpeed"]}>
         <Stepper label={t("Terminal scroll speed")} value={settings.terminalWheelSpeed} text={`${settings.terminalWheelSpeed}×`} min={TERMINAL_WHEEL_SPEED_MIN} max={TERMINAL_WHEEL_SPEED_MAX} decreaseLabel={t("Slower terminal scrolling")} increaseLabel={t("Faster terminal scrolling")} onChange={(terminalWheelSpeed) => update({ terminalWheelSpeed })} />
       </SettingsRow>
-      <SettingsRow label={t("Key bar layout")} description={t("Which keys the key bar shows on this device. Lean is one rounded row over the phone keyboard: Ctrl, Esc, Tab, the arrow pad, quick replies, Paste, the mic when dictation is on, and the keyboard control. Basic is the full row. A key changed in Edit key bar makes it Custom, which comes back when you choose it again.")} icon={PanelBottom} wide resetAlso={{ changed: keyBarLayoutOf(settings.keyBarItems) !== "full", restore: () => update(chooseKeyBarLayout("full", settings.keyBarItems, settings.keyBarCustomItems)) }}>
+      <SettingsRow label={t("Key bar layout")} description={t("Which keys the key bar shows on this device. Lean is one rounded row over the phone keyboard: Ctrl, Esc, Tab, the arrow pad, quick replies, Paste, the mic when dictation is on, and the keyboard control. Basic is the full row. A key changed in Edit key bar makes it Custom, which comes back when you choose it again.")} icon={PanelBottom} wide resetAlso={{ changed: keyBarLayoutOf(settings.keyBarItems) !== DEFAULT_KEY_BAR_LAYOUT, restore: () => update(chooseKeyBarLayout(DEFAULT_KEY_BAR_LAYOUT, settings.keyBarItems, settings.keyBarCustomItems)) }}>
         <KeyBarLayouts onEdit={onEditKeyBar} />
       </SettingsRow>
       {!searching && <KeyBarLayoutPreview />}

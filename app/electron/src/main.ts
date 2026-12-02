@@ -1,9 +1,10 @@
 /** The core and its terminals keep running, as for every hc client. */
 import { app, autoUpdater as squirrel, BrowserWindow, ipcMain, Menu, nativeImage, nativeTheme, Notification, powerMonitor, powerSaveBlocker, session, shell, Tray, type MenuItemConstructorOptions } from "electron";
-import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readFileSync, rmSync, watch, type FSWatcher, type WriteStream } from "node:fs";
+import { accessSync, appendFileSync, constants, existsSync, mkdirSync, readFileSync, rmSync, watchFile, type WriteStream } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { readSaved } from "../../../shared/desktop-command-listener.ts";
 import { isFile, processStartSync } from "../../../shared/desktop-process.ts";
 import { choosePort, coreEnv, coreSession, endLeftover, installCore, layout, openLog, processCommand, serverEnv, startCore, startServer, stopServer, writeSaved, type RunningServer } from "./children.ts";
@@ -14,18 +15,20 @@ import { extractedAppDir, othersRunFrom } from "./appimage.ts";
 import { desktopLocale, desktopText } from "./text.ts";
 import { desktopIconPath, desktopIconTone, isTemplateTrayIcon, latestRefresh, parseWindowsSystemLightTheme, trayIconSize, type DesktopIconTone } from "./desktopIcon.ts";
 import { hideWindow } from "./windowClose.ts";
+import { desktopRelays, onPcPage, widenedHeaders } from "./relayPages.ts";
 import { argvLinkQuery, LINK_SCHEME, openLinkQuery, tellsLink } from "./openLink.ts";
 import { openOutside } from "./openOutside.ts";
 import { choosableLinkBrowser, findBrowsers, linkBrowserChoices, linkBrowserFor, readLinkBrowser, webAddress, writeLinkBrowser, type FoundBrowsers, type LinkBrowser } from "./browsers.ts";
 import { BrowserTabs, type BrowserBounds } from "./browserTabs.ts";
-import { debuggingSwitch, ownAddresses, readBrowserState } from "./browserState.ts";
+import { debuggingSwitch, readBrowserState, serverFrame, serverRequest } from "./browserState.ts";
 import { homedir, networkInterfaces } from "node:os";
 import { commandState, installCommand, READ_TERMINAL_PATH, SHELL_PATH_SCRIPT, shellPath, writeLauncher, type CommandHost } from "./terminalCommand.ts";
-import { BrowserBroker, brokerPath } from "./browserBroker.ts";
+import { BrowserCdpDoor, doorPath } from "./browserCdp.ts";
+import { grantedPanes } from "../../../shared/browser-cdp-door.ts";
 import { readStagingProfile } from "./stagingProfile.ts";
-import { BROWSER_TOKENS_DIR } from "../../../shared/browser-broker.ts";
-import { BUILT_IN_LINK_BROWSER } from "../../../shared/browser-policy.ts";
-import { isForwardLoopbackHost } from "../../../shared/machines.ts";
+import { BROWSER_TOKENS_DIR } from "../../../shared/browser-tools.ts";
+import { BUILT_IN_LINK_BROWSER, ownAddresses } from "../../../shared/browser-policy.ts";
+import { isForwardLoopbackHost, WINDOW_SECRET_HEADER } from "../../../shared/machines.ts";
 
 type StepState = "pending" | "ok" | "failed";
 export interface Status {
@@ -126,12 +129,17 @@ let browser: BrowserTabs | null = null;
 let browserPort: number | null = null;
 /** whether the server's page can show a built-in browser tab now (a wide window, not in a mode): it says so on each change */
 let tabsShowable = false;
-let stateWatch: FSWatcher | null = null;
-/** the agents' way into it (browserBroker.ts), open only while it is on; none where there is no local-only socket (Windows) */
-const brokerSocket = brokerPath(app.getPath("userData"), process.platform);
-const broker = brokerSocket === null ? null : new BrowserBroker(() => browser, join(stateDir, BROWSER_TOKENS_DIR), brokerSocket);
+let stateWatched = false;
+/** the agents' way into it (browserCdp.ts), open only while it is on; none on Windows yet */
+const cdpFile = doorPath(app.getPath("userData"), process.platform);
+const cdpDoor = cdpFile === null ? null : new BrowserCdpDoor(() => browser, join(stateDir, BROWSER_TOKENS_DIR), cdpFile);
+const openDoor = (): void => {
+  cdpDoor?.start().catch((error: unknown) => console.error(`The built-in browser's agent endpoint did not open: ${message(error)}`));
+};
 
 const accountService = accountServiceOf(process.env);
+/** made for this launch: the server is told it (serverEnv) and this app's own windows send it (markOwnWindow) */
+const windowSecret = randomBytes(32).toString("base64url");
 /** the `ovis` command (terminalCommand.ts): written on each start, linked onto the PATH from Settings → About */
 const commandDir = join(app.getPath("userData"), "cli");
 let commandLauncher: string | null = null;
@@ -188,7 +196,7 @@ function ours(url: string): boolean {
  * own address, in an opaque origin.
  */
 function serverPage(frame: Electron.WebFrameMain | null | undefined): boolean {
-  return frame != null && frame.parent === null && frame.origin === serverOrigin() && ours(frame.url);
+  return serverFrame(frame, serverOrigin());
 }
 
 function setStatus(next: Partial<Status>): void {
@@ -210,29 +218,35 @@ function updateBrowser(): void {
   const state = readBrowserState(stateDir, browserPort, debuggingSwitch((name) => app.commandLine.hasSwitch(name)));
   const was = browser !== null;
   if (!state.enabled) {
-    if (browser) broker?.stop();
+    if (browser) cdpDoor?.stop();
     browser?.closeAll();
     browser = null;
   } else if (browser) {
     browser.setPolicy(state.policy);
-    // a quit that did not happen (a refused update) stopped the socket: it listens again once that quit is over (start
+    // a quit that did not happen (a refused update) closed the endpoint: it listens again once that quit is over (start
     // is a no-op while it listens); never while the app is on its way out
-    if (!quitting) broker?.start().catch((error: unknown) => console.error(`The built-in browser's agent socket did not open: ${message(error)}`));
+    if (!quitting) openDoor();
   } else {
     browser = new BrowserTabs(() => window, state.policy, join(app.getPath("userData"), "browser-downloads"), tellBrowser, () => ownAddresses(networkInterfaces()));
-    broker?.start().catch((error: unknown) => console.error(`The built-in browser's agent socket did not open: ${message(error)}`));
+    openDoor();
   }
   if (was !== (browser !== null)) tellBrowser();
 }
 
+/** how often the files the built-in browser follows are looked at again */
+const STATE_POLL_MS = 1000;
+
+/**
+ * Each document is saved as a temporary file renamed over it (server/state-document.ts), which a folder watch on macOS
+ * did not report for a minute and more: the two files are looked at by their own stat instead, which sees the rename.
+ */
 function watchState(): void {
-  if (stateWatch) return;
-  try {
-    stateWatch = watch(stateDir, (_event, name) => {
-      if (name === null || name === "preferences.json" || name === "address-pcs.json") updateBrowser();
+  if (stateWatched) return;
+  stateWatched = true;
+  for (const file of ["preferences.json", "address-pcs.json"]) {
+    watchFile(join(stateDir, file), { interval: STATE_POLL_MS }, (now, before) => {
+      if (now.mtimeMs !== before.mtimeMs || now.ino !== before.ino) updateBrowser();
     });
-  } catch (error) {
-    console.error(`Watching ${stateDir} failed: ${message(error)}`);
   }
 }
 
@@ -315,7 +329,7 @@ async function launch(): Promise<void> {
     if (quitting) return;
     try {
       // recorded as soon as it runs, so a crash of the app before it listens still leaves its pid behind
-      const running = await startServer(programs, { ...serverEnv(process.env, { hc, stateDir, port }), OVIS_DESKTOP_COMMAND_RECORD: savedPath }, log, 60_000, (child) => {
+      const running = await startServer(programs, { ...serverEnv(process.env, { hc, stateDir, port, windowSecret, ...(cdpFile === null ? {} : { browserDoor: cdpFile }), ...(commandLauncher === null ? {} : { commandDir }) }), OVIS_DESKTOP_COMMAND_RECORD: savedPath }, log, 60_000, (child) => {
         spawning = child;
         if (child.pid === undefined) return;
         writeSaved(savedPath, { port, server: { pid: child.pid, bun: programs.serverBinary, started: processStartSync(child.pid), ready: false } });
@@ -366,7 +380,7 @@ async function waitUntilEnded(pid: number, timeoutMs: number): Promise<void> {
 
 async function stopForQuit(): Promise<void> {
   quitting = true;
-  broker?.stop(true);
+  cdpDoor?.stop(true);
   spawning?.kill("SIGTERM");
   await busy;
   const running = server;
@@ -377,6 +391,9 @@ async function stopForQuit(): Promise<void> {
 function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
+
+/** the address the window's page is on its way to, until it commits or fails: a close meanwhile leaves a PC's page too */
+let loadingTo: string | null = null;
 
 function createWindow(): void {
   window = new BrowserWindow({
@@ -398,11 +415,24 @@ function createWindow(): void {
     event.preventDefault();
     cancelHide?.();
     cancelHide = window ? hideWindow(window, process.platform) : null;
+    // another PC of the account is reached only while the window is open: its page goes, and its relay session with it,
+    // also one still loading (a PC chosen just before the close), whose load the app's own page replaces
+    const pcPage = (url: string | null): boolean => url !== null && onPcPage(url, serverOrigin());
+    if (server && window && (pcPage(window.webContents.getURL()) || pcPage(loadingTo))) void window.loadURL(server.url).catch((error: unknown) => console.error(`Opening ${server?.url} failed: ${message(error)}`));
   });
   window.on("closed", () => { window = null; cancelHide = null; });
   guard(window.webContents);
   window.webContents.on("did-finish-load", () => tellLink(true));
-  window.webContents.on("did-start-navigation", (details) => { if (details.isMainFrame && !details.isSameDocument) { browser?.hide(); tabsShowable = false; } });
+  window.webContents.on("did-start-navigation", (details) => {
+    if (details.isMainFrame && !details.isSameDocument) {
+      loadingTo = details.url;
+      tabsShowable = false;
+      browser?.hide();
+      browser?.releaseHolds();
+    }
+  });
+  window.webContents.on("did-navigate", () => { loadingTo = null; });
+  window.webContents.on("did-fail-load", (_event, _code, _description, _url, isMainFrame) => { if (isMainFrame) loadingTo = null; });
   void window.loadFile(connectPage);
 }
 
@@ -581,6 +611,29 @@ function createMenu(): void {
     ? [{ role: "appMenu" }, { label: text("File"), submenu: [openInBrowser, { type: "separator" }, { role: "close" }] }, { role: "editMenu" }, view, { role: "windowMenu" }]
     : [{ label: text("File"), submenu: [openInBrowser, { type: "separator" }, { label: text("Quit"), accelerator: "CmdOrCtrl+Q", click: () => app.quit() }] }, { role: "editMenu" }, view];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+/** The server's pages in this window may reach Ovis's relays, for the account's other PCs (relayPages.ts). */
+function admitRelays(): void {
+  const relays = desktopRelays(process.env);
+  session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
+    if (!ours(details.url) || details.responseHeaders === undefined) { callback({}); return; }
+    callback({ responseHeaders: widenedHeaders(details.responseHeaders, relays) });
+  });
+}
+
+/**
+ * The server's own pages in this app's windows send the launch's secret with each request and socket to that server, so
+ * it can tell them from any other program on this PC that reaches its loopback address: only they may open, sign for
+ * and drive the account PCs the window opened (docs/account.md "The desktop app"). Never to another address, and never
+ * from a file the server shows at its address (an opaque origin).
+ */
+function markOwnWindow(): void {
+  session.defaultSession.webRequest.onBeforeSendHeaders((details, callback) => {
+    // the page's /ws too: without the header its live roster would leave the PCs the window opened out
+    if (!serverRequest(details.url, serverOrigin()) || !serverPage(details.frame)) { callback({}); return; }
+    callback({ requestHeaders: { ...details.requestHeaders, [WINDOW_SECRET_HEADER]: windowSecret } });
+  });
 }
 
 function allowPermissions(): void {
@@ -929,6 +982,9 @@ if (!app.requestSingleInstanceLock()) {
   const tabId = (value: unknown) => typeof value === "number" && Number.isSafeInteger(value) ? value : null;
   const steered = (tabs: BrowserTabs, id: number | null) => id !== null && tabs.list().some((tab) => tab.id === id && (tab.profile === "mine" || tab.held));
   ipcMain.handle("ovis:tabs", (event) => browserFor(event) ? browserView() : null);
+  // which panes' agents were started with the built-in browser as their tool, and as which agent, so the page can tell
+  // the one that was not (the right panel) and Settings how many of an agent's running launches have it
+  ipcMain.handle("ovis:tabs-agent-panes", (event) => browserFor(event) && cdpDoor ? grantedPanes(join(stateDir, BROWSER_TOKENS_DIR)) : null);
   ipcMain.handle("ovis:tabs-open", (event, url: unknown) => typeof url === "string" ? browserFor(event)?.open(url, "mine") ?? null : null);
   ipcMain.on("ovis:tabs-show", (event, id: unknown, bounds: unknown) => {
     const box = bounds as Partial<BrowserBounds> | null;
@@ -937,6 +993,7 @@ if (!app.requestSingleInstanceLock()) {
     if (tabs && tab !== null && numbers) tabs.show(tab, box as BrowserBounds);
   });
   ipcMain.on("ovis:tabs-hide", (event) => browserFor(event)?.hide());
+  ipcMain.handle("ovis:tabs-freeze", (event, id: unknown) => browserFor(event)?.freeze(tabId(id)) ?? null);
   ipcMain.on("ovis:tabs-showable", (event, showable: unknown) => { if (serverPage(event.senderFrame)) tabsShowable = showable === true; });
   ipcMain.handle("ovis:tabs-thumbnail", (event, id: unknown) => {
     const tab = tabId(id);
@@ -1012,6 +1069,8 @@ if (!app.requestSingleInstanceLock()) {
     // found before the first link: on Windows that takes several registry reads
     if (savedLinkBrowser) void browsers();
     allowPermissions();
+    admitRelays();
+    markOwnWindow();
     iconTone = desktopIconTone({ platform: process.platform, systemLightTheme: null, shouldUseDarkColors: nativeTheme.shouldUseDarkColors });
     createMenu();
     createWindow();

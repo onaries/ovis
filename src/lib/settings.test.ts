@@ -8,7 +8,7 @@ import baseline from "./themes.legacy-baseline.json";
 import { DEFAULT_THEME, ROLES, SHADOW_GEOMETRY, SUPPORTED_ENTRIES, THEME_IDS, themeColor as tableThemeColor } from "./themes.ts";
 import { DEFAULT_ID } from "../../scripts/generate-themes.ts";
 import { FONT_FAMILY_MAX_CHARS } from "./fontFamily.ts";
-import { DEFAULT_KEY_BAR_ITEMS, KEY_BAR_LEAN_ITEMS, migrateKeyBarItems , type KeyBarItem } from "./keyBar.ts";
+import { DEFAULT_KEY_BAR_ITEMS, KEY_BAR_FULL_ITEMS, KEY_BAR_LEAN_ITEMS, migrateKeyBarItems , type KeyBarItem } from "./keyBar.ts";
 import { SHARED_SETTING_KEYS } from "../../shared/preferences.ts";
 import { TELEMETRY_SETTINGS_KEYS, TELEMETRY_THEME_SIDE_KEYS, telemetrySettings } from "../../shared/telemetry.ts";
 import { NOTICE_VERSION } from "../../shared/telemetry-notice.ts";
@@ -122,10 +122,39 @@ describe("saved theme migration", () => {
     expect(loadSettings().terminalFontSize).toBe(18);
   });
 
-  it("lets an older tab's edit of the plain keys win over the stored key bar", () => {
+  it("lets an older tab's edit of the plain keys win over the stored key bar, with the buttons that tab drew at its start", () => {
     saveSettings(sanitizeSettings({ keyBarItems: [{ type: "key", key: "Escape" }, { type: "panel", panel: "arrows" }] }));
     oldSaveSettings({ ...readOld(), keyBarItems: [{ type: "key", key: "Escape" }, { type: "key", key: "F5" }] });
-    expect(loadSettings().keyBarItems).toEqual([{ type: "key", key: "Escape" }, { type: "key", key: "F5" }]);
+    expect(loadSettings().keyBarItems).toEqual([...CONTROLS, { type: "key", key: "Escape" }, { type: "key", key: "F5" }]);
+  });
+
+  const CONTROLS: KeyBarItem[] = [{ type: "control", control: "direct" }, { type: "control", control: "paste" }, { type: "control", control: "attach" }];
+  const withoutControls = (items: readonly KeyBarItem[]): KeyBarItem[] => items.filter((item) => item.type !== "control");
+
+  it("starts a device that saved nothing on Lean", () => {
+    expect(loadSettings().keyBarItems).toEqual(KEY_BAR_LEAN_ITEMS);
+    putOld({ terminalFontSize: 18 });
+    expect(loadSettings().keyBarItems).toEqual(KEY_BAR_LEAN_ITEMS);
+  });
+
+  it("keeps Basic, Lean and a custom bar stored before the Input line switch, Paste and Attach files were keys showing all three where they were", () => {
+    for (const layout of [KEY_BAR_FULL_ITEMS, KEY_BAR_LEAN_ITEMS]) {
+      records.set("ovis:key-bar", JSON.stringify({ items: withoutControls(layout), custom: null, history: true }));
+      expect(loadSettings().keyBarItems).toEqual(layout);
+    }
+    const custom: KeyBarItem[] = [{ type: "key", key: "F5" }, { type: "panel", panel: "replies" }];
+    records.set("ovis:key-bar", JSON.stringify({ items: custom, custom, history: true }));
+    expect(loadSettings().keyBarItems).toEqual([...CONTROLS, ...custom]);
+    expect(loadSettings().keyBarCustomItems).toEqual([...CONTROLS, ...custom]);
+  });
+
+  it("keeps a bar the Input line switch, Paste or Attach files was moved on or taken off, and gives them back after a tab of an older build saved it", () => {
+    const moved: KeyBarItem[] = [{ type: "key", key: "Escape" }, { type: "control", control: "paste" }];
+    saveSettings(sanitizeSettings({ keyBarItems: moved }));
+    expect(loadSettings().keyBarItems).toEqual(moved);
+    // that build draws the three itself, and writes the record without them or the mark this build adds
+    records.set("ovis:key-bar", JSON.stringify({ items: withoutControls(moved), custom: null, history: true }));
+    expect(loadSettings().keyBarItems).toEqual([...CONTROLS, ...withoutControls(moved)]);
   });
 
   it("gives a fixed layout stored before the History key that key once, and keeps a bar saved without it", () => {
@@ -138,12 +167,12 @@ describe("saved theme migration", () => {
 
     // a record from before the separate key bar record: Basic as it was then
     records.clear();
-    putOld({ keyBarItems: DEFAULT_KEY_BAR_ITEMS.filter((item) => item.type !== "panel") });
-    expect(loadSettings().keyBarItems).toEqual(DEFAULT_KEY_BAR_ITEMS);
+    putOld({ keyBarItems: KEY_BAR_FULL_ITEMS.filter((item) => item.type !== "panel" && item.type !== "control") });
+    expect(loadSettings().keyBarItems).toEqual(KEY_BAR_FULL_ITEMS);
   });
 
   it("keeps a stored bar whose main record holds no plain keys at all", () => {
-    const items: KeyBarItem[] = [...DEFAULT_KEY_BAR_ITEMS, { type: "panel", panel: "arrows" }];
+    const items: KeyBarItem[] = [...KEY_BAR_FULL_ITEMS, { type: "panel", panel: "arrows" }];
     putOld({ language: "en" });
     records.set("ovis:key-bar", JSON.stringify({ items, custom: null, history: true }));
     expect(loadSettings().keyBarItems).toEqual(items);
@@ -956,8 +985,16 @@ describe("telemetry settings snapshot", () => {
     expect(telemetrySettings({ ...snapshot, theme: "neon" })).toBeNull();
     expect(telemetrySettings({ ...snapshot, theme: null })).toBeNull();
     expect(telemetrySettings({ ...snapshot, terminalFontSize: 9 })).toBeNull();
+    for (const size of [9, 10]) {
+      const reported = telemetrySettingsSnapshot(sanitizeSettings({ terminalFontSize: size, uiFontSize: size }));
+      expect(reported.terminalFontSize).toBe(10);
+      expect(reported.uiFontSize).toBe(11);
+    }
     expect(telemetrySettings({ ...snapshot, terminalWheelSpeed: 2.5 })).toBeNull();
     expect(telemetrySettings({ ...snapshot, chatFontSize: 10 })).toBeNull();
+    for (const size of [9, 10]) expect(telemetrySettingsSnapshot(sanitizeSettings({ chatFontSize: size })).chatFontSize).toBe(11);
+    expect(telemetrySettingsSnapshot(sanitizeSettings({ chatFontSize: 12 })).chatFontSize).toBe(12);
+    expect(telemetrySettingsSnapshot(sanitizeSettings({})).chatFontSize).toBeNull();
     expect(telemetrySettings({ ...snapshot, quickReplyCount: 13 })).toBeNull();
     expect(telemetrySettings({ ...snapshot, usageHiddenCount: 65 })).toBeNull();
     expect(telemetrySettings(Object.assign(Object.create({ inherited: true }), snapshot))).toBeNull();
@@ -1054,6 +1091,19 @@ it("drops the folder grouping an older version stored", () => {
   expect(sanitizeSettings({ sidebarGrouping: "directory" })).not.toHaveProperty("sidebarGrouping");
 });
 
+describe("interface and terminal font minimums", () => {
+  it("accepts 9 and 10 without changing defaults or ceilings", () => {
+    expect(DEFAULT_SETTINGS.uiFontSize).toBeNull();
+    expect(DEFAULT_SETTINGS.terminalFontSize).toBe(13);
+    for (const size of [9, 10, 13, 22]) expect(sanitizeSettings({ terminalFontSize: size }).terminalFontSize).toBe(size);
+    expect(sanitizeSettings({ terminalFontSize: 1 }).terminalFontSize).toBe(9);
+    expect(sanitizeSettings({ terminalFontSize: 99 }).terminalFontSize).toBe(22);
+    for (const size of [9, 10, 14, 20]) expect(sanitizeSettings({ uiFontSize: size }).uiFontSize).toBe(size);
+    expect(sanitizeSettings({ uiFontSize: 1 }).uiFontSize).toBe(9);
+    expect(sanitizeSettings({ uiFontSize: 99 }).uiFontSize).toBe(20);
+  });
+});
+
 describe("chat font size", () => {
   it("follows the density until one is chosen, and keeps a chosen one within bounds", () => {
     expect(chatFontSize(DEFAULT_SETTINGS)).toBe(14);
@@ -1061,6 +1111,7 @@ describe("chat font size", () => {
     expect(chatFontSize(sanitizeSettings({ density: "compact", chatFontSize: 17 }))).toBe(17);
     expect(sanitizeSettings({ chatFontSize: 99 }).chatFontSize).toBe(CHAT_FONT_MAX);
     expect(sanitizeSettings({ chatFontSize: 2 }).chatFontSize).toBe(CHAT_FONT_MIN);
+    for (const size of [9, 10, 11, 24]) expect(sanitizeSettings({ chatFontSize: size }).chatFontSize).toBe(size);
     expect(sanitizeSettings({ chatFontSize: 15.6 }).chatFontSize).toBe(16);
     expect(sanitizeSettings({ chatFontSize: "18" }).chatFontSize).toBeNull();
     expect(sanitizeSettings({ terminalFontSize: 15 }).chatFontSize).toBeNull();

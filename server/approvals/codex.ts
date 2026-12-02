@@ -28,6 +28,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { meetsMinVersion } from "../../shared/agent-catalog.ts";
 import type { PaneContext } from "../../shared/protocol.ts";
+import { codexArgsAt } from "../codex-executable.ts";
 import { shellCommandLine } from "../shell-agent.ts";
 import { askOf, tokenContext, type CodexAsk, type ServedStatus, type ServedThreadSettings } from "./codex-status.ts";
 import { modelPage, type CodexModel } from "./codex-models.ts";
@@ -228,6 +229,38 @@ export function serverArgs(args: readonly string[]): { server: string[]; tui: st
   return { server, tui: [...args] };
 }
 
+/** What `codex resume` picks a session by, besides its id. */
+const RESUME_PICKS = new Set(["--last", "--all", "--include-non-interactive"]);
+const THREAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The command that brings a running Codex TUI back on `thread`: `codex resume [flags] <thread>`, its flags the ones
+ * `codex resume` takes as the launch gave them (0.171.0's `codex resume --help`). Its server address goes: that server
+ * ends with the terminal, and the plain TUI is what the launcher falls back to too. A prompt after `--` was the first
+ * message, sent once. Null for arguments read any other way (a subcommand, a flag not known here), which then resume
+ * as before: not at all.
+ */
+export function codexResumeArgv(argv: readonly string[], thread: string): string[] | null {
+  const at = codexArgsAt(argv);
+  if (at === null || !THREAD_ID.test(thread)) return null;
+  // a Codex resumed before: what it picked (an id, `--last`) and a prompt with it go, `thread` is what it shows now
+  const resumed = argv[at] === "resume";
+  const args = argv.slice(resumed ? at + 1 : at);
+  const kept: string[] = [];
+  for (let index = 0; index < args.length; index++) {
+    const arg = args[index]!;
+    if (arg === "--") break;
+    if (resumed && (!arg.startsWith("-") || RESUME_PICKS.has(arg))) continue;
+    const [flag, inline] = arg.startsWith("--") && arg.includes("=") ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)] : [arg, undefined];
+    if (flag === "--remote") { if (inline === undefined) index++; continue; }
+    if (!SHARED_FLAGS.has(flag) && !TUI_FLAGS.has(flag)) return null;
+    const value = inline ?? args[++index];
+    if (value === undefined) return null;
+    kept.push(flag, value);
+  }
+  return ["codex", "resume", ...kept, thread.toLowerCase()];
+}
+
 /** The launcher the pane runs: the server, then the real TUI on it, or plain `codex` when the server does not come up. */
 export function launcherScript(dir: string, server: readonly string[], tui: readonly string[], plain: readonly string[]): string {
   const words = (args: readonly string[]) => args.length ? ` ${shellCommandLine("posix", args[0]!, args.slice(1))}` : "";
@@ -337,6 +370,12 @@ class Connection {
   private readonly subscribed = new Set<string>();
   /** Threads the server answered Ovis's subscription for: it sent any question of theirs still waiting by then. */
   private readonly resumed = new Set<string>();
+  /**
+   * The pane's own thread while it is as Codex announced it: started idle, no turn run since. 0.171.0 refuses a resume
+   * before its first turn, so this is how startTurn knows no question of it waits and its first turn may start. Only
+   * there, where the thread is also the only one loaded: after a /resume the TUI may show another thread's question.
+   */
+  private fresh: string | null = null;
   /** Threads that are not the pane's own: subagents, and the ephemeral ones Codex runs aside (it titles a thread in one). */
   private readonly subagents = new Set<string>();
   private readonly changes = new Map<string, FileChange[]>();
@@ -539,7 +578,8 @@ class Connection {
    */
   async startTurn(threadId: string, input: string, clientId: string, mayWrite: () => boolean, outputSchema?: Record<string, unknown>): Promise<"unsent" | "unknown" | ServedTurn> {
     const own = (): boolean => !this.closed && this.sure && this.thread === threadId;
-    const ready = (): boolean => own() && this.runs === false && this.waitsOnNone() && this.held.size === 0;
+    const quiet = (): boolean => this.waitsOnNone() || (this.fresh === threadId && this.questions().length === 0);
+    const ready = (): boolean => own() && this.runs === false && quiet() && this.held.size === 0;
     const taken = (): ServedTurn | "unsent" => (own() ? this.running() : null) ?? "unsent";
     // which threads are loaded comes first: after a /resume or /new the TUI may show another, and a turn this one
     // runs is then no turn of the pane's to wait behind
@@ -552,6 +592,8 @@ class Connection {
     // read again after the lookup: a turn may have started meanwhile
     if (!ready()) return taken();
     if (!mayWrite()) return "unsent";
+    // the shortcut of a thread as Codex announced it holds for one request: whatever comes back, a turn may run now
+    this.fresh = null;
     // an output schema constrains this turn's final message (0.171.0 TurnStartParams.outputSchema)
     const reply = await this.within("turn/start", { threadId, clientUserMessageId: clientId, input: [{ type: "text", text: input, text_elements: [] }], ...(outputSchema && { outputSchema }) });
     if (reply === "unknown") return "unknown";
@@ -681,6 +723,7 @@ class Connection {
       return;
     }
     this.subscribed.add(threadId);
+    const followed = this.resumed.has(threadId);
     this.resumed.add(threadId);
     const result = answer["result"];
     if (!isObject(result) || !isObject(result["thread"]) || result["thread"]["id"] !== threadId) return;
@@ -689,6 +732,8 @@ class Connection {
     this.started(thread, following !== undefined);
     if (this.thread === threadId) {
       this.threadRuns(runsTurn(thread["status"]));
+      // the first resume found the thread at rest: a turn that ran before it took ended unheard (no turn/completed)
+      if (!followed && this.runs === false) this.tellTurnEnds(true);
       this.resumedActive = this.runs === true;
       // The reply seeds the snapshot; don't replace a live notification received in the meantime.
       if (this.settings === before || this.settings === undefined || this.settings.initial) this.tellSettings(result, "resume");
@@ -834,12 +879,23 @@ class Connection {
         if (!isObject(thread)) break;
         this.started(thread, true);
         if (this.thread !== null && thread["id"] === this.thread && this.settings === undefined) this.tellSettings(thread, "start");
+        // only while nothing else was heard of it: an announcement can come after the thread's own first turn started
+        if (this.thread !== null && thread["id"] === this.thread && runsTurn(thread["status"]) === false && this.runs === null && this.turnId === null) {
+          this.fresh = this.thread;
+          this.threadRuns(false);
+        }
         break;
       }
       case "thread/status/changed": {
         const status = isObject(params["status"]) ? params["status"] : {};
-        if (threadId !== null && threadId === this.thread) this.threadRuns(runsTurn(status));
+        if (threadId !== null && threadId === this.thread) {
+          this.threadRuns(runsTurn(status));
+          // Codex tells a turn's turn/completed only to the thread's subscribers: of a thread Ovis does not follow (a
+          // first turn that ended before Ovis's resume took), this is the end of every turn waited for
+          if (this.runs === false && !this.resumed.has(threadId)) this.tellTurnEnds(true);
+        }
         if (threadId === null || status["type"] !== "active") break;
+        if (threadId === this.fresh) this.fresh = null;
         if (this.ownTurn(threadId) && this.turn !== "running") this.turn = "running";
         void this.subscribe(threadId);
         break;
@@ -850,6 +906,7 @@ class Connection {
         if (threadId !== null && typeof turn["rootTurnId"] === "string" && turn["rootTurnId"] !== turn["id"]) this.subagents.add(threadId);
         if (threadId === null || this.subagents.has(threadId)) break;
         this.own(threadId, true);
+        if (threadId === this.fresh) this.fresh = null;
         const before = this.turnId;
         this.turn = "running";
         this.runs = true;

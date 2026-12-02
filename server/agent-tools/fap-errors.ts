@@ -19,7 +19,6 @@ const CODES: Readonly<Record<string, readonly [string, string?]>> = {
   self_target: ["scope_denied", "Address a thread you created."],
   not_owner: ["scope_denied", "Address a thread you created (thread_list)."],
   taken_over: ["scope_denied", "A person holds this thread: leave it to them."],
-  person_only: ["scope_denied", "Do not retry: pick another harness from harnesses(); only a person may prompt this one."],
   time_limit: ["scope_denied", "Create a new thread for new work."],
   rate_limited: ["scope_denied", "Wait a minute, then call again."],
   waiting_human: ["scope_denied", "A person answers the child's card in Ovis: read the thread later (thread_read with wait_ms)."],
@@ -33,7 +32,9 @@ const CODES: Readonly<Record<string, readonly [string, string?]>> = {
 export function fromRefusal(reply: Json, code?: string, next_action?: string): Failure {
   const error = isRecord(reply.error) ? reply.error : {};
   const ovis = typeof error.code === "string" ? error.code : "unavailable";
-  const [mapped, advice] = CODES[ovis] ?? ["unsupported"];
+  const reason = typeof error.reason === "string" ? error.reason : ovis === "unavailable" ? "delivery_unknown" : undefined;
+  // a pinned spec that changed is its own spec code; any other reason refines Ovis's mapped one
+  const [mapped, advice] = reason === "driver_changed" ? ["driver_changed", "Restore the spec file, or create a new thread."] : CODES[ovis] ?? ["unsupported"];
   return fail(code ?? mapped, typeof error.message === "string" ? error.message : "Refused.", next_action ?? advice,
-    { ovis_code: ovis, ...(ovis === "unavailable" && { reason: "delivery_unknown" }) });
+    { ovis_code: ovis, ...(reason && { reason }) });
 }

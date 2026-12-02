@@ -70,6 +70,12 @@ export const SETUP_KO: Record<string, string> = {
   "Old record": "오래된 기록",
   "Install another agent ({count})": "다른 에이전트 설치 ({count})",
   "A browser the agent can drive: Ovis adds an MCP server at a fixed version when it starts this agent. That browser uses a profile of its own, without your sign-ins, and Ovis does not watch or limit it. Applies from the next start; an agent started from a terminal is not changed.": "에이전트가 다룰 수 있는 브라우저입니다. Ovis가 이 에이전트를 띄울 때 버전을 고정한 MCP 서버를 붙입니다. 그 브라우저는 따로 만든 프로필을 써서 내 로그인은 쓰지 않고, Ovis가 지켜보거나 막지 않습니다. 다음에 띄울 때부터 적용되고, 터미널에서 직접 띄운 에이전트는 바뀌지 않습니다.",
+  "The agent drives tabs of its own in this app's built-in browser: Ovis adds Playwright MCP pointed at them, and gives the agent their address for a browser tool of its own. Your blocked sites apply, and its tabs keep cookies apart from yours. Applies from the next start; an agent started from a terminal is not changed.": "에이전트가 이 앱의 내장 브라우저에서 자기 탭을 조종합니다. Ovis가 그 탭에 연결된 Playwright MCP를 붙이고, 에이전트가 가진 브라우저 도구도 붙을 수 있게 주소를 알려 줍니다. 차단한 사이트가 그대로 적용되고, 에이전트 탭의 쿠키는 내 탭과 따로 보관됩니다. 다음 실행부터 적용되며, 터미널에서 직접 띄운 에이전트는 바뀌지 않습니다.",
+  "The agent drives tabs of its own in the browser this PC runs for it: Ovis adds Playwright MCP pointed at them, and gives the agent their address for a browser tool of its own. Your blocked sites apply. Applies from the next start; an agent started from a terminal is not changed.": "에이전트가 이 PC가 돌리는 브라우저에서 자기 탭을 다룹니다. Ovis가 그 탭을 가리키는 Playwright MCP를 더하고, 에이전트 자신의 브라우저 도구용으로 주소도 알려 줍니다. 차단한 사이트는 열리지 않습니다. 다음 시작부터 적용되며, 터미널에서 시작한 에이전트는 바뀌지 않습니다.",
+  "Running now with this browser: {count}": "지금 이 브라우저를 받아 실행 중: {count}",
+  "None running has it yet: start a new one from Ovis.": "아직 받은 에이전트 없음: Ovis에서 새로 띄우세요.",
+  "Agents Ovis starts get it as tools; one typed in a terminal uses ovis browser.": "Ovis에서 띄운 에이전트는 도구로 받고, 터미널에 직접 친 에이전트는 ovis browser 명령을 씁니다.",
+  "Only agents Ovis starts (+, New worktree) get it: {command} typed in a terminal does not.": "Ovis에서 띄운 에이전트(+, 새 워크트리)만 받습니다. 터미널에 직접 친 {command}에는 붙지 않습니다.",
   "Other model…": "다른 모델…",
   "Let agents call other agents": "다른 에이전트 부르기",
   "On this PC only. Only you can approve requests.": "이 PC에서만. 승인은 직접 해요.",
@@ -85,4 +91,5 @@ export const SETUP_KO: Record<string, string> = {
   "On: pi runs each shell command without asking, here and in its terminal. Applies from the next start.": "켜면 pi가 셸 명령을 묻지 않고 실행합니다(여기와 터미널 모두). 다음 시작부터 적용됩니다.",
   "Move {name} up": "{name} 위로 이동",
   "Move {name} down": "{name} 아래로 이동",
+  "Sign in to {agent} to see its models": "{agent}에 로그인하면 모델 목록이 보여요",
 };

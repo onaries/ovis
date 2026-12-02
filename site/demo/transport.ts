@@ -1,6 +1,6 @@
 import { NO_AGENT_MESSAGE } from "../../shared/submit-outcome.ts";
 import { resolveHerdrKeys } from "../../shared/herdr-keys.ts";
-import type { AgentIntegration, AgentStatus, CommandForm, CommandOutcome, ConversationTurn, DevicePairedEvent, DevicePairedSeenEvent, DevicesRevokedAll, HealthAuth, IntegrationsResponse, Machine, MachineEvent, OmoActivity, OmoTask, PairedDevice, PairingCode, PaneBackgroundAgentDetail, PaneDirection, PaneFindMatch, PaneFindRequest, PaneMoved, PanePlan, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, PendingMessage, PlanStep, PluginActionResult, PluginActions, PluginActionsResponse, PortalStatus, RelayStatus, SecuritySummary, ServerMessage, SessionSnapshot, SlashCommand, TabMoved, TabMovedToWorkspace, UsageReport, WorkspaceCreated, WorkspaceInfo, WorktreeEntry, WorktreeInventory, WorktreeListing, WorktreeOpened, WorktreeRemoved } from "../../shared/protocol.ts";
+import type { AgentIntegration, AgentStatus, CommandForm, CommandOutcome, ConversationTurn, DevicePairedEvent, DevicePairedSeenEvent, DevicesRevokedAll, HealthAuth, IntegrationsResponse, Machine, MachineEvent, OmoActivity, OmoTask, PairedDevice, PairingCode, PaneBackgroundAgentDetail, PaneDirection, PaneFindMatch, PaneFindRequest, PaneMoved, PanePlan, PaneResized, PaneSplit, PaneSwapped, PaneZoomed, PendingMessage, PlanStep, PluginActionResult, PluginActions, PluginActionsResponse, PortalStatus, RelayStatus, SecuritySummary, ServerMessage, SessionSnapshot, SideQuestionAnswer, SlashCommand, TabMoved, TabMovedToWorkspace, UsageReport, WorkspaceCreated, WorkspaceInfo, WorktreeEntry, WorktreeInventory, WorktreeListing, WorktreeOpened, WorktreeRemoved } from "../../shared/protocol.ts";
 import type { PushSubscriptionStatus, RepoBranchComparison, RepoDiffFile, RepoDiffFileList, RepoDiffFilePatch, RepoDiffRefs, RepoDiffRepository, RepoDiffScope, SessionHistoryAgent, SessionHistoryResponse, SessionResumeResponse } from "../../shared/protocol.ts";
 import { nextTabLabels, normalizeThemeChange, preferencesConflict, preferencesPutBody, type SharedPreferences } from "../../shared/preferences.ts";
 import type { PullRequestCheckLog, PullRequestView } from "../../shared/pull-request.ts";
@@ -20,7 +20,7 @@ import { closeLayoutPane, moveLayoutPane, resizeLayout, setLayoutSplitRatio, spl
 import { thisDeviceLabel } from "../../src/lib/phone.ts";
 import { rollupStatus } from "../../src/lib/status.ts";
 import { movedTabOrder } from "../../src/lib/tabOrder.ts";
-import { agentSkillRows, CHATS, DEMO_AGENT_CATALOG, DEMO_PUSH, PROMPT, resumedSession, SESSION_HISTORY_AGENTS, sessionHistoryRows, SPECS, type DemoSpec } from "./fixtures.ts";
+import { agentSkillRows, CHATS, DEMO_AGENT_CATALOG, DEMO_PUSH, PROMPT, resumedSession, SESSION_HISTORY_AGENTS, sessionHistoryRows, SIDE_QUESTION_ANSWER, SPECS, type DemoSpec } from "./fixtures.ts";
 import { DemoHistory } from "./history.ts";
 import { memoryRoute } from "./memory.ts";
 import { screenAgent, screenCommand, screenFrame } from "./agentScreens.ts";
@@ -595,14 +595,16 @@ const CLAUDE_HIDDEN: SlashCommand[] = [
   { name: "heapdump", description: "Write a heap snapshot", source: "builtin", visibility: "agent-hidden", forms: [{ match: "bare", interaction: "none" }] },
 ];
 /**
- * Claude builtins the recording predates: a side question answered on the screen alone, a context
- * report the transcript keeps, and the terminal's session picker (the chat opens the folder's
+ * Claude builtins the recording predates: a side question answered on the screen alone (Chat asks it beside the
+ * conversation instead, POST /api/pane/side-question), a context report the transcript keeps, a picker its screen
+ * opens (/advisor), and the terminal's session picker (the chat opens the folder's
  * earlier sessions for it, components/SessionHistory.tsx).
  */
 const CLAUDE_LATER: SlashCommand[] = [
   { name: "btw", description: "Ask a side question without adding it to the conversation", source: "builtin", forms: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }] },
   { name: "resume", description: "Resume a conversation by ID or name", source: "builtin", forms: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "terminal" }] },
   { name: "context", description: "Show how the context window is used", source: "builtin", forms: [{ match: "bare", interaction: "none" }] },
+  { name: "advisor", description: "Choose the advisor model", source: "builtin", forms: [{ match: "bare", interaction: "terminal" }, { match: "other", interaction: "none" }] },
 ];
 
 /**
@@ -1046,6 +1048,7 @@ function usageReport(): UsageReport {
 /** No real credential is involved anywhere. */
 const DEVICE_STATE = new URLSearchParams(location.search).get("demo_devices");
 const ACCOUNT_MEMBER = new URLSearchParams(location.search).get("demo_account") === "member";
+let demoApprovalRequired = false;
 const CONNECTION_DROPS = new URLSearchParams(location.search).get("demo_connection") === "drops";
 let connectionLost = false;
 if (new URLSearchParams(location.search).get("demo_connection") === "switch") Object.assign(globalThis, {
@@ -1202,6 +1205,15 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
     return json({ seen: true }, 200, { "cache-control": "no-store" });
   }
   if (path === "/api/account/status" && ACCOUNT_MEMBER) return json({ account: "demo-account", unlinked: [], removals: [], adds: [], blocked: [] }, 200, { "cache-control": "no-store" });
+  if (path === "/api/account/approval") {
+    if (!ACCOUNT_MEMBER || demoAuth.role === "watch") return error("not_found", "Unavailable on this PC", 404);
+    if (method === "POST") {
+      const body = await bodyOf(init, input);
+      if (typeof body?.required !== "boolean") return error("request_changed", "No device is waiting", 409);
+      demoApprovalRequired = body.required;
+    }
+    return json({ required: demoApprovalRequired, requests: [] }, 200, { "cache-control": "no-store" });
+  }
   if (DEVICE_STATE !== null) {
     if (path === "/api/devices") {
       if (deviceListHeld) await deviceListHeld;
@@ -1394,6 +1406,8 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
   if (path === "/api/push" || path.startsWith("/api/push/")) return pushRoute(path, method, init);
   if (path === "/api/alerts/webhook" || path === "/api/alerts/webhook/test") return alertWebhookRoute(path, method, init);
   if (path === "/api/memory" || path.startsWith("/api/memory/")) return memoryRoute(path, method, init);
+  // the demo's PC runs no browser of its own for its agents (server/browser-host/routes.ts)
+  if (path === "/api/browser" || path.startsWith("/api/browser/")) return error("no_server_browser", "This PC runs no browser of its own", 404);
   if (path === "/api/machines/settings") return json({ auto_update_bridges: true });
   if (path.startsWith("/api/machines/")) return error("demo", "remote PCs need a real machine", 404);
 
@@ -1608,6 +1622,8 @@ async function route(url: URL, method: string, init: RequestInit | undefined, in
   }
   if (path === "/api/pane/artifacts") return json({ artifacts: [] });
   if (path === "/api/pane/btw") return json({ topics: [], more: false });
+  if (path === "/api/pane/side-question") return json({ answer: SIDE_QUESTION_ANSWER, via: "fork", thread: "demo" } satisfies SideQuestionAnswer);
+  if (path === "/api/pane/side-question/close") return json({ ok: true });
   // the demo's agents are recordings, with no session to take a model change: each pill stays display-only, as for a pane without a data path
   if (path === "/api/pane/model") return error("no_model_control", "This pane's agent takes no model change from here", 404);
   if (path === "/api/pane/omo-tasks") return json({ tasks: keyOfPane.get(paneId) === "flaky" ? BACKGROUND_TASKS : [], runs: [], server_time: new Date().toISOString() } satisfies OmoActivity);

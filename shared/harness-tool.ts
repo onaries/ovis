@@ -21,6 +21,9 @@ export const LEGACY_CONTRACT = "ovis-harness/0";
 export type Contract = typeof FAP_FACE | typeof FAP_CONTRACT | typeof LEGACY_CONTRACT;
 export type FapCallName = keyof typeof FAP_CALL_SCHEMAS;
 export const fapCallName = (value: unknown): value is FapCallName => typeof value === "string" && Object.hasOwn(FAP_CALL_SCHEMAS, value);
+/** The browser calls (`ovis_browser_*`, server/agent-tools/browser-calls.ts): Ovis's extensions that drive the Ovis browser. */
+export const BROWSER_CALLS = (Object.keys(FAP_CALL_SCHEMAS) as FapCallName[]).filter(name => name.startsWith("ovis_browser_"));
+export const browserCall = (value: unknown): value is FapCallName => fapCallName(value) && value.startsWith("ovis_browser_");
 export const harnessStopReason = (value: string): string => schema.$defs.TurnResult.properties.stop_reason.enum.includes(value) ? value : "unknown";
 export type HarnessVerb = keyof typeof TOOL_SCHEMAS;
 export type LegacyVerb = keyof typeof LEGACY_TOOL_SCHEMAS;
@@ -74,4 +77,5 @@ export const harnessVerb = (value: unknown): value is HarnessVerb => typeof valu
 export const legacyVerb = (value: unknown): value is LegacyVerb => typeof value === "string" && Object.hasOwn(LEGACY_TOOL_SCHEMAS, value);
 export const isView = (verb: string) => VIEW_VERBS.some(v => v === verb);
 export const answer = <K extends string, B extends object>(kind: K, body: B) => ({ contract: FAP_CONTRACT, kind, ...body });
-export const refuse = (code: string, message: string) => answer("refusal", { error: { code, message } });
+/** `reason` is the FAP spec's `details.reason` for a refusal the face tells apart (`no_turn`, `driver_changed`). */
+export const refuse = (code: string, message: string, reason?: string) => answer("refusal", { error: { code, message, ...(reason && { reason }) } });

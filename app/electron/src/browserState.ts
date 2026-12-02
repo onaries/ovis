@@ -1,13 +1,11 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { browserBlockedSites, canonicalHost, type BrowserPolicy, type OvisEndpoint } from "../../../shared/browser-policy.ts";
+import { addressPcEndpoints, browserBlockedSites, type BrowserPolicy, type OvisEndpoint } from "../../../shared/browser-policy.ts";
 
 export interface BrowserState {
   enabled: boolean;
   policy: BrowserPolicy;
 }
-
-const DEFAULT_PORT: Record<string, number> = { "http:": 80, "https:": 443 };
 
 function readJson(path: string): unknown {
   try {
@@ -30,16 +28,7 @@ export function readBrowserState(stateDir: string, serverPort: number | null, de
   const settings = typeof preferences === "object" && preferences !== null ? (preferences as { settings?: unknown }).settings : null;
   const shared = typeof settings === "object" && settings !== null ? settings as Record<string, unknown> : {};
   const blocked = browserBlockedSites(shared["browserBlockedSites"]);
-  const ovis: OvisEndpoint[] = serverPort === null ? [] : [{ host: "localhost", port: serverPort }];
-  const pcs = readJson(join(stateDir, "address-pcs.json"));
-  for (const pc of Array.isArray(pcs) ? pcs : []) {
-    const address = typeof pc === "object" && pc !== null ? (pc as { address?: unknown }).address : null;
-    if (typeof address !== "string") continue;
-    try {
-      const url = new URL(address);
-      ovis.push({ host: url.hostname, port: url.port === "" ? DEFAULT_PORT[url.protocol] ?? 443 : Number(url.port) });
-    } catch {}
-  }
+  const ovis: OvisEndpoint[] = [...(serverPort === null ? [] : [{ host: "localhost", port: serverPort }]), ...addressPcEndpoints(readJson(join(stateDir, "address-pcs.json")))];
   return { enabled: !debugging && shared["builtInBrowser"] === true, policy: { blocked, ovis } };
 }
 
@@ -48,15 +37,6 @@ export function debuggingSwitch(has: (name: string) => boolean): boolean {
   return has("remote-debugging-port") || has("remote-debugging-pipe");
 }
 
-/** this PC's own addresses outside loopback, as `os.networkInterfaces()` lists them, in the host form the policy compares */
-export function ownAddresses(interfaces: Record<string, { address: string; internal: boolean }[] | undefined>): string[] {
-  return Object.values(interfaces).flatMap((entries) => (entries ?? []).filter((entry) => !entry.internal).map((entry) => hostForm(entry.address.replace(/%.*$/, ""))));
-}
-
-/** an address as a URL's hostname holds it: an IPv6 one in brackets, canonical */
-export function hostForm(address: string): string {
-  return canonicalHost(address.includes(":") ? `[${address}]` : address);
-}
 
 /**
  * Whether tabs nobody looks at may be drawn off the screen (browserTabs.ts's stage): Linux under X11 only so far. macOS
@@ -65,4 +45,31 @@ export function hostForm(address: string): string {
  */
 export function stageSupported(platform: string, env: Record<string, string | undefined>): boolean {
   return platform === "linux" && env["XDG_SESSION_TYPE"] !== "wayland" && !env["WAYLAND_DISPLAY"];
+}
+
+/**
+ * Whether a frame is the app's server page, the only one the built-in browser answers (main.ts's IPC): a top frame whose
+ * real origin is the server's and whose address is on it. A subframe, a file's HTML the server shows in an opaque origin,
+ * or another site's page is not.
+ */
+/** A request to the server at `server` (its http origin), its WebSocket (`ws:`/`wss:`, as webRequest names it) included. */
+export function serverRequest(url: string, server: string | null): boolean {
+  if (server === null) return false;
+  try {
+    const target = new URL(url);
+    if (target.protocol === "ws:") target.protocol = "http:";
+    else if (target.protocol === "wss:") target.protocol = "https:";
+    return target.origin === server;
+  } catch {
+    return false;
+  }
+}
+
+export function serverFrame(frame: { parent: unknown; origin: string; url: string } | null | undefined, server: string | null): boolean {
+  if (frame == null || frame.parent !== null || server === null || frame.origin !== server) return false;
+  try {
+    return new URL(frame.url).origin === server;
+  } catch {
+    return false;
+  }
 }

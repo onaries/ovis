@@ -1,5 +1,5 @@
 /**
- * xterm reads no CSS, so `terminalTheme()` mirrors the
+ * The terminal (src/lib/ghostty/) reads no CSS, so `terminalTheme()` mirrors the
  * `--term-*` tokens of each theme for PaneTerminal's theme object.
  */
 
@@ -15,7 +15,7 @@ import { AGENT_GROUP_SORTS, type AgentGroupSort } from "../../shared/attention.t
 import { chatFontStack, sanitizeFontFamily } from "./fontFamily.ts";
 import { fontScale, sanitizeUiFontSize, uiFontStack } from "./typography.ts";
 import { sanitizeKeyBarExtras, type KeyBarExtra } from "./keys.ts";
-import { DEFAULT_KEY_BAR_ITEMS, migrateKeyBarItems, sanitizeKeyBarItems, withHistoryKey, type KeyBarCustomStyle, type KeyBarItem } from "./keyBar.ts";
+import { DEFAULT_KEY_BAR_ITEMS, migrateKeyBarItems, sanitizeKeyBarItems, withControls, withHistoryKey, type KeyBarCustomStyle, type KeyBarItem } from "./keyBar.ts";
 import { applyThemeEntry, CUSTOM_ROWS_STORAGE_KEY, CUSTOM_THEMES_STORAGE_KEY, DARK_QUERY, DEFAULT_MARKDOWN_STYLE, defaultThemeSetting, MARKDOWN_STYLE_STORAGE_KEY, MARKDOWN_STYLES, readStoredAppearance, resolveTheme, sanitizeAppearance, sanitizeMarkdownStyle, savedMarkdownStyle, SETTINGS_STORAGE_KEY, THEMES_STORAGE_KEY, type MarkdownStyle, type ResolvedTheme, type ThemeSetting } from "./themeBoot.ts";
 
 export { DEFAULT_MARKDOWN_STYLE, MARKDOWN_STYLE_STORAGE_KEY, MARKDOWN_STYLES, resolveTheme };
@@ -98,6 +98,8 @@ export interface Settings {
   /** Settings -> Experimental -> OMP on macOS herdr-core: the server reads an omp pane's chat from the session its omp holds open, through lsof (server/omp.ts ompHeldOpen); off, the chat there falls back to the terminal */
   ompHeldFiles: boolean;
   restoreReplacedServer: boolean;
+  /** hc 0.1.23's restore_screen: a terminal hc brings back after a loss shows the screen it lost (server/herdr-core/restore-screen.ts) */
+  restoreLostScreen: boolean;
   lockedAgents: string[];
   agentNamedGroups: boolean;
   agentGroupNames: string[];
@@ -250,7 +252,7 @@ export type DiffStyle = (typeof DIFF_STYLES)[number];
  * Settings field in the projection makes a new field require an explicit collection decision. */
 type TelemetrySourceSettings = Omit<Settings,
   "keyBarExtras" | "keyBarItems" | "keyBarCustomItems" | "keyBarOwnKeys" | "keyBarCustomStyle" | "shortcutOverrides" | "herdrPrefixKeys" | "terminalFontFamily" | "chatFontFamily" | "uiFontFamily"
-  | "quickReplies" | "agentLocks" | "lockedAgents" | "opencodeParentEnds" | "ompHeldFiles" | "restoreReplacedServer" | "agentNamedGroups" | "agentGroupNames" | "agentGroupOf" | "usageOrder" | "usageHidden" | "fileOpen" | "filesPanel" | "webLinks" | "reuseExternalLinkTab" | "builtInBrowser" | "browserBlockedSites" | "claudeLaunchMode" | "codexLaunchMode"
+  | "quickReplies" | "agentLocks" | "lockedAgents" | "opencodeParentEnds" | "ompHeldFiles" | "restoreReplacedServer" | "restoreLostScreen" | "agentNamedGroups" | "agentGroupNames" | "agentGroupOf" | "usageOrder" | "usageHidden" | "fileOpen" | "filesPanel" | "webLinks" | "reuseExternalLinkTab" | "builtInBrowser" | "browserBlockedSites" | "claudeLaunchMode" | "codexLaunchMode"
   | "claudeLaunchModel" | "claudeLaunchEffort" | "codexLaunchModel" | "codexLaunchEffort" | "agentBrowserTools"
   | "agentHarnessTool" | "piApprovals" | "agentPermissions" | "agentModels"
   | "followHerdrFocus" | "sidebarPeek" | "phoneInbox" | "sidebarBackgroundWorkspaces" | "changesChildRepos" | "changesRepoDepth" | "splitGrid" | "codexDrag" | "memoryNotes" | "composerArtifacts" | "composerPasteSend" | "composerBtw" | "terminalMirrorWrap" | "sidebarFilter" | "sidebarContext" | "sidebarAgentTree" | "foldHelpers" | "pcLoad"
@@ -276,12 +278,13 @@ export function telemetrySettingsSnapshot(settings: Settings): TelemetrySettings
     palette: settings.palette,
     paletteLight: settings.paletteLight,
     paletteDark: settings.paletteDark,
-    terminalFontSize: settings.terminalFontSize,
+    terminalFontSize: Math.max(10, settings.terminalFontSize),
     terminalWheelSpeed: settings.terminalWheelSpeed,
     paneClipboard: settings.paneClipboard,
     releasePaneAway: settings.releasePaneAway,
-    chatFontSize: settings.chatFontSize,
-    uiFontSize: settings.uiFontSize,
+    // 9 and 10px are reported as 11, the receiver's floor, for the same reason
+    chatFontSize: settings.chatFontSize === null ? null : Math.max(11, settings.chatFontSize),
+    uiFontSize: settings.uiFontSize === null ? null : Math.max(11, settings.uiFontSize),
     chatWidth: settings.chatWidth,
     enterSends: enterSendsOn(settings, coarsePointer()),
     autoSendQueued: settings.autoSendQueued,
@@ -322,7 +325,7 @@ export function telemetrySettingsSnapshot(settings: Settings): TelemetrySettings
 
 export const SETTING_SCOPE = {
   theme: "shared", palette: "shared", darkTheme: "shared", lightTheme: "shared", markdownStyle: "shared", language: "shared", sidebarRows: "shared", agentOrder: "shared",
-  agentMarks: "shared", agentLocks: "shared", lockedAgents: "shared", opencodeParentEnds: "shared", ompHeldFiles: "shared", restoreReplacedServer: "shared", agentNamedGroups: "shared", agentGroupNames: "shared", agentGroupOf: "shared", autoSendQueued: "shared", autoTabNames: "shared", showThinking: "shared", quickReplies: "shared", builtInBrowser: "shared", browserBlockedSites: "shared",
+  agentMarks: "shared", agentLocks: "shared", lockedAgents: "shared", opencodeParentEnds: "shared", ompHeldFiles: "shared", restoreReplacedServer: "shared", restoreLostScreen: "shared", agentNamedGroups: "shared", agentGroupNames: "shared", agentGroupOf: "shared", autoSendQueued: "shared", autoTabNames: "shared", showThinking: "shared", quickReplies: "shared", builtInBrowser: "shared", browserBlockedSites: "shared",
   showQuickReplies: "shared", showUsage: "shared", usageCount: "shared",
   usageGlance: "shared", usageOrder: "shared", usageHidden: "shared", defaultView: "device", suggestionChip: "device",
   terminalInputMode: "device", keyBarExtras: "device", keyBarItems: "device", keyBarCustomItems: "device", keyBarOwnKeys: "device", keyBarCustomStyle: "device", shortcutOverrides: "device", herdrPrefixKeys: "device", density: "device", phoneTabs: "device",
@@ -401,6 +404,7 @@ export const DEFAULT_SETTINGS: Settings = {
   opencodeParentEnds: false,
   ompHeldFiles: false,
   restoreReplacedServer: false,
+  restoreLostScreen: false,
   lockedAgents: [],
   agentNamedGroups: false,
   agentGroupNames: [],
@@ -527,12 +531,12 @@ export function alertPrefs(settings: Settings): AlertPrefs {
   return { input: settings.alertInput, done: settings.alertDone };
 }
 
-export const TERMINAL_FONT_MIN = 10;
+export const TERMINAL_FONT_MIN = 9;
 export const TERMINAL_FONT_MAX = 22;
 export const TERMINAL_WHEEL_SPEED_MIN = 1;
 export const TERMINAL_WHEEL_SPEED_MAX = 10;
 
-export const CHAT_FONT_MIN = 11;
+export const CHAT_FONT_MIN = 9;
 /** The chat's history page size, in prompts (one user turn and its answer each): older turns load a page at a time. */
 export const HISTORY_PROMPTS = 12;
 
@@ -623,6 +627,7 @@ export function sanitizeSettings(raw: unknown): Settings {
     opencodeParentEnds: typeof record["opencodeParentEnds"] === "boolean" ? record["opencodeParentEnds"] : DEFAULT_SETTINGS.opencodeParentEnds,
     ompHeldFiles: typeof record["ompHeldFiles"] === "boolean" ? record["ompHeldFiles"] : DEFAULT_SETTINGS.ompHeldFiles,
     restoreReplacedServer: typeof record["restoreReplacedServer"] === "boolean" ? record["restoreReplacedServer"] : DEFAULT_SETTINGS.restoreReplacedServer,
+    restoreLostScreen: typeof record["restoreLostScreen"] === "boolean" ? record["restoreLostScreen"] : DEFAULT_SETTINGS.restoreLostScreen,
     lockedAgents: Array.isArray(record["lockedAgents"])
       ? [...new Set(record["lockedAgents"].filter((key): key is string => typeof key === "string" && key.length > 0))].slice(0, MAX_PINS)
       : [...DEFAULT_SETTINGS.lockedAgents],
@@ -797,18 +802,31 @@ function plainKeyBarItems(items: readonly KeyBarItem[]): KeyBarItem[] {
 }
 
 /**
- * The main record's plain keys differ from the mirror this code wrote: an older tab edited the bar, and its edit wins.
+ * The main record holds a bar (`barInMain`) whose plain keys differ from the mirror this code wrote: an older tab edited
+ * the bar, and its edit wins. A main record without one has nothing to say about the bar.
  * A bar not saved since the History key came (no `history` mark) that is one of the fixed layouts gets it (withHistoryKey).
+ * A bar no tab of this build wrote (no `controls` mark: an older tab's save drops the mark with the Input line switch,
+ * Paste and Attach files, which it draws itself) gets those three where that tab drew them (withControls).
  */
-function readKeyBar(fallback: Pick<Settings, "keyBarItems" | "keyBarCustomItems">): Pick<Settings, "keyBarItems" | "keyBarCustomItems" | "keyBarOwnKeys"> {
+function readKeyBar(fallback: Pick<Settings, "keyBarItems" | "keyBarCustomItems">, barInMain: boolean): Pick<Settings, "keyBarItems" | "keyBarCustomItems" | "keyBarOwnKeys"> {
   const keyBarOwnKeys = sanitizeKeyBarItems(readStorageJson(KEY_BAR_OWN_STORAGE_KEY), []);
   const stored = readStorageJson(KEY_BAR_STORAGE_KEY);
-  if (typeof stored !== "object" || stored === null || !Array.isArray((stored as { items?: unknown }).items)) return { ...fallback, keyBarItems: withHistoryKey(fallback.keyBarItems), keyBarOwnKeys };
+  const withAllControls = (items: KeyBarItem[] | null): KeyBarItem[] | null => items === null ? null : withControls(items);
+  if (typeof stored !== "object" || stored === null || !Array.isArray((stored as { items?: unknown }).items)) {
+    return { keyBarItems: withControls(withHistoryKey(fallback.keyBarItems)), keyBarCustomItems: withAllControls(fallback.keyBarCustomItems), keyBarOwnKeys };
+  }
   const { keyBarItems, keyBarCustomItems } = sanitizeSettings({ keyBarItems: (stored as { items: unknown }).items, keyBarCustomItems: (stored as { custom?: unknown }).custom });
   const marked = (stored as { history?: unknown }).history === true;
+  const controlled = (stored as { controls?: unknown }).controls === true;
   const mirror = plainKeyBarItems(keyBarItems);
-  const items = JSON.stringify(mirror) !== JSON.stringify(plainKeyBarItems(fallback.keyBarItems)) ? fallback.keyBarItems : keyBarItems;
-  return { keyBarItems: marked ? items : withHistoryKey(items), keyBarCustomItems, keyBarOwnKeys };
+  const olderEdit = barInMain && JSON.stringify(mirror) !== JSON.stringify(plainKeyBarItems(fallback.keyBarItems));
+  const items = olderEdit ? fallback.keyBarItems : keyBarItems;
+  const withHistory = marked ? items : withHistoryKey(items);
+  return {
+    keyBarItems: controlled && !olderEdit ? withHistory : withControls(withHistory),
+    keyBarCustomItems: controlled ? keyBarCustomItems : withAllControls(keyBarCustomItems),
+    keyBarOwnKeys,
+  };
 }
 
 function readStorageJson(key: string): unknown {
@@ -905,6 +923,8 @@ export function secretFieldOn(settings: Pick<Settings, "terminalSecretField">, t
 export function loadSettings(): Settings {
   const stored = readStoredAppearance(() => window.localStorage);
   const settings = stored.main === null ? { ...DEFAULT_SETTINGS, theme: defaultThemeSetting() } : sanitizeSettings(stored.main.value);
+  const main = stored.main?.value;
+  const barInMain = typeof main === "object" && main !== null && (Array.isArray((main as Record<string, unknown>)["keyBarItems"]) || Array.isArray((main as Record<string, unknown>)["keyBarExtras"]));
   const merged = stored.themes === null ? settings : sanitizeSettings({ ...settings, ...stored.themes });
   const voiceLanguage = readStorageJson(VOICE_LANGUAGE_STORAGE_KEY);
   const { agentGroups, agentGroupSort, phoneTabs, keyBarCustomStyle, voiceEngine } = sanitizeSettings({
@@ -916,7 +936,7 @@ export function loadSettings(): Settings {
   });
   return {
     ...merged,
-    ...readKeyBar(merged),
+    ...readKeyBar(merged, barInMain),
     enterSends: readEnterSends(merged.enterSends),
     uiFontFamily: sanitizeFontFamily(readStorageJson(UI_FONT_STORAGE_KEY)),
     terminalMirrorWrap: readChosen(MIRROR_WRAP_STORAGE_KEY),
@@ -973,7 +993,7 @@ export function saveSettings(settings: Settings): boolean {
     // the earlier key's true would come back under a reset to null
     if (window.localStorage.getItem(LEGACY_TERMINAL_IMAGES_STORAGE_KEY) !== null) window.localStorage.removeItem(LEGACY_TERMINAL_IMAGES_STORAGE_KEY);
     window.localStorage.setItem(ENTER_SENDS_STORAGE_KEY, JSON.stringify(mirrored.enterSends));
-    window.localStorage.setItem(KEY_BAR_STORAGE_KEY, JSON.stringify({ items: mirrored.keyBarItems, custom: mirrored.keyBarCustomItems, history: true }));
+    window.localStorage.setItem(KEY_BAR_STORAGE_KEY, JSON.stringify({ items: mirrored.keyBarItems, custom: mirrored.keyBarCustomItems, history: true, controls: true }));
     main["keyBarItems"] = plainKeyBarItems(mirrored.keyBarItems);
     delete main["keyBarCustomItems"];
     window.localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(main));

@@ -6,7 +6,9 @@
  * offered.
  */
 import { newKey, type AccountSession, type AccountStore, type SignInKey } from "./store.ts";
-import { sameSignIn, SignedOutError, type AccountService } from "./service.ts";
+import { AccountServiceError, AccountServiceUnreachableError, sameSignIn, SignedOutError, type AccountService } from "./service.ts";
+
+export const SIGN_IN_KEY_REGISTERED_EVENT = "ovis:sign-in-key-registered";
 
 /** This sign-in's registered key, named `label`; null when the service has no release (G5), and nothing is kept then. */
 export async function signInKey(store: AccountStore, service: AccountService, expected?: AccountSession, label?: string): Promise<(SignInKey & { readonly no: number }) | null> {
@@ -29,6 +31,26 @@ export async function signInKey(store: AccountStore, service: AccountService, ex
     return null;
   }
   const done = { ...pending, no: registered.no };
-  await store.update("signin_key", (current) => ours(current) && current.key.public_spki === done.key.public_spki ? done : current);
+  let numbered = false;
+  await store.update("signin_key", (current) => {
+    if (!ours(current) || current.key.public_spki !== done.key.public_spki || current.no === done.no) return current;
+    numbered = true;
+    return done;
+  });
+  // told with the window's own Event where it has one (a page another document made), else the global one
+  const target = globalThis.window as (Window & { Event?: typeof Event }) | undefined;
+  if (numbered && target?.dispatchEvent) target.dispatchEvent(new (target.Event ?? Event)(SIGN_IN_KEY_REGISTERED_EVENT));
   return done;
+}
+
+/**
+ * signInKey, or null when the service refused the key (a sign-in older than its ten minutes), could not be reached, or
+ * the sign-in ended meanwhile: the sign-in goes on without a key of its own, and a later read asks again.
+ */
+export async function trySignInKey(store: AccountStore, service: AccountService, expected?: AccountSession, label?: string): Promise<(SignInKey & { readonly no: number }) | null> {
+  try { return await signInKey(store, service, expected, label); }
+  catch (error) {
+    if (error instanceof AccountServiceError || error instanceof AccountServiceUnreachableError || error instanceof SignedOutError) return null;
+    throw error;
+  }
 }

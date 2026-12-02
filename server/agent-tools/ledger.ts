@@ -28,12 +28,22 @@ export interface ToolChild {
   readonly hooked?: boolean;
   /** a terminal child launched on the agent's own server (the Codex app server), its rank (a) source */
   readonly sdk?: boolean;
+  /**
+   * the pid a terminal child's program started as: hc keeps its terminal (`keep`), so a lost holder or a death by signal
+   * brings the terminal back as a shell under another pid, and the child is gone. Absent on rows written before it.
+   */
+  readonly pid?: number;
   /** the PC the child runs on (shared/machines.ts id), absent for this one; its address names that PC (`<id>/t3`, or hc's `<name>/t3`) */
   readonly machine?: string;
   /** a child another PC's own Ovis runs (drivers/remote.ts): its session as that Ovis described it, by its own address */
   readonly remote?: SessionRef;
   /** the "Always allow" it was opened under (cards.ts): once the owner takes that back, it takes no more tasks */
   grant?: string;
+  /**
+   * opened for another PC's agent, or for a child of one: it reaches no browser of this PC. Kept with the row, so it
+   * holds after agent tools are turned off and their runs, which tell the same by their lineage, are gone.
+   */
+  fromPeer?: boolean;
   /** opened by a lead agent (FAP design 11): its long limit, its reports and its claim are while Lead agents is on */
   readonly lead?: boolean;
   /** a lead's child pinned to the mode that edits and runs commands (design 11.1); absent: the ordinary mode */
@@ -144,7 +154,8 @@ export class Ledger {
     const found = new Set<string>();
     for (const terminal of terminals) {
       const run = terminal.labels["ovis.run"];
-      if (!run || terminal.state !== "live" || terminal.address.includes("/")) continue;
+      // a kept terminal a lost holder brought back as a shell keeps the keeper's labels, but no keeper runs there
+      if (!run || terminal.state !== "live" || terminal.address.includes("/") || !acp.runsKeeper(terminal)) continue;
       const child = acp.forPane(terminal.address);
       if (found.has(run) || !child || child.id !== terminal.labels["ovis.acp"]) throw new Error("Unreconciled agent keeper.");
       found.add(run);

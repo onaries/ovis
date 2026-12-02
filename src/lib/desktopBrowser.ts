@@ -5,6 +5,9 @@
  * off, where main answers null. Main is the authority on every field; this only reads them.
  */
 import { useEffect, useRef, useState, useCallback } from "react";
+import { useMachineSessions } from "./machineSessionContext.tsx";
+import type { ServerBrowserFeature } from "../../shared/protocol.ts";
+import type { MachineSessionRegistry } from "./machineSession.ts";
 
 export type DesktopBrowserProfile = "mine" | "agent";
 
@@ -69,9 +72,12 @@ interface Bridge {
   open?(url: string): Promise<number | null>;
   show?(id: number, bounds: BrowserBounds): void;
   hide?(): void;
+  freeze?(id: number): Promise<unknown>;
+  agentPanes?(): Promise<unknown>;
   navigate?(id: number, url: string): Promise<boolean>;
   go?(id: number, step: "back" | "forward" | "reload" | "stop"): void;
   hold?(id: number, held: boolean): void;
+  agentTools?: boolean;
   pick?(id: number): Promise<unknown>;
   cancelPick?(id?: number): void;
   onOpened?(listener: (id: unknown) => void): () => void;
@@ -81,6 +87,47 @@ interface Bridge {
 function bridge(): Bridge | undefined {
   const found = typeof window === "undefined" ? undefined : (window as Window & { ovisBrowser?: Partial<Bridge> }).ovisBrowser;
   return typeof found?.current === "function" && typeof found.onChange === "function" && typeof found.close === "function" ? found as Bridge : undefined;
+}
+
+/** whether this page is the desktop app's own (its built-in browser's bridge is there) */
+export function inDesktopApp(): boolean {
+  return bridge() !== undefined;
+}
+
+/** whether this desktop app can give an agent its built-in browser as a tool (no way in on Windows yet) */
+export function builtInBrowserForAgents(): boolean {
+  return bridge()?.agentTools === true;
+}
+
+/**
+ * What `machineId`'s server offers of a browser of its own for its agents (server/browser-host/host.ts): running one, or
+ * Chrome for Testing to download where the PC has no Chrome or Edge. Followed as its connection says so: the features
+ * arrive with the connection's features frame, which may come after this page first draws, and again once that
+ * download is in, so the answer is state, not a read.
+ */
+export function useServerBrowserOffer(machineId: string | null, given?: MachineSessionRegistry): ServerBrowserFeature | null {
+  // App draws the sessions' provider itself, so it hands its registry in; a page inside it reads the provider's
+  const provided = useMachineSessions();
+  const sessions = given ?? provided;
+  const socket = machineId === null ? undefined : sessions?.peek(machineId)?.socket;
+  const read = useCallback((): ServerBrowserFeature | null => socket === undefined ? null
+    : socket.hostsBrowser() ? "server-browser" : socket.offersBrowserDownload() ? "server-browser-download" : null, [socket]);
+  const [offer, setOffer] = useState(read);
+  useEffect(() => {
+    setOffer(read());
+    return socket?.on((message) => { if (message.type === "features" || message.type === "snapshot") setOffer(read()); });
+  }, [socket, read]);
+  return offer;
+}
+
+/** whether `machineId`'s server runs a browser of its own (useServerBrowserOffer) */
+export function useHostsBrowser(machineId: string | null, given?: MachineSessionRegistry): boolean {
+  return useServerBrowserOffer(machineId, given) === "server-browser";
+}
+
+/** whether this page's own PC runs a browser of its own for its agents, where no desktop app lends its built-in one */
+export function useServerBrowser(): boolean {
+  return useHostsBrowser("local") && !inDesktopApp();
 }
 
 const record = (value: unknown): Record<string, unknown> | null => typeof value === "object" && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
@@ -169,6 +216,23 @@ export async function browserTabThumbnail(id: number): Promise<string | null> {
   return typeof picture === "string" && picture.startsWith("data:image/") ? picture : null;
 }
 
+/** The running agents started with the built-in browser as their tool and holding it now: each one's pane and agent; null where main cannot tell. */
+export async function browserHolders(): Promise<{ pane: string; kind: string }[] | null> {
+  const agentPanes = bridge()?.agentPanes;
+  if (typeof agentPanes !== "function") return null;
+  const listed = await agentPanes().catch(() => null);
+  if (!Array.isArray(listed)) return null;
+  return listed.flatMap((row) => {
+    const held = record(row);
+    return typeof held?.["pane"] === "string" && typeof held["kind"] === "string" ? [{ pane: held["pane"], kind: held["kind"] }] : [];
+  });
+}
+
+/** The panes whose agent was started with the built-in browser as its tool; null where main cannot tell. */
+export async function browserAgentPanes(): Promise<string[] | null> {
+  return (await browserHolders())?.map(({ pane }) => pane) ?? null;
+}
+
 /** Whether this page runs in the desktop app, whose built-in browser a setting turns on. */
 export function hasDesktopBrowser(): boolean {
   return bridge() !== undefined;
@@ -210,6 +274,17 @@ export function showBrowserTab(id: number, bounds: BrowserBounds): void {
 
 export function hideBrowserTab(): void {
   bridge()?.hide?.();
+}
+
+/** Steps the shown tab aside; returns its PNG data URL only if it matches the requested tab and can be pictured. */
+export async function freezeBrowserTab(id: number): Promise<string | null> {
+  const found = bridge();
+  if (typeof found?.freeze !== "function") {
+    found?.hide?.();
+    return null;
+  }
+  const picture = await found.freeze(id).catch(() => null);
+  return typeof picture === "string" && picture.startsWith("data:image/png;base64,") ? picture : null;
 }
 
 /** loads another address in a tab of the person's own, or in an agent's tab they hold */

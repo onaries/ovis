@@ -40,8 +40,8 @@ export function reportedModelName(id: string, offered: readonly PaneModelChoice[
   return spelled.length === 1 ? { text: spelled[0]!.label, named: spelled[0]!.label !== id } : known;
 }
 
-/** The id a conversation will give the model an agent answered with: OmO names a model `<provider>/<id>` (server/agent-tools/drivers/omo-model.ts) and its conversation reports that id alone; any other agent's id is the same in both. */
-const conversationId = (via: PaneModelVia, id: string | null): string | null => via === "omo" && id !== null && id.includes("/") ? id.slice(id.indexOf("/") + 1) : id;
+/** The id a conversation will give the model an agent answered with: OmO and a plain pi name a model `<provider>/<id>` (server/agent-tools/drivers/omo-model.ts, pi-model.ts) and their conversation reports that id alone; any other agent's id is the same in both. */
+const conversationId = (via: PaneModelVia, id: string | null): string | null => (via === "omo" || via === "pi") && id !== null && id.includes("/") ? id.slice(id.indexOf("/") + 1) : id;
 type Phase = { kind: "idle" } | { kind: "changing"; of: "model" | "effort" } | { kind: "failed"; reason: string };
 /**
  * Why the pane has no lists to pick from: its agent is picked in its own terminal, which the server says with the
@@ -227,7 +227,8 @@ function ModelButton({ control, children }: ModelSwitchProps) {
     <>
       <button ref={anchor} type="button" className={`composer-model-info composer-model-switch${alert ? " is-failed" : ""}`}
         aria-haspopup="dialog" aria-expanded={open} aria-busy={changing || undefined} aria-disabled={changing || undefined} title={says ?? trouble?.reason ?? t("Change the model")}
-        onClick={() => { if (changing) setSlow(true); else if (open) close(); else setOpen(true); }}>
+        // a pick left to the agent's terminal is read again as its panel opens: the agent may list its models by now
+        onClick={() => { if (changing) setSlow(true); else if (open) close(); else { setOpen(true); if (trouble?.kind === "terminal") control.readAgain(); } }}>
         {children}
         <span className="composer-model-switch-glyph" aria-hidden="true">
           {changing && slow ? <LoaderCircle className="composer-model-switch-spinner" /> : alert ? <TriangleAlert /> : <ChevronDown />}

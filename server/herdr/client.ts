@@ -23,6 +23,11 @@ import type { WorktreeInfo } from "./worktree-info.ts";
 import { liveSessionsRefused, sameSocket } from "./test-session.ts";
 
 const DEFAULT_TIMEOUT_MS = 10_000;
+/**
+ * agent.prompt's answer: past the herdr-core adapter's own 30 s for hc's send (which waits for a person's
+ * typing and for the turn it starts), so that the adapter's answer, not a timeout here, is what the caller hears.
+ */
+const PROMPT_TIMEOUT_MS = 35_000;
 const diagnostics = new ConnectionDiagnostics("herdr.rpc");
 let pendingRpcs = 0;
 
@@ -565,7 +570,7 @@ export async function tabClose(tabId: string, socketPath?: string): Promise<void
  * file, run with its args, the adapter's only too (one only an alias of the user's shell names, agent-launch.ts).
  */
 export async function agentStart(
-  options: { name: string; kind: string; paneId: string; args?: string[]; timeoutMs?: number; program?: string; agentProgram?: string; toolDoor?: { socket: string; tokenFile: string } },
+  options: { name: string; kind: string; paneId: string; args?: string[]; timeoutMs?: number; program?: string; agentProgram?: string; toolDoor?: { socket: string; tokenFile: string }; browserDoor?: { url: string; tokenFile: string } },
   socketPath?: string,
 ): Promise<unknown> {
   return herdrRpc(
@@ -580,6 +585,7 @@ export async function agentStart(
       ...(options.program === undefined ? {} : { program: options.program } as unknown as Partial<AgentStartParams>),
       ...(options.agentProgram === undefined ? {} : { agent_program: options.agentProgram } as unknown as Partial<AgentStartParams>),
       ...(options.toolDoor ? { ovis_agent_socket: options.toolDoor.socket, ovis_agent_token_file: options.toolDoor.tokenFile } : {}),
+      ...(options.browserDoor ? { ovis_browser_url: options.browserDoor.url, ovis_browser_token_file: options.browserDoor.tokenFile } : {}),
     } satisfies AgentStartParams,
     socketPath,
     options.timeoutMs,
@@ -821,7 +827,7 @@ export async function paneSendText(paneId: string, text: string, socketPath?: st
  * `guard`, when given, is asked once connected, right before the prompt is written (herdrRpc).
  */
 export async function agentPrompt(target: string, text: string, socketPath?: string, guard?: () => boolean): Promise<void> {
-  await herdrRpc("agent.prompt", { target, text }, socketPath, undefined, guard);
+  await herdrRpc("agent.prompt", { target, text }, socketPath, PROMPT_TIMEOUT_MS, guard);
 }
 
 export async function paneSendKeys(paneId: string, keys: string[], socketPath?: string, guard?: () => boolean): Promise<void> {

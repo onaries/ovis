@@ -39,9 +39,21 @@ export function shellPcRows<T extends { readonly server_id: string; readonly dev
  * above, and the account's PCs it is adding (`accountRows`, SidebarAccountPcs.tsx) are rows of their own there.
  */
 export function unlistedShellPcs<T extends { readonly server_id: string }>(pcs: readonly T[], listed: readonly Pick<Machine, "server_id" | "relay" | "view_only">[], accountRows: readonly string[] = []): readonly T[] {
-  // a PC the page's PC only watches keeps this device's own link: on its own page this device may drive it
+  // A watched PC keeps this device's own link. The own desktop window's roster has already removed
+  // view_only for its own_window_drives PCs, so it lists those in the tree instead.
   const ids = new Set([...listed.filter((machine) => machine.view_only !== true).flatMap((machine) => [machine.relay?.server_id, machine.server_id]), ...accountRows]);
   return pcs.some((pc) => ids.has(pc.server_id)) ? pcs.filter((pc) => !ids.has(pc.server_id)) : pcs;
+}
+
+/**
+ * The sidebar's other PCs: this device's own pairings (`saved`), then the PCs the desktop app's window opens with its
+ * own key (`keyed`, account/desktopPcs.ts), leaving out the page's own PC (`here`), a PC shown twice, and what
+ * unlistedShellPcs leaves out (a PC the page's PC drives, one being added).
+ */
+export function otherPcRows<T extends { readonly server_id: string }>(saved: readonly T[], keyed: readonly T[], listed: readonly Pick<Machine, "server_id" | "relay" | "view_only">[], accountRows: readonly string[], here: string | null): T[] {
+  const own = unlistedShellPcs(saved, listed, accountRows);
+  const byKey = unlistedShellPcs(keyed, listed).filter((pc) => pc.server_id !== here && !own.some((row) => row.server_id === pc.server_id));
+  return [...own, ...byKey];
 }
 
 /**
@@ -90,15 +102,21 @@ function shownOf(status: PcStatus | undefined): PcStatus | undefined {
   return status?.kind === "checking" ? status.previous ?? status : status;
 }
 
+export function shellPcOff(status: PcStatus | undefined): boolean {
+  const shown = shownOf(status);
+  return shown?.kind === "offline" && shown.reason === "pc";
+}
+
 /** The rows: each opens its PC; one the relay found with nobody there reads Off, with Check again, and one no check settled offers Check again alone. */
-export function ShellPcs({ pcs, status, recheck }: ReturnType<typeof useShellPcs>) {
+/** `tails`: the start of a PC's relay ID by `pc:<server_id>`, where another PC listed has its name (lib/pcNames.ts) */
+export function ShellPcs({ pcs, status, recheck, tails }: ReturnType<typeof useShellPcs> & { readonly tails?: ReadonlyMap<string, string> }) {
   const t = useT();
   if (pcs.length === 0) return null;
   return (
     <ul className="shell-pcs" aria-label={t("Other PCs")}>
       {pcs.map((pc) => {
         const now = status.get(pc.server_id), shown = shownOf(now);
-        const off = shown?.kind === "offline" && shown.reason === "pc";
+        const off = shellPcOff(now);
         // a check that settled nothing (the relay could not be reached or turned this device away, which the sweep keeps
         // no finding for) or none yet: Check again, without calling the PC off
         const retry = shown === undefined || shown.kind === "offline";
@@ -108,6 +126,7 @@ export function ShellPcs({ pcs, status, recheck }: ReturnType<typeof useShellPcs
             <a className="shell-pc-open" href={serverScopePath(pc.server_id)}>
               <Monitor aria-hidden="true" />
               <span className="shell-pc-name">{name}</span>
+              {tails?.get(`pc:${pc.server_id}`) !== undefined && <span className="machine-kind">· {tails.get(`pc:${pc.server_id}`)}</span>}
               {shown?.kind === "answered" && <StatusDot state="ready" size="inline" />}
               {shown?.kind === "checking" && <StatusDot state="checking" size="inline" />}
             </a>

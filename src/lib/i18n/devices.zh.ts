@@ -3,10 +3,21 @@
  * components/DevicesPanel.tsx, components/ConnectPhoneDialog.tsx, components/RelaySignIn.tsx, components/PhonePanel.tsx, components/PortalPanel.tsx,
  * components/PortalAuth.tsx, components/PortalInvite.tsx, components/RelayPanel.tsx,
  * components/PushTestControls.tsx, components/AccessGate.tsx, components/LanExposureNotice.tsx,
- * components/InstallHint.tsx, lib/install.ts, lib/installHint.ts, lib/portalAuth.ts, and shared/portal.ts (PORTAL_AUTH_PROBLEMS).
+ * components/InstallHint.tsx, components/DesktopAppHint.tsx, lib/install.ts, lib/installHint.ts, lib/portalAuth.ts, and shared/portal.ts (PORTAL_AUTH_PROBLEMS).
  * Register and fixed terms follow ../i18n.zh.ts; a key another feature also uses goes there.
  */
 export const DEVICES_ZH: Record<string, string> = {
+  "Sign-in removed. Check this device's pairings on your PCs.": "已退出登录。请在各台 PC 上检查此设备的配对。",
+  "My devices": "我的设备",
+  "{pcs} did not take this block and may still let that device in. Block it there, or use Sign out every device.": "{pcs} 没有接受此阻止，该设备可能仍能连接。请在那台电脑上阻止，或使用“从所有设备退出登录”。",
+  "Device {number}": "设备 {number}",
+  "Last used {date}": "上次使用 {date}",
+  "Last use unknown": "无使用记录",
+  "No registered devices.": "没有已注册的设备。",
+  "This signs the device out. Pairings outside the account stay.": "此设备将退出登录。账号以外的配对不受影响。",
+  "To remove an older device, sign in again with two-step verification.": "要移除更早注册的设备，请使用两步验证重新登录。",
+  "Use a Google sign-in that confirms two-step verification to remove an older device.": "要移除更早注册的设备，需要通过可确认两步验证的 Google 登录。",
+  "Approve on {pc} or an older device already allowed on it.": "请在 {pc} 上批准，或使用已获准连接该电脑且较早注册的设备批准。",
   "Online": "在线",
   "Sign in to this PC's account.": "请登录这台 PC 所在的账号。",
   "This PC is in your account.": "这台 PC 已连接到你的账号。",
@@ -172,6 +183,8 @@ export const DEVICES_ZH: Record<string, string> = {
   "Add to Home Screen for alerts: {glyph} Share → Add to Home Screen": "接收提醒：{glyph} 分享 → 添加到主屏幕",
   "Install the app for alerts.": "安装应用即可接收提醒。",
   "Install the app for alerts: Menu → Install app": "接收提醒：菜单 → 安装应用",
+  "A new desktop app is out. Sign in and it connects to your other PCs right away.": "新的桌面应用已推出。登录后即可立即连接你的其他 PC。",
+  "It runs its own herdr-core, so this Mac's herdr terminals do not show in it. To keep this app too, choose Keep Both when Finder asks.": "桌面应用使用自己的 herdr-core，因此不会显示这台 Mac 上的 herdr 终端。如需保留此应用，请在 Finder 询问时选择“保留两者”。",
   "Blocked: this PC's relay identity cannot be read. Reset it under More settings in PCs & devices to use the relay again.": "已阻止：无法读取此电脑的中继身份。在“电脑和设备”的“更多设置”中重置后即可再次使用中继。",
   "Relay connections stay on the relay.": "中继连接始终经由中继。",
   "The Ovis app on a phone that reaches this PC on the same Wi-Fi or over Tailscale moves to a direct connection: faster, and this PC listens for it on those addresses.": "通过同一 Wi-Fi 或 Tailscale 能连到这台电脑的手机 Ovis 应用会改为直接连接：更快，这台电脑会在这些地址上监听连接。",
@@ -272,6 +285,8 @@ export const DEVICES_ZH: Record<string, string> = {
   "{pc}: not reached; it applies the block at its next check": "{pc}：未连接，下次检查时会阻止",
   "{pc}: needs an Ovis update to block": "{pc}：需要更新 Ovis 才能阻止",
   "It's me": "是我",
+  "That was me": "是我本人",
+  "A new device signed in": "新设备已登录",
   "{pc} did not accept It's me from this device.": "{pc} 没有接受这台设备的“是我”。",
   "{pc} opens in {seconds} s": "{seconds} 秒后打开 {pc}",
   "{pc} holds this device after a Not me from another device": "{pc}：另一台设备点了“不是我”，已暂停",

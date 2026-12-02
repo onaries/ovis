@@ -279,6 +279,33 @@ describe("the composer's model switch", () => {
     expect(pill().textContent).toBe("claude-sonnet-5 high");
   });
 
+  it("lists a plain pi's models and thinking levels as its extension answers them, and takes a level from them", async () => {
+    agent = {
+      via: "pi",
+      models: [{ id: "anthropic/claude-sonnet-5", label: "Claude Sonnet 5" }, { id: "ollama/org/qwen:7b", label: "org/qwen:7b" }],
+      efforts: ["off", "low", "high"].map((id) => ({ id, label: id })),
+      current: { model: "anthropic/claude-sonnet-5", effort: "low" },
+    };
+    reports = { model: "claude-sonnet-5", reasoning_effort: "low" };
+    await open(undefined, "pi");
+    // the pill draws the maker's mark in place of its word, as for any agent
+    expect(checks(models())).toEqual([["Sonnet 5", "true"], ["org/qwen:7b", "false"]]);
+    expect(checks(efforts())).toEqual([["off", "false"], ["low", "true"], ["high", "false"]]);
+    await press(efforts()[2]);
+    await until(() => pill().getAttribute("aria-busy") === null && changes === 1);
+    expect(pill().textContent).toBe("claude-sonnet-5 high");
+  });
+
+  it("shows the model a plain pi answers with by the id its conversation will report, without the provider", async () => {
+    agent = { ...agent, via: "pi", models: [{ id: "anthropic/claude-opus-5-5", label: "Claude Opus 5.5" }, { id: "ollama/org/qwen:7b", label: "org/qwen:7b" }], current: { model: "anthropic/claude-opus-5-5", effort: "high" } };
+    reports = { model: "claude-opus-5-5", reasoning_effort: "high" };
+    await open(undefined, "pi");
+    await press(models()[1]);
+    await until(() => pill().getAttribute("aria-busy") === null && changes === 1);
+    // the id itself may hold a slash: only the provider before the first one goes
+    expect(pill().textContent).toBe("org/qwen:7b high");
+  });
+
   it("names the model as the conversation does when a change comes back to the model it still reports", async () => {
     agent = { ...agent, models: [{ id: "team/claude-opus-5-5", label: "Claude Opus 5.5" }, { id: "team/claude-sonnet-5", label: "Claude Sonnet 5" }], current: { model: "team/claude-opus-5-5", effort: "high" } };
     reports = { model: "claude-opus-5-5", reasoning_effort: "high" };
@@ -407,6 +434,22 @@ describe("the composer's model switch", () => {
     await until(() => menu() !== null);
     expect([all(".composer-model-note")[0]?.textContent, all(".menu-item").length, pill().classList.contains("is-failed")])
       .toEqual(["omp lists its models only by refreshing its sign-in: pick one in its terminal with /model", 0, false]);
+  });
+
+  it("reads again as a panel that sent the pick to the agent's terminal opens, and lists what the agent lists by then", async () => {
+    takesChange = false;
+    noControl = { code: "model_in_terminal", message: "pick one in its terminal" };
+    await page.render(<SettingsProvider><Pill kind="claude" status="idle" /></SettingsProvider>);
+    await until(() => switches() === 1);
+    await press(pill());
+    await until(() => menu() !== null);
+    await press(pill());
+    await until(() => menu() === null);
+    takesChange = true;
+    const before = reads;
+    await press(pill());
+    await until(() => models().length === 2);
+    expect(reads).toBe(before + 1);
   });
 
   it("stops waiting for a change the agent has not answered in time, says so, and reads again", async () => {

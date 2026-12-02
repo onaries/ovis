@@ -8,6 +8,7 @@ import { BrowserTabs, MAX_BROWSER_TABS, type BrowserProfile } from "./browserTab
 const port = Number(process.env["OVIS_TEST_PORT"]);
 const ovisPort = Number(process.env["OVIS_TEST_OVIS_PORT"]);
 const ownPort = Number(process.env["OVIS_TEST_OWN_PORT"]);
+const namedPort = Number(process.env["OVIS_TEST_NAMED_PORT"]);
 const A = `http://a.localhost:${port}`, B = `http://b.localhost:${port}`;
 app.setPath("userData", mkdtempSync(join(tmpdir(), "ovis-browser-tabs-")));
 
@@ -72,6 +73,19 @@ void app.whenReady().then(async () => {
   result["afterEmpty"] = { opened: emptyIds.every((id) => id !== null), listed: tabs.list().length - listedBefore };
   result["ownIp"] = await loads(`http://127.0.0.2:${ownPort}/own-ip`);
   result["ownName"] = await loads(`http://own.test:${ownPort}/own-name`);
+  // another PC's Ovis saved by its name (namedpc.test, at 127.0.0.3): refused at its address and under another name too
+  tabs.setPolicy({ blocked: ["b.localhost"], ovis: [{ host: "localhost", port: ovisPort }, { host: "namedpc.test", port: namedPort }] });
+  result["named"] = {
+    address: await loads(`http://127.0.0.3:${namedPort}/named-address`),
+    mapped: await loads(`http://[::ffff:7f00:3]:${namedPort}/named-mapped`),
+    alias: await loads(`http://alias.test:${namedPort}/named-alias`),
+  };
+  // one saved by a name with a public address (a CDN or a shared proxy in front of it, publicpc.test at 203.0.113.5): the
+  // other sites on that address are not refused. Asked of the guard's check itself: a load would wait on an unroutable address
+  tabs.setPolicy({ blocked: ["b.localhost"], ovis: [{ host: "localhost", port: ovisPort }, { host: "publicpc.test", port: 443 }] });
+  const mine = session.fromPartition("persist:ovis-browser-mine");
+  result["sharedPublic"] = { name: await tabs["reachesOvis"](mine, "https://shared.test/"), address: await tabs["reachesOvis"](mine, "https://203.0.113.5/") };
+  tabs.setPolicy({ blocked: ["b.localhost"], ovis: [{ host: "localhost", port: ovisPort }] });
   // a download past the size cap is cancelled, one below it is kept
   const downloadState = (url: string) => new Promise<string>((done) => {
     session.fromPartition("persist:ovis-browser-mine").once("will-download", (_event, item) => {
@@ -103,6 +117,17 @@ void app.whenReady().then(async () => {
     colours.push(pixels === null ? "none" : `rgb(${pixels[2]}, ${pixels[1]}, ${pixels[0]})`);
   }
   result["pictureColours"] = colours;
+  // stepped aside for the page's own menu: no longer drawn over the page (its picture is checked in the real app: a
+  // headless window paints a shown view only now and then)
+  const drawnBefore = window.contentView.children.length;
+  tabs.show(cover.id, { x: 0, y: 0, width: 400, height: 300 });
+  await new Promise((done) => setTimeout(done, 300));
+  const frozen = await tabs.freeze(cover.id);
+  result["freeze"] = { picture: frozen === null || frozen.startsWith("data:image/png"), drawn: window.contentView.children.length > drawnBefore };
+  tabs.show(cover.id, { x: 0, y: 0, width: 400, height: 300 });
+  const wrongTab = tabs.freeze(pictured.id);
+  const drawnDuringMismatch = window.contentView.children.length > drawnBefore;
+  result["freezeMismatch"] = { picture: await wrongTab, drawn: drawnDuringMismatch };
   // shown, hidden again, then pictured: it is on the stage only while its picture is taken
   tabs.show(cover.id, { x: 0, y: 0, width: 400, height: 300 });
   tabs.hide();

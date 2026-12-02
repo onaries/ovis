@@ -1,0 +1,215 @@
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import * as herdr from "./herdr/client.ts";
+import { ompTranscriptPath } from "./conversation.ts";
+import { ompHeldOpen, ompPaneRoute, ompRouteTranscript, windowsOmpHeld, type OmpRoute } from "./omp.ts";
+import { forgetWindowsHeldFile } from "./windows-held-file.ts";
+
+type Holders = NonNullable<Parameters<typeof windowsOmpHeld>[1]>;
+
+describe("Windows omp ownership", () => {
+  let root: string, dir: string, route: OmpRoute & { paneId: string };
+  const owner = { pid: process.pid + 1, started: 1n };
+  const peer = { pid: process.pid + 2, started: 2n };
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "omp-rm-")));
+    dir = join(root, "store");
+    mkdirSync(dir);
+    route = { paneId: root, pids: [owner.pid, peer.pid], askedAt: Date.now(), environOf: () => undefined, launchDir: null,
+      layout: { sessions: dir, terminalSessions: root, depth: 1 } };
+  });
+  afterEach(() => rmSync(root, { recursive: true, force: true }));
+  function transcript(name: string, cwd = root): string {
+    const path = join(dir, `${name}.jsonl`);
+    writeFileSync(path, JSON.stringify({ type: "session", cwd }));
+    return path;
+  }
+  async function bound(holders: Holders) {
+    return ompRouteTranscript(await windowsOmpHeld({ ...route }, holders), root);
+  }
+  it.each(["closed", "shared"])("refuses a cached transcript whose handle becomes %s during the rest query", async (state) => {
+    const mine = transcript("mine");
+    const other = transcript("other");
+    const foreign = { pid: process.pid + 3, started: 3n };
+    expect(await bound(paths => paths.includes(mine) ? [owner] : [])).toBe(mine);
+    let changed = false;
+    expect(await bound(paths => {
+      if (paths.includes(other)) changed = true;
+      if (!paths.includes(mine)) return [];
+      if (!changed) return [owner];
+      return state === "closed" ? [] : [owner, foreign];
+    })).toBeNull();
+  });
+  it.each(["closed", "shared"])("refuses a transcript found on a cold scan whose handle becomes %s during the rest query", async (state) => {
+    const mine = transcript("mine");
+    // older than the newest 32 the first pass asks about: the rest is only queried after the positive answer
+    utimesSync(mine, 3, 3);
+    for (let i = 0; i < 32; i++) utimesSync(transcript(`filler-${i}`), 2, 2);
+    const later = transcript("later");
+    utimesSync(later, 1, 1);
+    const foreign = { pid: process.pid + 3, started: 3n };
+    let changed = false;
+    expect(await bound(paths => {
+      if (paths.includes(later)) changed = true;
+      if (!paths.includes(mine)) return [];
+      if (!changed) return [owner];
+      return state === "closed" ? [] : [owner, foreign];
+    })).toBeNull();
+  });
+  it("scans for the resumed transcript when the cached file query fails", async () => {
+    const mine = transcript("mine");
+    utimesSync(mine, 1, 1);
+    for (let i = 0; i < 33; i++) utimesSync(transcript(`filler-${i}`), 2, 2);
+    const resumed = transcript("resumed");
+    utimesSync(resumed, 3, 3);
+    expect(await bound(paths => paths.includes(mine) ? [owner] : [])).toBe(mine);
+    expect(await bound(paths => paths.length === 1 && paths[0] === mine ? null :
+      paths.includes(resumed) ? [owner] : [])).toBe(resumed);
+  });
+  it("proves the newly held transcript after omp resumes in the same process", async () => {
+    const mine = transcript("mine");
+    expect(await bound(paths => paths.includes(mine) ? [owner] : [])).toBe(mine);
+    const resumed = transcript("resumed");
+    expect(await bound(paths => paths.includes(resumed) ? [owner] : [])).toBe(resumed);
+  });
+  it("refuses a second transcript added since the last proof even when it has a foreign holder", async () => {
+    const mine = transcript("mine");
+    expect(await bound(paths => paths.includes(mine) ? [owner] : [])).toBe(mine);
+    const other = transcript("other");
+    const foreign = { pid: process.pid + 3, started: 3n };
+    expect(await bound(paths => [...(paths.includes(mine) ? [owner] : []), ...(paths.includes(other) ? [peer, foreign] : [])])).toBeNull();
+  });
+  it("rejects a transcript shared with a foreign holder, but permits the bridge's own handle", async () => {
+    const file = transcript("shared");
+    const shared = (pid: number) => bound(() => [owner, { pid, started: 3n }]);
+    expect(await shared(process.pid)).toBe(file);
+    expect(await shared(process.pid + 3)).toBeNull();
+  });
+  it("rejects two held sessions across pane PIDs even when only one header matches the cwd", async () => {
+    const mine = transcript("mine"), other = transcript("other", dir);
+    expect(await bound(paths => [...(paths.includes(mine) ? [owner] : []), ...(paths.includes(other) ? [peer] : [])])).toBeNull();
+  });
+  it("refuses a second file acquired while the first file is being rechecked", async () => {
+    const mine = transcript("mine"), other = transcript("other");
+    let visits = 0;
+    expect(await bound(paths => {
+      if (paths.length === 1 && paths[0] === mine) visits++;
+      return paths.includes(mine) || (visits >= 2 && paths.includes(other)) ? [owner] : [];
+    })).toBeNull();
+  });
+  it("finds a held recent file in an over-cap store without binding a held file outside the newest 1024", async () => {
+    const old = transcript("old");
+    utimesSync(old, 1, 1);
+    for (let i = 0; i < 1023; i++) transcript(`filler-${i}`);
+    const recent = transcript("recent");
+    expect(await bound(paths => paths.includes(recent) ? [owner] : [])).toBe(recent);
+    // a held file outside the newest 1024 still makes the pane's sessions ambiguous
+    expect(await bound(paths => paths.includes(recent) || paths.includes(old) ? [owner] : [])).toBeNull();
+    expect(await bound(paths => paths.includes(old) ? [owner] : [])).toBeNull();
+  });
+});
+
+describe("Windows omp pane route", () => {
+  let root: string, own: string, other: string;
+  const paneId = "omp-win-test";
+  const pid = 7431;
+  let restore: () => void;
+  beforeEach(() => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "omp-win-")));
+    const dir = join(root, "sessions");
+    own = join(dir, "a.jsonl");
+    other = join(dir, "b.jsonl");
+    mkdirSync(dir);
+    for (const file of [own, other]) writeFileSync(file, JSON.stringify({ type: "session", version: 3, cwd: root }) + "\n");
+    const platform = Object.getOwnPropertyDescriptor(process, "platform");
+    if (!platform) throw new Error("expected a process platform");
+    const sample = spyOn(herdr, "paneProcessInfo").mockResolvedValue({
+      pane_id: paneId, shell_pid: 7430, foreground_process_group_id: pid,
+      foreground_processes: [{ name: "omp.exe", pid, argv: ["omp.exe", "--session-dir", dir], argv0: "omp.exe", cwd: root, cmdline: null }],
+    });
+    Object.defineProperty(process, "platform", { value: "win32" });
+    restore = () => {
+      Object.defineProperty(process, "platform", platform);
+      sample.mockRestore();
+    };
+  });
+  afterEach(() => {
+    restore();
+    forgetWindowsHeldFile(paneId);
+    rmSync(root, { recursive: true, force: true });
+  });
+  async function resolve(holders: Holders) {
+    const route = await ompPaneRoute(paneId);
+    if (!route || route === "unproved") throw new Error("expected a Windows candidate layout");
+    return ompRouteTranscript(await ompHeldOpen(route, true, holders), root);
+  }
+  it("rechecks an unchanged Windows pane's transcript with only three Restart Manager queries", async () => {
+    let queries = 0;
+    const holders: Holders = paths => {
+      queries++;
+      return paths.includes(own) ? [{ pid, started: 1n }] : [];
+    };
+    expect(await resolve(holders)).toBe(own);
+    queries = 0;
+    expect(await resolve(holders)).toBe(own);
+    expect(queries).toBe(3);
+  });
+  it("rediscovers the transcript when the same PID and path have a new creation FILETIME", async () => {
+    expect(await resolve(paths => paths.includes(own) ? [{ pid, started: 1n }] : [])).toBe(own);
+    let rediscovered = false;
+    expect(await resolve(paths => {
+      if (paths.includes(own) && paths.includes(other)) rediscovered = true;
+      return paths.includes(own) ? [{ pid, started: 2n }] : [];
+    })).toBe(own);
+    expect(rediscovered).toBe(true);
+  });
+  it("binds only the JSONL held by the Windows pane's own omp, never its newer same-cwd sibling", async () => {
+    const heldByPane = (held: string[], started: bigint) => resolve(paths => [
+      ...(paths.some(path => held.includes(path)) ? [{ pid, started }] : []),
+      ...(paths.includes(other) ? [{ pid: pid + 1, started }] : []),
+    ]);
+    const before = BigInt(Date.now() - 60_000 + 11_644_473_600_000) * 10_000n;
+    expect(await heldByPane([own], before)).toBe(own);
+    expect(await heldByPane([], before)).toBeNull();
+    expect(await heldByPane([own, other], before)).toBeNull();
+    expect(await heldByPane([own], before + 1_200_000_000n)).toBeNull();
+    expect(await resolve(paths =>
+      paths.includes(own) ? [{ pid, started: paths.length === 1 ? before + 1n : before }] : [])).toBeNull();
+    expect(await resolve(paths => paths[0] === other ? null : [{ pid, started: before }])).toBeNull();
+    expect(await resolve(paths => {
+      if (paths.length === 1 && paths[0] === own) {
+        renameSync(own, `${own}.previous`);
+        writeFileSync(own, JSON.stringify({ type: "session", cwd: root }));
+      }
+      return paths.includes(own) ? [{ pid, started: before }] : [];
+    })).toBeNull();
+  });
+});
+
+it("keeps a herdr-reported Windows profile transcript when the process supplies no argv", async () => {
+  const home = realpathSync(mkdtempSync(join(tmpdir(), "omp-win-report-")));
+  const dir = join(home, ".omp", "profiles", "work", "agent", "sessions", "project");
+  const path = join(dir, "reported.jsonl");
+  const profile = process.env["USERPROFILE"];
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  const sample = spyOn(herdr, "paneProcessInfo").mockResolvedValue({ pane_id: "t1", foreground_processes: [{ pid: 7431, name: "omp.exe" }] });
+  const agent = spyOn(herdr, "agentGet").mockResolvedValue({
+    agent_status: "idle", focused: true, pane_id: "t1", revision: 1, tab_id: "t1", terminal_id: "t1", workspace_id: "w1",
+    agent_session: { agent: "omp", kind: "path", value: path, source: "integration" },
+  });
+  try {
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path, JSON.stringify({ type: "session", cwd: home }));
+    process.env["USERPROFILE"] = home;
+    Object.defineProperty(process, "platform", { value: "win32" });
+    expect((await ompTranscriptPath("t1", home)).path).toBe(path);
+  } finally {
+    Object.defineProperty(process, "platform", platform);
+    if (profile === undefined) delete process.env["USERPROFILE"]; else process.env["USERPROFILE"] = profile;
+    agent.mockRestore();
+    sample.mockRestore();
+    rmSync(home, { recursive: true, force: true });
+  }
+});

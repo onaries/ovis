@@ -23,7 +23,7 @@ The run reports are under `~/.dori-sa/reports/acp-children-open/`.
 | Codex | `agent` | Its own automatic reviewer approved edits, commands and an MCP call. Configured hooks, rules and MCP policy also apply. | `codex/RESULT.md`, default launch |
 | Copilot | `https://agentclientprotocol.com/protocol/session-modes#agent` | File listings; configured hooks approved writes, shell actions and HTTP MCP calls. | `copilot/RESULT.md`, baseline and hook runs |
 | OpenCode | `build` on a clean setup | OpenCode 2 allows most tools by default, including edits and shell. Reads of `.env` and similar files ask by default, except `.env.example`. | Isolated 2.2.2 ACP handshake and [OpenCode 2 permissions](https://opencode.ai/v2/docs/permissions) |
-| agy | `default` | No agent opens it now: only a person may prompt agy ([FAP in Ovis](fap.md), `person_only`). Before that, built-in web search; configured hooks also approved writes, commands and an MCP call. | `agy/RESULT.md`, focused and planted runs |
+| agy | `default` | Built-in web search; configured hooks also approved writes, commands and an MCP call. | `agy/RESULT.md`, focused and planted runs |
 | GJC | `default`, with its ordinary `prompt` permission handling | Writes, URL reads and MCP calls ran unasked even with its default prompt policy; Bash requested approval. | `gjc/RESULT.md`, baseline runs |
 | Gemini CLI (`gemini --acp`) | `default` | A file write and a shell `mkdir` each requested approval on a clean setup (0.71.1). | `server/agent-tools/fixtures/gemini-0.71.1-*` |
 | Kiro CLI (`kiro-cli acp --agent-engine=v3`) | `vibe` | A file write and a shell `mkdir` each requested approval on a clean setup (3.6.2), though its `autopilot` option reads `on` by default; consent rules the person saved still apply. Ovis points `KIRO_AGENT_CONFIG_DIR` at a folder that does not exist: started on V3, Kiro 3.6 otherwise rewrites the person's V2 agent files (`~/.kiro/agents`, the folder's `.kiro/agents`), so the child offers Kiro's own modes only. | `server/agent-tools/fixtures/kiro-3.6.2-*` |
@@ -50,7 +50,7 @@ commands, and Copilot's `/allow-all` turns every card off without changing its r
 Settings → Agents → **Let agents call other agents** defaults to `start` on this PC's herdr-core
 (not on Windows). The default policy includes every harness with an ACP launch: Claude Code, Codex,
 Copilot, OpenCode, agy, GJC, Gemini CLI, Kiro, Kimi Code and Qwen Code; Prime Agent, which never asks, is offered but
-not selected. agy stays in the policy, but every agent's start of it is refused (`person_only`). This does not install adapters or bypass launch checks.
+not selected. This does not install adapters or bypass launch checks.
 **Agents they may call** shows installed agents with an ACP launch; deselect any you do not want
 called. Appearing in the list does not guarantee a start. Existing saved policies, including
 `view` and `off`, do not change. A driving device can set the policy with `PUT /api/preferences`,
@@ -89,7 +89,7 @@ from an extension Ovis adds to that launch with `-e`; an older version without
 | `thread_send` | Send the next message (supply an `idempotency_key` when retrying), or answer your child's clarification with `answer: {question_id, choice \| choices \| text}`. With only `question_id` the question passes to the person. Never answers a permission request. |
 | `thread_read` | Read a thread and its last turn. For your own child, `wait_ms` waits for a question, a human card or the end. Check `turn.status`, `turn.error` and `turn.ovis.turn_end`, not just the thread's `status`. `what` (`state`, `transcript`, `result`, `screen`, `reports`) reads one of Ovis's views. |
 | `thread_interrupt` | Stop your child's running turn and keep the thread. `ovis.outcome` says what happened: `stopped`, `already_ended` (no turn ran, so nothing was sent or pressed), `still_working`, `exited` or `unknown`. Refused while a person's card or dialog is open (`waiting_human`), and on a terminal child that reports no status (`unsupported`). |
-| `thread_close` | Close a child this run opened. |
+| `thread_close` | Close a child this run opened. While its turn runs it answers `closed: false` (`turn_running`): pass `force: true` to end the turn and drop queued messages, or `graceful: true` to wait for it first. |
 | `thread_rename`, `thread_set_model`, `thread_set_reasoning` | Name your child; switch its model or reasoning level to one its agent offers. |
 
 These are the FAP calls as Sisyphus Labs' spec names them; [FAP in Ovis](fap.md) lists what Ovis
@@ -214,11 +214,14 @@ setting off stops every new task for those children at once; running turns are n
 A pane opened outside Ovis (`hc run omo`, a lane another tool started) has no token. With neither
 variable set, `ovis agent` calls `<state folder>/agent-tools/hub.sock` (`OVIS_STATE_DIR` from the
 environment or Ovis's settings file, else the default one) with no token, only while **Let agents call
-other agents** is on (Linux 6.5 or later for now, which has `SO_PEERPIDFD`; an older kernel without it
-proves no pane, so every call answers `not_granted`):
+other agents** is on (Linux 6.5 or later, which has `SO_PEERPIDFD`, and macOS; an older Linux kernel
+proves no pane, so every call answers `not_granted`; Windows has no socket for it). The browser calls
+(`ovis browser`, [FAP in Ovis](fap.md)) prove the pane the same way, whatever this switch says:
 
-1. The server asks the kernel which process connected (`SO_PEERCRED`) and pins it (`SO_PEERPIDFD`,
-   so a pid reused after it exits is not that process), walks its parents through `/proc`, and asks
+1. The server asks the kernel which process connected and pins it, so a pid reused after it exits is
+   not that process (Linux: `SO_PEERCRED` and `SO_PEERPIDFD`; macOS: the peer's audit token,
+   `LOCAL_PEERTOKEN`, and its pid version), walks its parents (`/proc` on Linux, `proc_pidinfo` on
+   macOS, where another user's process such as `launchd` ends the walk), and asks
    this PC's herdr-core for its live panes. The caller's pane is the one pane whose root process is
    among those parents, checked again with `terminal.get` and the same parents and births. The
    `HC_TERMINAL_ID` the command sends can only fail this, never choose the pane. A process outside

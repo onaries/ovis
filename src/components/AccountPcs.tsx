@@ -9,6 +9,7 @@ import { SignedOutError, type AccountService } from "../lib/account/service.ts";
 import type { AccountProvider, AccountSession } from "../lib/account/store.ts";
 import { useT } from "../lib/i18n.ts";
 import { lastSeen } from "../lib/lastSeen.ts";
+import { nameTails } from "../lib/pcNames.ts";
 import type { PcStatus } from "../lib/relay/pcStatus.ts";
 import { serverScopePath } from "../lib/shellMode.ts";
 import { ConnectionLine } from "./ConnectionLine.tsx";
@@ -170,8 +171,13 @@ export async function signInOfAccount(service: Pick<AccountService, "session">, 
   return session;
 }
 
-/** The account's PCs in a PC's own Settings list, one row each; an offline one is removed in Manage account. */
-export function AccountPcRows({ pcs, onChanged, now = Date.now() }: { readonly pcs: readonly MyPc[]; readonly onChanged: () => void; readonly now?: number }) {
+/** The start of a PC's relay ID after its name, where another PC drawn beside it has that name (lib/pcNames.ts). */
+export function NameTail({ tail }: { readonly tail: string | undefined }) {
+  return tail === undefined ? null : <span className="relay-shell-pc-tail"> · {tail}</span>;
+}
+
+/** The account's PCs in a PC's own Settings list, one row each; an offline one is removed in Manage account. `tails`: by relay ID. */
+export function AccountPcRows({ pcs, onChanged, now = Date.now(), tails }: { readonly pcs: readonly MyPc[]; readonly onChanged: () => void; readonly now?: number; readonly tails?: ReadonlyMap<string, string> }) {
   const t = useT();
   const refresh = useEffectEvent(onChanged);
   useEffect(() => {
@@ -182,7 +188,7 @@ export function AccountPcRows({ pcs, onChanged, now = Date.now() }: { readonly p
   return pcs.map((pc) => (
     <li key={pc.server_id} className={pc.state === "paired" || pc.state === "needs-approval" ? "devices-row" : "devices-row is-away"} data-pc-state={pc.state}>
       <div className="devices-name">
-        <span className="settings-label">{pc.name}<span className="devices-kind">{isNewAccountPc(pc, now) ? t("New PC") : "PC"}</span></span>
+        <span className="settings-label">{pc.name}<NameTail tail={tails?.get(pc.server_id)} /><span className="devices-kind">{isNewAccountPc(pc, now) ? t("New PC") : "PC"}</span></span>
         <span className="settings-description">{listedPcStateText(pc, t)}</span>
       </div>
     </li>
@@ -231,13 +237,15 @@ export function CheckPcsButton({ status, onCheck }: { readonly status: ReadonlyM
 
 export function AccountPcList({ pcs, onJoin, status }: { readonly pcs: readonly MyPc[]; readonly onJoin?: (pc: MyPc) => void; readonly status?: ReadonlyMap<string, PcStatus> }) {
   const t = useT();
+  // two PCs of one name are told apart by the start of their relay IDs (lib/pcNames.ts)
+  const tails = nameTails(pcs.map((pc) => ({ key: pc.server_id, name: pc.name, serverId: pc.server_id })));
   return (
     <ul className="relay-shell-pcs">
       {pcs.map((pc) => {
         const pcStatus = status?.get(pc.server_id);
         const body = (
           <span className="account-pc-text">
-            <span className="relay-shell-pc-name">{pc.name}</span>
+            <span className="relay-shell-pc-name">{pc.name}<NameTail tail={tails.get(pc.server_id)} /></span>
             {pc.paired && pcStatus
               ? <PcStatusLine status={pcStatus} lastSeenAt={pc.last_seen_at} />
               : <span className="account-pc-state"><StatusDot state={statusDotOf(pc.state)} size="inline" />{accountPcStateText(pc, t)}</span>}

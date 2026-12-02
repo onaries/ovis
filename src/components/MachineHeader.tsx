@@ -1,10 +1,11 @@
 import { useState, type HTMLAttributes, type ReactNode, type Ref } from "react";
-import { Monitor } from "lucide-react";
+import { Monitor, Plus } from "lucide-react";
 
 import type { Machine } from "../../shared/machines.ts";
 import { useT } from "../lib/i18n.ts";
 import { pcWay, usePcWayWord } from "../lib/pcWay.ts";
 import { serverIdOfPath, shellMode } from "../lib/shellMode.ts";
+import { logoutWarningText, MachineLogoutMark, machineLogoutWarning } from "./MachineLogoutMark.tsx";
 
 /**
  * Where a PC's folded header is kept: by its id, and in the hosted app also by the PC whose page this is, as every PC
@@ -35,6 +36,8 @@ export interface MachineHeaderProps {
   current?: boolean;
   /** drawn in place of the name (the sidebar's rename field): the title is then no button */
   name?: ReactNode;
+  /** the start of its relay ID, when another PC listed goes by the same name (lib/pcNames.ts) */
+  tail?: string | undefined;
   titleRef?: Ref<HTMLButtonElement>;
   /** a status the header shows as a button of its own (the hosted app's carrier lost, whose dot says why): no PC action */
   actions?: ReactNode;
@@ -43,31 +46,38 @@ export interface MachineHeaderProps {
    * press (`onOpen`, at the header), which the Tab key skips: the keyboard has Shift+F10 on the title.
    */
   menu?: { handlers: HTMLAttributes<HTMLElement>; open: boolean; sheet: boolean; onOpen: (anchor: HTMLElement) => void };
+  /** a new workspace on this PC, the PC menu's own New workspace a press away */
+  onNew?: () => void;
 }
 
-export function MachineHeader({ machine, folded, onToggle, compact, agents, dot, current = false, name, titleRef, actions, menu }: MachineHeaderProps) {
+export function MachineHeader({ machine, folded, onToggle, compact, agents, dot, current = false, name, tail, titleRef, actions, menu, onNew }: MachineHeaderProps) {
   const t = useT();
   const wayWord = usePcWayWord();
   const way = pcWay(machine);
   const foldLabel = folded ? t("Expand {name}", { name: machine.name }) : t("Collapse {name}", { name: machine.name });
+  const warning = logoutWarningText(machineLogoutWarning(machine), t);
   const body = <>
     <span className="sidebar-mark" aria-hidden="true"><Monitor /></span>
     {name ?? <span className="machine-name" title={machine.name}>{machine.name}</span>}
+    {name === undefined && tail !== undefined && <span className="machine-kind">· {tail}</span>}
+    {name === undefined && <MachineLogoutMark text={warning} />}
     {machine.kind === "local" && <span className="machine-kind" title={t("The computer this app runs on")}>{t("Host")}</span>}
     {way !== null && <span className="machine-kind" data-way={way}>{wayWord(way)}</span>}
     {machine.view_only === true && <span className="machine-kind">{t("View only")}</span>}
     {dot !== null && <span className={`machine-dot is-${dot.state}`} title={dot.title} aria-hidden="true" />}
   </>;
   const menuWords = menu ? t("Right-click or press and hold for its menu") : null;
+  const description = [warning, menuWords].filter(Boolean).join(" · ");
   return <header className={`machine-header${compact ? " is-compact" : ""}${menu?.open ? " is-menu-open" : ""}`} {...menu?.handlers}>
     {name !== undefined
       ? <div className="machine-title">{body}</div>
-      : <button ref={titleRef} type="button" className={`machine-title${current ? " is-current" : ""}`} aria-expanded={!folded} aria-label={foldLabel} aria-description={menuWords ?? undefined}
+      : <button ref={titleRef} type="button" className={`machine-title${current ? " is-current" : ""}`} aria-expanded={!folded} aria-label={foldLabel} aria-description={description || undefined}
         aria-keyshortcuts={menu ? "Shift+F10" : undefined}
         title={menuWords === null ? machine.name : `${machine.name} \u2014 ${menuWords}`} aria-current={current ? "true" : undefined} onClick={onToggle}>{body}</button>}
     {menu && <button type="button" className="visually-hidden machine-menu-reader" tabIndex={-1} aria-haspopup={menu.sheet ? "dialog" : "menu"} aria-expanded={menu.open}
       onClick={(event) => menu.onOpen(event.currentTarget.closest<HTMLElement>(".machine-header")!)}>{t("Manage {name}", { name: machine.name })}</button>}
     {actions}
     {agents !== null && <span className="machine-agent-count"><span aria-hidden="true">{agents.count}</span><span className="visually-hidden">{agents.words}</span></span>}
+    {onNew && <button type="button" className="machine-new sidebar-row-action" aria-label={`${t("New workspace")} · ${machine.name}`} title={t("New workspace")} onClick={onNew}><Plus aria-hidden="true" /></button>}
   </header>;
 }

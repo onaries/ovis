@@ -3,13 +3,15 @@ import { closeSync, constants, existsSync, mkdirSync, mkdtempSync, openSync, rea
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { HerdrError, herdrRpc, paneGet, paneProcessInfo, paneRead, paneSendKeys, paneSendText, sessionSnapshot, subscribeEvents, type EventFrame, paneClose, paneMoveBeside, paneMoveToNewTab, tabClose, tabCreate, tabMove, tabRename, workspaceClose, workspaceCreate, workspaceRename, agentManifests, agentPrompt, agentStart, ping, worktreeCreate, worktreeList, worktreeOpen, worktreeRemove } from "../herdr/client.ts";
+import { AGENT_INPUT_DRAFT_MESSAGE } from "../../shared/submit-outcome.ts";
 import { claudeInputDraft, viewportShowsLive } from "../claude-input.ts";
-import { type AdapterOptions, paintedScreen, type SeenObserver, sessionLabeler, startHerdrCoreAdapter } from "./adapter.ts";
+import { type AdapterOptions, DRAFT_HOLD_MS, paintedScreen, type SeenObserver, sessionLabeler, startHerdrCoreAdapter } from "./adapter.ts";
 import { SeenMarker } from "./seen-label.ts";
 import { encodeFrame, FRAME_CLOSE, FRAME_DATA, HcConnection, HcError, type HcTransport, makeFrameReader } from "./connection.ts";
 import { MachineScopedConnection } from "./machine-scope.ts";
 import { adapterAddress } from "./pipe.ts";
 import { parseCheckouts } from "./worktrees.ts";
+import { readCore } from "./layout-ops.ts";
 import type { HerdrPane } from "../../shared/protocol.ts";
 import type { ProcessRow } from "../windows-processes.ts";
 import type { HcTerminal } from "./snapshot.ts";
@@ -23,7 +25,7 @@ class FakeCore implements HcTransport {
   readonly exited: Promise<unknown>;
   readonly typed: { channel: number; text: string }[] = [];
   readonly closed: number[] = [];
-  readonly calls: { method: string; params: Record<string, unknown> }[] = [];
+  readonly calls: { id?: number; method: string; params: Record<string, unknown> }[] = [];
   holdReply?: (method: string, params: Record<string, unknown>, deliver: () => void) => boolean;
   /** Stream frames bundled with the next RPC response in one pipe read. */
   replyTail: Uint8Array = new Uint8Array(0);
@@ -45,7 +47,7 @@ class FakeCore implements HcTransport {
     if (this.plain) {
       this.plain = false;
       if (!this.answerHello) return;
-      this.controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ id: 0, jsonrpc: "2.0", result: { generation: 1, framed: true, version: "0.1.14", core: { id: "c1", name: "lab" }, methods: Object.keys(this.handlers), features: [] } })}\n`));
+      this.controller.enqueue(new TextEncoder().encode(`${JSON.stringify({ id: 0, jsonrpc: "2.0", result: { generation: 1, framed: true, version: "0.1.14", core: { id: "c1", name: "lab" }, methods: Object.keys(this.handlers), features: [], ...this.handlers["hello"]?.({}) as object | undefined } })}\n`));
       return;
     }
     this.frames(bytes);
@@ -80,16 +82,24 @@ class FakeCore implements HcTransport {
       }
       return;
     }
-    const message = JSON.parse(new TextDecoder().decode(payload)) as { id: number; method: string; params: Record<string, unknown> };
-    this.calls.push({ method: message.method, params: message.params });
+    const message = JSON.parse(new TextDecoder().decode(payload)) as { id?: number; method: string; params: Record<string, unknown> };
+    this.calls.push({ id: message.id, method: message.method, params: message.params });
+    // a notification ($/cancelRequest) is never answered
+    if (message.id === undefined) return;
     const handler = this.handlers[message.method];
-    const reply = handler
-      ? (() => { try { return { result: handler(message.params) }; } catch (error) { return { error: { code: -32000, message: String(error), data: { kind: (error as { kind?: string }).kind ?? "not_found" } } }; } })()
-      : { error: { code: -32601, message: `no ${message.method}`, data: { kind: "unknown_method" } } };
-    const bytes = Buffer.concat([encodeFrame(0, FRAME_DATA, JSON.stringify({ jsonrpc: "2.0", id: message.id, ...reply })), this.replyTail]);
-    this.replyTail = new Uint8Array(0);
-    const deliver = () => this.controller.enqueue(bytes);
-    if (!this.holdReply?.(message.method, message.params, deliver)) deliver();
+    const failed = (error: unknown) => ({ error: { code: -32000, message: String(error), data: { kind: (error as { kind?: string }).kind ?? "not_found" } } });
+    const answer = (reply: object) => {
+      const bytes = Buffer.concat([encodeFrame(0, FRAME_DATA, JSON.stringify({ jsonrpc: "2.0", id: message.id, ...reply })), this.replyTail]);
+      this.replyTail = new Uint8Array(0);
+      const deliver = () => this.controller.enqueue(bytes);
+      if (!this.holdReply?.(message.method, message.params, deliver)) deliver();
+    };
+    if (!handler) { answer({ error: { code: -32601, message: `no ${message.method}`, data: { kind: "unknown_method" } } }); return; }
+    let result: unknown;
+    try { result = handler(message.params); } catch (error) { answer(failed(error)); return; }
+    // a handler's promise is answered when it settles, as hc answers a send it held
+    if (result instanceof Promise) void result.then((value: unknown) => answer({ result: value }), (error: unknown) => answer(failed(error)));
+    else answer({ result });
   }
 }
 
@@ -210,8 +220,8 @@ describe("herdr-core adapter", () => {
     expect(JSON.parse(listed.out).agents).toContainEqual(expect.objectContaining({ name: "project-agy" }));
     expect((await cli("send", "project-agy")).exit).toBe(2);
     expect((await cli("send", "project-agy", "fixture prompt")).exit).toBe(0);
-    expect(cores.flatMap((core) => core.calls).filter((call) => call.method === "terminal.send")).toEqual([
-      { method: "terminal.send", params: { terminal: "t1", text: "fixture prompt" } },
+    expect(cores.flatMap((core) => core.calls).filter((call) => call.method === "terminal.send").map((call) => call.params)).toEqual([
+      { terminal: "t1", text: "fixture prompt" },
     ]);
     await expect(herdrRpc("agent.rename", { target: "t2", name: "project-agy" }, socket)).rejects.toMatchObject({ code: "agent_name_taken" });
     await herdrRpc("agent.rename", { target: "project-agy", name: null }, socket);
@@ -323,6 +333,55 @@ describe("herdr-core adapter", () => {
     expect(frames).toEqual([{ event: "layout.updated", data: { type: "layout_updated" } }]);
   });
 
+  it("refreshes the host logout warning from server.status instead of keeping the hello result", async () => {
+    let safe: boolean | null = false;
+    let failed = false;
+    const { socket } = await setup([terminal("t1")], {
+      hello: () => ({ version: "0.1.23", keeps_running_after_logout: false, logout_linger_user: "old-user" }),
+      "server.status": () => {
+        if (failed) throw Object.assign(new Error("status timed out"), { kind: "timeout" });
+        return { keeps_running_after_logout: safe, logout_linger_user: "current-user" };
+      },
+    });
+    expect(await sessionSnapshot(socket)).toMatchObject({ logout_warning: { linger_user: "current-user" } });
+    failed = true;
+    expect(await sessionSnapshot(socket)).toMatchObject({ logout_warning: { linger_user: "current-user" } });
+    failed = false;
+    safe = true;
+    expect(await sessionSnapshot(socket)).not.toHaveProperty("logout_warning");
+    safe = null;
+    expect(await sessionSnapshot(socket)).not.toHaveProperty("logout_warning");
+    failed = true;
+    expect(await sessionSnapshot(socket)).not.toHaveProperty("logout_warning");
+  });
+  it("keeps the line when the core says nothing for a while during a read with the logout probe", async () => {
+    const held = Promise.withResolvers<void>();
+    const later = <T>(value: T) => held.promise.then(() => value);
+    const core = new FakeCore({
+      hello: () => ({ version: "0.1.23" }),
+      "terminal.list": () => later({ terminals: [], hidden_finished: 0 }),
+      "doc.get": () => later({ value: null, version: 0 }),
+      "server.status": () => later({ keeps_running_after_logout: false, logout_linger_user: "u" }),
+    });
+    const hc = new HcConnection(() => core);
+    await hc.hello();
+    jest.useFakeTimers();
+    try {
+      const read = readCore(hc, { host: null });
+      // every call goes out synchronously once hello's answer is taken, a few microtasks on
+      for (let turn = 0; turn < 20 && !core.calls.some((call) => call.method === "server.status"); turn++) await Promise.resolve();
+      expect(core.calls.map((call) => call.method)).toContain("server.status");
+      // a core busy for a second and a half answers every call late, as a stalled transport does
+      jest.advanceTimersByTime(1500);
+      held.resolve();
+      expect((await read).shown.logout_warning).toEqual({ linger_user: "u" });
+      expect(core.killed).toBe(false);
+    } finally {
+      jest.useRealTimers();
+      hc.close();
+    }
+  });
+
   it("refuses a second adapter on a live socket and leaves the first serving", async () => {
     const { socket, hc } = await setup([terminal("t1")]);
     await sessionSnapshot(socket);
@@ -356,12 +415,12 @@ describe("herdr-core adapter", () => {
   it("shows agy's plan review at rest, whose input box takes the reply, and its question and approvals blocked", async () => {
     const agy = (msg: string, kind: string) => ({ app: "antigravity", state: "blocked", kind, msg });
     const { socket } = await setup([
-      terminal("t1", { status: agy("Approve plan", "permission") }),
-      terminal("t2", { status: agy("Which name would you like?", "question") }),
-      terminal("t3", { status: agy("Run: rm -rf build", "permission") }),
+      terminal("t1", { status: agy("Approve plan", "permission"), status_ms: 1000 }),
+      terminal("t2", { status: agy("Which name would you like?", "question"), status_ms: 1000 }),
+      terminal("t3", { status: agy("Run: rm -rf build", "permission"), status_ms: 1000 }),
       // a question asked in those very words is still a question
-      terminal("t4", { status: agy("Approve plan", "question") }),
-    ]);
+      terminal("t4", { status: agy("Approve plan", "question"), status_ms: 1000 }),
+    ], { hello: () => ({ version: "0.1.23" }) });
     const snapshot = await sessionSnapshot(socket);
     expect(snapshot.panes.map((p) => [p.pane_id, p.agent_status, p.agent_kind ?? null, p.agent_message ?? null])).toEqual([
       ["t1", "done", null, null],
@@ -369,6 +428,7 @@ describe("herdr-core adapter", () => {
       ["t3", "blocked", "permission", "Run: rm -rf build"],
       ["t4", "blocked", "question", "Approve plan"],
     ]);
+    expect(snapshot.panes.map((pane) => pane.core_status_time)).toEqual([undefined, undefined, undefined, undefined]);
   });
 
   it("sends a prompt into agy's plan review with force, and into any other blocked program without", async () => {
@@ -384,6 +444,37 @@ describe("herdr-core adapter", () => {
     ]);
   });
 
+  // hc 0.1.20+ holds a send while the terminal has a draft typed there, up to a minute; the person cannot send or
+  // clear it from Ovis while the message holds the pane, so hc is asked to drop it, and its own answer decides
+  for (const [held, outcome] of [["dropped", "input_draft"], ["begun typing", "sent"]] as const) {
+    it(`asks hc to drop a prompt it still holds after DRAFT_HOLD_MS, and answers as hc does: ${held}, ${outcome}`, async () => {
+      const arrived = Promise.withResolvers<void>();
+      const answer = Promise.withResolvers<{ turn: number }>();
+      const { socket, cores } = await setup([terminal("t1", { status: { app: "claude", state: "idle" } })], {
+        "terminal.send": () => { arrived.resolve(); return answer.promise; },
+      });
+      jest.useFakeTimers();
+      try {
+        const prompt = agentPrompt("t1", "hello from chat", socket).then(() => "sent", (error: unknown) => error);
+        await arrived.promise;
+        const core = cores.find((candidate) => candidate.calls.some((call) => call.method === "terminal.send"))!;
+        const send = core.calls.find((call) => call.method === "terminal.send")!;
+        const cancels = () => core.calls.filter((call) => call.method === "$/cancelRequest").map((call) => call.params);
+        jest.advanceTimersByTime(DRAFT_HOLD_MS - 1);
+        expect(cancels()).toEqual([]);
+        jest.advanceTimersByTime(1);
+        expect(cancels()).toEqual([{ id: send.id }]);
+        if (outcome === "sent") answer.resolve({ turn: 1 });
+        else answer.reject(Object.assign(new Error("send cancelled before typing"), { kind: "cancelled" }));
+        const result = await prompt;
+        if (outcome === "sent") expect(result).toBe("sent");
+        else expect(result).toMatchObject({ code: "input_draft", message: AGENT_INPUT_DRAFT_MESSAGE, fromReply: true });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+  }
+
   it("refuses legacy prompts before writing to a terminal owned by an ACP keeper", async () => {
     const { socket, cores } = await setup([terminal("t1", {
       labels: { "ovis.acp": "child" }, status: { app: "codex", state: "idle" },
@@ -396,6 +487,7 @@ describe("herdr-core adapter", () => {
     let channel = 0;
     const working = { app: "antigravity", state: "working" };
     const { socket, cores } = await setup([terminal("t1"), terminal("t2")], {
+      hello: () => ({ version: "0.1.23" }),
       "events.subscribe": () => {
         channel = cores.at(-1)!.channel();
         return { channel, seq: 1, terminals: [terminal("t1", { status: working, turn: 1, labels: { "herdr.seen": "1" } }), terminal("t2", { status: working, turn: 1, labels: { "herdr.seen": "1" } })] };
@@ -412,7 +504,7 @@ describe("herdr-core adapter", () => {
     cleanups.push(() => subscription.close());
     await started.promise;
     const core = cores[0]!;
-    const blocked = (kind: string, msg: string) => ({ status: { app: "antigravity", state: "blocked", kind, msg } });
+    const blocked = (kind: string, msg: string) => ({ status: { app: "antigravity", state: "blocked", kind, msg }, status_ms: 1000 });
     core.notify(channel, "event", { seq: 2, type: "status", terminal: "t1", data: blocked("permission", "Approve plan") });
     core.notify(channel, "event", { seq: 3, type: "turn", terminal: "t1", data: { turn: 2, state: "blocked" } });
     core.notify(channel, "event", { seq: 4, type: "labels", terminal: "t1", data: { labels: { "herdr.seen": "2" } } });
@@ -1867,6 +1959,19 @@ describe("herdr-core adapter, agents", () => {
     await expect(agentStart({ name: "claude-1", kind: "claude", paneId: "t1", agentProgram: "claude" }, socket)).rejects.toMatchObject({ code: "invalid_params" });
   });
 
+  it("starts an agent given the built-in browser with its endpoint and token file in its environment, and refuses another address", async () => {
+    const shell = { pid: 10, name: "zsh" };
+    const record = terminal("t1", { cols: 90, rows: 20, pid: 10, argv: ["-zsh"], foreground: shell });
+    const { socket, cores } = await posix([record], {
+      "terminal.get": () => ({ ...record, foreground: cores[0]!.typed.length > 0 ? { pid: 12, name: "claude", argv: ["claude"] } : shell }),
+    });
+    await agentStart({ name: "claude-1", kind: "claude", paneId: "t1", browserDoor: { url: "http://127.0.0.1:4321", tokenFile: "/state/browser-tokens/claude-k.token" } }, socket);
+    expect(cores[0]!.typed.map((write) => write.text).join("")).toBe("\u0015'/usr/bin/env' 'OVIS_BROWSER_CDP_URL=http://127.0.0.1:4321' 'OVIS_BROWSER_TOKEN_FILE=/state/browser-tokens/claude-k.token' 'claude'\r");
+    for (const url of ["http://192.168.1.4:4321", "http://127.0.0.1:4321/token"]) {
+      await expect(agentStart({ name: "claude-1", kind: "claude", paneId: "t1", browserDoor: { url, tokenFile: "/state/t.token" } }, socket)).rejects.toMatchObject({ code: "invalid_params" });
+    }
+  });
+
   it("counts an agent run through its interpreter as started, and a shell's command-not-found handler as a failed start", async () => {
     const shell = { pid: 10, name: "bash" };
     const sequence = (after: { pid: number; name: string; argv?: string[] }[]) => {
@@ -2858,6 +2963,45 @@ describe("herdr-core adapter, Ovis's layout document", () => {
 describe("another machine of the core, as its own PC (#2497)", () => {
   const listed = () => [terminal("t5", { cwd: "/here" }), terminal("lab/t1", { cwd: "/there", pid: 41, foreground: { name: "bash", pid: 41 } }), terminal("lab/t2", { parent: "lab/t1" }), terminal("vps/t1")];
   const LAB_LAYOUT = { spaces: [{ id: "lab-s1", name: "lab work", tabs: [{ id: "lab-s1t1", name: "", root: { type: "row", id: "r", children: [{ type: "block", id: "b1", content: { terminal: "t1" } }] } }] }] };
+
+  for (const [local, remote, trusted] of [
+    ["0.1.22", "0.1.23", false],
+    ["0.1.23", "0.1.18", false],
+    ["0.1.23", "0.1.23", true],
+    ["0.1.22", undefined, false],
+    ["0.1.23", undefined, true],
+  ] as const) it(`trusts status time: local ${local}, remote ${remote ?? "none"} → ${trusted}`, async () => {
+    const status = { app: "codex", state: "working" };
+    const address = remote === undefined ? "t1" : "lab/t1";
+    // A 0.1.22 hub can update the remote record's status to working without updating this timestamp.
+    const terminals = [terminal(address, { status, status_ms: 1000 })];
+    let channel = 0;
+    const { socket, cores } = await setup(terminals, {
+      hello: () => ({ version: local }),
+      "machine.list": () => ({ machines: remote === undefined ? [] : [{ name: "lab", id: "lab-id", state: "connected", version: remote }] }),
+      "events.subscribe": () => ({ channel: channel = cores.at(-1)!.channel(), seq: 1, terminals }),
+    }, undefined, remote === undefined ? undefined : "lab");
+    const pane = (await sessionSnapshot(socket)).panes[0];
+    expect(pane).toMatchObject({ pane_id: "t1", agent_status: "working" });
+    const started = Promise.withResolvers<void>();
+    const received = Promise.withResolvers<EventFrame>();
+    const sub = subscribeEvents([{ type: "pane.agent_status_changed", pane_id: "t1" }], {
+      onStarted: () => started.resolve(),
+      onEvent: (frame) => received.resolve(frame),
+    }, socket);
+    cleanups.push(() => sub.close());
+    await started.promise;
+    cores.at(-1)!.notify(channel, "event", { seq: 2, type: "status", terminal: address, data: { status: { ...status, state: "blocked" }, status_ms: 2000 } });
+    const frame = await received.promise;
+    expect(frame).toMatchObject({ data: { pane_id: "t1", agent_status: "blocked" } });
+    if (trusted) {
+      expect(pane).toMatchObject({ core_status_time: { state: "working", status_ms: 1000 } });
+      expect(frame.data).toMatchObject({ core_status_time: { state: "blocked", status_ms: 2000 } });
+    } else {
+      expect(pane).not.toHaveProperty("core_status_time");
+      expect(frame.data).not.toHaveProperty("core_status_time");
+    }
+  });
 
   it("shows only that machine's terminals, by its own addresses, laid out by its own document", async () => {
     const { socket, cores } = await setup(listed(), { "doc.get": (params) => ({ value: params["on"] === "lab-id" ? LAB_LAYOUT : LAYOUT, version: 1 }) }, undefined, "lab");

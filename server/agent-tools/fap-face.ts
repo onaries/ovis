@@ -1,8 +1,8 @@
-import { isRecord, type FapCallName } from "../../shared/harness-tool.ts";
+import { BROWSER_CALLS, FAP_CALL_SCHEMAS, FAP_STREAM_SCHEMAS, fapCallName, isRecord, type FapCallName } from "../../shared/harness-tool.ts";
 import type { SessionRef, SessionState } from "../../shared/harness-contract.generated.ts";
-import { personOnly } from "../../shared/agent-descriptions.ts";
 import { LineStream } from "./connections.ts";
 import { fail, fromRefusal, type Failure } from "./fap-errors.ts";
+import { validArgs } from "./guards.ts";
 import { schemaProblem, strictProblem } from "./json-schema.ts";
 
 /**
@@ -64,7 +64,6 @@ const iso = (ms: number) => new Date(ms).toISOString();
 
 function threadView(session: string, ref: Partial<SessionRef> | null, state: SessionState | null, child: FaceChild | null, last?: Json): Json {
   const harness = child?.harness ?? ref?.harness ?? "";
-  const barred = personOnly(harness);
   return {
     thread: session, name: child?.name ?? session, harness,
     status: !state ? "idle" : state.state === "gone" ? "archived" : WORKING.has(state.state) ? "running" : "idle",
@@ -73,7 +72,7 @@ function threadView(session: string, ref: Partial<SessionRef> | null, state: Ses
     ...(child && { created_at: iso(child.created) }),
     ...(last && { last_turn: last }),
     // the spec's read-only declines every ask; Ovis's ordinary mode asks a person, so the mode itself is told here
-    ovis: { session: child?.ref ?? ref, state, mode: child?.preset ?? ref?.mode ?? child?.ref.mode ?? "ordinary", ...(barred && { person_only: barred }) },
+    ovis: { session: child?.ref ?? ref, state, mode: child?.preset ?? ref?.mode ?? child?.ref.mode ?? "ordinary" },
   };
 }
 
@@ -95,7 +94,7 @@ export function turnView(result: Json, files: Json | null): Json {
 }
 
 const quote = (text: string) => `'${text.replaceAll("'", `'\\''`)}'`;
-/** A command that prints the turn's events and exits after its end: arm it as a monitor (spec section 3). */
+/** A command that prints the turn's events and exits after its end: arm it as a monitor (spec: Receipts and watching). */
 export const watchCommand = (session: string, turn: string) =>
   `ovis agent call events --params ${quote(JSON.stringify({ thread: session, until_idle: true, from_turn: turn }))}`;
 
@@ -128,15 +127,38 @@ export function faceCalls(verbs: readonly string[]): FapCallName[] {
   if (has("model")) names.push("models", "thread_set_model", "thread_set_reasoning");
   if (has("report")) names.push("ovis_report");
   if (has("claim")) names.push("ovis_claim");
-  return names;
+  return [...names, ...BROWSER_CALLS.filter(has)];
 }
 
 const MAX_MESSAGE_BYTES = 32_768;
+const tooLarge = (message: string) => fail("message_too_large", `The message is ${Buffer.byteLength(message)} bytes; the limit is ${MAX_MESSAGE_BYTES}.`, "Write the long part to a file and name the file in the message.");
 /** what a FAP agent is handed in its environment, as the spec lists them */
 const PRESETS = ["full-access", "auto", "accept-edits", "read-only"];
 const LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 /** the longest wait one of Ovis's calls takes (HARNESS_LIMITS.wait_seconds): a longer wait_ms is read again by the caller */
 const WAIT_S = 45;
+
+/** The spec's rule for every call (Schema): a parameter given as `null` counts as left out. */
+export const givenArgs = (args: unknown): unknown => isRecord(args) ? Object.fromEntries(Object.entries(args).filter(([, value]) => value !== null)) : args;
+
+/**
+ * Why a face call cannot run as asked, or null (spec: Schema): a call Ovis does not offer is `unsupported` with
+ * `details.op`, a parameter the call does not take is `invalid_arguments` with `details.unknown` and `details.accepted`.
+ * Content blocks (spec: Content) are the spec's own parameter Ovis does not take yet: `unsupported`, as the spec's host
+ * table asks of a host that leaves them out, with `details.param`.
+ */
+export function callProblem(verb: unknown, args: unknown): Failure | null {
+  const schema = verb === "events" ? FAP_STREAM_SCHEMAS.events : fapCallName(verb) ? FAP_CALL_SCHEMAS[verb] : null;
+  if (!schema) return typeof verb === "string" && verb !== "" ? fail("unsupported", `Ovis does not offer ${verb}.`, "Call one of the calls scope lists.", { op: verb }) : fail("invalid_arguments", "Name a call.");
+  if ((verb === "thread_create" || verb === "thread_send") && isRecord(args) && Object.hasOwn(args, "content")) {
+    return fail("unsupported", "Ovis does not take content blocks yet.", "Send the text as message (thread_create: prompt), and name a file in it for anything else.", { op: verb, param: "content" });
+  }
+  if (validArgs(schema, args)) return null;
+  const accepted = Object.keys(schema.properties);
+  const unknown = isRecord(args) ? Object.keys(args).filter(name => !accepted.includes(name)) : [];
+  return unknown.length > 0 ? fail("invalid_arguments", `Unknown parameter: ${unknown.join(", ")}.`, "Leave out what the call does not take.", { unknown, accepted })
+    : fail("invalid_arguments", "A parameter is missing, or has the wrong type or range.", "Check the call's parameters.", { accepted });
+}
 
 /** One call of the face, after its arguments were checked against `fap_calls` (shared/harness-contract.schema.json). */
 export async function faceCall(name: FapCallName, params: Json, port: FacePort): Promise<Json | Failure> {
@@ -152,13 +174,14 @@ export async function faceCall(name: FapCallName, params: Json, port: FacePort):
         const fap = isRecord(h.fap) ? h.fap : null;
         // what a json_schema meets on the wire a create with no wire opens on
         const structured = port.structured?.(String(h.kind), undefined) ?? { mode: "prompted", strict: false };
-        return { id: h.kind, label: fap?.label ?? h.kind, origin: fap ? "external" : "builtin", ...(typeof fap?.default_model === "string" && { default_model: fap.default_model }), available: h.installed === true && h.tier !== null && h.tier !== undefined && !isRecord(h.person_only), binary: null, version: h.version ?? null, route: "local",
+        return { id: h.kind, label: fap?.label ?? h.kind, origin: fap ? "external" : "builtin", ...(typeof fap?.default_model === "string" && { default_model: fap.default_model }), available: h.installed === true && h.tier !== null && h.tier !== undefined, binary: null, version: h.version ?? null, route: "local",
           capabilities: { steer: fap?.steer === true, resume: caps.resume === true, fork: h.fork === true, usage: fap?.usage ?? "none", presets: fap ? PRESETS : Array.isArray(h.presets) ? h.presets : ["read-only"], reasoning: fap ? LEVELS : [],
             models: fap ? "free" : "listed", placement: "local", structured_output: structured.mode, ...(structured.strict && { strict_schema: true }),
             live_reconfigure: caps.model_switch === "session" },
-          ovis: { tier: h.tier ?? null, signed_in: h.signed_in ?? null, capabilities: caps, ...(isRecord(h.person_only) && { person_only: h.person_only }) } };
+          ovis: { tier: h.tier ?? null, signed_in: h.signed_in ?? null, capabilities: caps } };
       });
-      return ok({ device: "local", harnesses: rows, rejected: Array.isArray(r.rejected) ? r.rejected : [] });
+      // the spec names a rejected spec file's `path`; Ovis's own `file` stays for its earlier callers
+      return ok({ device: "local", harnesses: rows, rejected: (Array.isArray(r.rejected) ? r.rejected : []).map(row => isRecord(row) && typeof row.file === "string" ? { path: row.file, ...row } : row) });
     }
     case "devices": {
       const r = await port.exec("machines", {});
@@ -167,6 +190,7 @@ export async function faceCall(name: FapCallName, params: Json, port: FacePort):
         ovis: { reach: m.reach, versions: m.versions } })) });
     }
     case "thread_create": {
+      if (typeof params.prompt === "string" && Buffer.byteLength(params.prompt) > MAX_MESSAGE_BYTES) return tooLarge(params.prompt);
       const preset = params.permission_preset;
       // an agent that speaks FAP itself takes model, reasoning and preset at launch, in its environment; a terminal
       // child's launch pins the agent's own mode for accept-edits and auto, where its harness lists them
@@ -228,7 +252,7 @@ export async function faceCall(name: FapCallName, params: Json, port: FacePort):
         return refused(r) ? fromRefusal(r) : ok({ thread: session, answered: r.kind === "answered", ovis: body(r) });
       }
       const message = String(params.message);
-      if (Buffer.byteLength(message) > MAX_MESSAGE_BYTES) return fail("message_too_large", `The message is ${Buffer.byteLength(message)} bytes; the limit is ${MAX_MESSAGE_BYTES}.`, "Write the long part to a file and name the file in the message.");
+      if (Buffer.byteLength(message) > MAX_MESSAGE_BYTES) return tooLarge(message);
       const r = await port.exec("send", { session, task: message, ...(params.idempotency_key !== undefined && { key: params.idempotency_key }), delivery: params.delivery ?? "auto" });
       if (refused(r)) return fromRefusal(r);
       // the delivery is what the agent confirmed, or that the message waits behind the running turn; not what was asked
@@ -285,9 +309,18 @@ export async function faceCall(name: FapCallName, params: Json, port: FacePort):
         ovis: { outcome: r.outcome, receipt: r.receipt ?? null } });
     }
     case "thread_close": {
-      if (params.graceful === true) return fail("unsupported", "Ovis closes a thread at once, ending a running turn.", "Wait for the turn (thread_read with wait_ms), then close.");
-      const r = await port.exec("close", { session });
-      return refused(r) ? fromRefusal(r) : ok({ thread: session, closed: true, reason: "closed", ovis: { receipt: r.receipt ?? null } });
+      // the caller's own child keeps a running turn unless the close says force; graceful waits for it first (spec: Thread
+      // setup, Closing). The hub decides it in the child's own queue. A device, as a person, closes at once, as before
+      const own = port.child(session) !== null, gentle = own && params.force !== true;
+      if (params.graceful === true && !own) return fail("unsupported", "Ovis closes a thread at once, ending a running turn.", "Wait for the turn (thread_read with wait_ms), then close.");
+      if (gentle && params.graceful === true) {
+        // the wait only gives the turn time to end: close itself checks again, and says what stands in its way
+        await port.exec("read", { session, what: "state", wait_s: Math.min(WAIT_S, Math.ceil((typeof params.wait_ms === "number" ? params.wait_ms : 30_000) / 1000)) });
+      }
+      const r = await port.exec("close", { session, ...(gentle && { unless_running: true }) });
+      if (refused(r)) return fromRefusal(r);
+      return r.closed === false ? ok({ thread: session, closed: false, reason: "turn_running", ovis: { state: r.state } })
+        : ok({ thread: session, closed: true, reason: "closed", ovis: { receipt: r.receipt ?? null } });
     }
     case "thread_rename": {
       if (params.alias !== undefined) return fail("unsupported", "Ovis keeps one name per thread.", "Leave alias out.");
@@ -316,7 +349,7 @@ export async function faceCall(name: FapCallName, params: Json, port: FacePort):
       return ok({ thread: session, model, ovis: body(r) });
     }
     case "thread_set_reasoning": {
-      if (params.scope === "turn") return fail("unsupported", "A reasoning level holds for the session.", "Leave scope out.");
+      if (params.scope === "turn") return fail("unsupported", "A reasoning level holds for the session.", "Leave scope out.", { reason: "turn_scope_unsupported" });
       const r = await port.exec("model", { session, effort: params.level });
       if (refused(r)) return fromRefusal(r, isRecord(r.error) && r.error.code === "bad_request" ? "thinking_level_unsupported" : undefined);
       return ok({ thread: session, reasoning: params.level, ovis: body(r) });
@@ -340,6 +373,8 @@ export async function faceCall(name: FapCallName, params: Json, port: FacePort):
       const r = await port.exec("claim", { session, secret: params.secret });
       return refused(r) ? fromRefusal(r) : ok({ thread: session, ovis: body(r) });
     }
+    // an agent's calls, for the pane it runs in (hub.ts browse): a person's device has its own way to the browser
+    default: return fail("unsupported", `Ovis does not offer ${name} here.`, "Use the browser in Ovis's right panel.", { op: name });
   }
 }
 
@@ -352,7 +387,7 @@ export function eventLine(line: Json): Json | Failure {
 }
 
 /**
- * `events` (spec section 3): Ovis's stream for one thread or all of the caller's, as the face's lines. With `until_idle`
+ * `events` (spec: Events): Ovis's stream for one thread or all of the caller's, as the face's lines. With `until_idle`
  * it ends with `idle` once the thread's turn (`from_turn`, else whatever runs) has ended, also when the turn ended
  * before the stream began, or when the child waits on a person or on its parent: that wakes the caller too.
  */
@@ -360,7 +395,8 @@ export async function faceEvents(params: Json, port: FacePort): Promise<LineStre
   const thread = typeof params.thread === "string" ? port.resolve(params.thread) : null;
   if (isFailure(thread)) return thread;
   if ((params.until_idle === true || params.from_turn !== undefined) && thread === null) return fail("invalid_arguments", "until_idle and from_turn need a thread.");
-  const after = typeof params.from_seq === "number" ? { epoch: port.epoch(), seq: params.from_seq } : params.replay === true ? { epoch: port.epoch(), seq: 0 } : undefined;
+  // `from_seq` names the first event to tell; Ovis's `after` names the last one already seen
+  const after = typeof params.from_seq === "number" ? { epoch: port.epoch(), seq: Math.max(0, params.from_seq - 1) } : params.replay === true ? { epoch: port.epoch(), seq: 0 } : undefined;
   const inner = port.stream?.({ ...(thread !== null && { session: thread }), ...(after && { after }) });
   if (!(inner instanceof LineStream)) return inner && isRecord(inner) ? fromRefusal(inner) : fail("unsupported", "Events reach this caller another way.");
   const turn = typeof params.from_turn === "string" ? params.from_turn : null;

@@ -7,22 +7,22 @@ import { HubConnections, LineStream } from "./connections.ts";
 import { FapEvents } from "./events.ts";
 import type { SidebarObserver } from "./sidebar-turn.ts";
 import { sessionSnapshot } from "../herdr/client.ts";
-import { FAP_CALL_SCHEMAS, FAP_CONTRACT, FAP_FACE, FAP_STREAM_SCHEMAS, HARNESS_LIMITS, LEGACY_CONTRACT, LEGACY_TOOL_SCHEMAS, STREAM_SCHEMAS, TOOL_SCHEMAS, UNASKED_HARNESSES, VIEW_VERBS, answer, fapCallName, harnessVerb, isRecord, isView, legacyVerb, refuse, type Contract, type HarnessToolSetting } from "../../shared/harness-tool.ts";
-import { eventLine, faceAnswer, faceCall, faceEvents, turnView, type FacePort } from "./fap-face.ts";
+import { BROWSER_CALLS, browserCall, FAP_CONTRACT, FAP_FACE, HARNESS_LIMITS, LEGACY_CONTRACT, LEGACY_TOOL_SCHEMAS, STREAM_SCHEMAS, TOOL_SCHEMAS, UNASKED_HARNESSES, VIEW_VERBS, answer, harnessVerb, isRecord, isView, legacyVerb, refuse, type Contract, type FapCallName, type HarnessToolSetting } from "../../shared/harness-tool.ts";
+import { callProblem, eventLine, faceAnswer, faceCall, faceEvents, givenArgs, turnView, type FacePort } from "./fap-face.ts";
 import { fail } from "./fap-errors.ts";
 import { FapFiles } from "./fap-files.ts";
 import type { ConversationTurn } from "../../shared/protocol.ts";
-import type { FapEvent } from "../../shared/harness-contract.generated.ts";
+import type { FapEvent, SessionState } from "../../shared/harness-contract.generated.ts";
 import { projectSafeCommand } from "../entries.ts";
 import { coreConnection } from "../herdr-core/runtime.ts";
 import type { AcpChildren } from "../acp/children.ts";
 import type { TurnEvent } from "../approvals/hub.ts";
 import { paneConversation } from "../conversation.ts";
-import { harnessPresets, personOnlyLaunch, resolveHarness, type HarnessCommand } from "./harnesses.ts";
+import { harnessPresets, type HarnessCommand } from "./harnesses.ts";
 import { PANE_RUN, PEER_RUN, RunStore, type Run } from "./runs.ts";
 import { cardShows, crossPcCards, type Card, type CardAsk, type CrossPcCards } from "./cards.ts";
 import { RemoteDriver } from "./drivers/remote.ts";
-import { personOnly, terminalWire } from "../../shared/agent-descriptions.ts";
+import { terminalWire } from "../../shared/agent-descriptions.ts";
 import { schemaPrompt, schemaProblem, strictProblem, structuredOutcome } from "./json-schema.ts";
 import { pcServerId } from "../../shared/machines.ts";
 import { Ledger, receiptOf, type ToolChild } from "./ledger.ts";
@@ -33,7 +33,7 @@ import { provePane, socketPeer, stillIn, type PaneReader } from "./pane-proof.ts
 import { OVIS_AGENT_LAUNCH_LABEL } from "./launch.ts";
 import { AcpDriver } from "./drivers/acp.ts";
 import { NativeFapDriver } from "./drivers/fap.ts";
-import { loadFapSpecs, nativeSpec } from "./fap-specs.ts";
+import { loadFapSpecs } from "./fap-specs.ts";
 import { hcFapCore, type FapCore } from "./drivers/core.ts";
 import { ModelChangeFailed, type ModelControl, type Refusal, type SessionDriver } from "./drivers/driver.ts";
 import { paneModelControl } from "../pane-model.ts";
@@ -42,6 +42,8 @@ import { hasNoControlCharacters } from "../../shared/launch-rules.ts";
 import { untrusted } from "./turns.ts";
 import { enqueue, keySent, markRefused, markSent, pending, queueAhead, queuedAs, queuedEntry, sentAs, type QueuedSend } from "./send-queue.ts";
 import { OWNER_LABEL } from "../herdr-core/layout-ops.ts";
+import type { BrowserCaller, BrowserCalls } from "./browser-calls.ts";
+import { BROWSER_CDP_ENV, TERMINAL_GRANT, type BuiltInBrowserLaunch } from "../../shared/browser-tools.ts";
 
 /** event streams one run may hold open at once */
 const STREAMS_PER_RUN = 4;
@@ -110,6 +112,15 @@ interface Options extends ViewOptions {
   readonly fetch?: typeof fetch;
   /** a pane's model and reasoning controls, as the composer's switch reaches them; tests give their own */
   readonly modelControl?: (pane: string) => Promise<ModelControl | null>;
+  /**
+   * the desktop app's built-in browser for a child on this PC whose harness has it as its browser (server/agent-launch.ts
+   * builtInBrowserFor), its token bound to the child's pane once that is made, and taken back when the start fails
+   */
+  readonly browser?: { issue: (kind: string) => (BuiltInBrowserLaunch & { key: string; bind: (pane: string) => void }) | null; drop: (key: string) => void };
+  /** the browser calls (`ovis_browser_*`), answered for the pane a run or a proved process is in; none where this PC offers no browser */
+  readonly browserCalls?: BrowserCalls;
+  /** the agent detected in a pane now (the session's snapshot), whose Browser tool choice a pane's browser calls follow */
+  readonly paneAgent?: (pane: string) => Promise<string | null>;
 }
 const PANE_CALL_FIELDS = new Set(["contract", "id", "principal", "pane_hint", "verb", "args"]);
 const hcPanes: PaneReader = {
@@ -221,12 +232,16 @@ export class AgentToolHub {
       for (const row of rows) void this.terminalOf(row).observe(row).catch(() => undefined);
     });
   }
-  /** A person typed into a pane through Ovis: a terminal child there is theirs from now on (G9). */
-  personTyped(paneId: string): void {
-    this.terminal.personTyped(paneId);
+  /**
+   * A person typed into a pane through Ovis: a terminal child there is theirs from now on (G9). Returns what hands it
+   * back, as it was, when nothing they sent reached it.
+   */
+  personTyped(paneId: string): () => void {
+    const took = this.terminal.personTyped(paneId);
     // what its agent parent queued there will never go: it ends now
     const row = this.ledger.children.get(paneId);
     if (row) this.pump(row);
+    return () => { if (took && row?.held) { row.held = false; this.ledger.save(); } };
   }
   get setting() { return this.options.setting(); }
   /** A turn a hook told of, for the terminal child it ran in (the approval hub's onTurn). */
@@ -261,14 +276,6 @@ export class AgentToolHub {
       return named?.opens(kind) ? named : refuse("unsupported", `The ${String(wire)} wire cannot open this harness here: open the agent in a terminal instead.`);
     }
     return drivers.find(driver => driver.opens(kind)) ?? refuse("start_failed", "This harness has no supported ACP adapter.");
-  }
-  /**
-   * An agent's call to drive what only a person may prompt, refused with the reason: an agent whose description says so,
-   * or a launch here whose program is that agent's under another name (personOnlyLaunch).
-   */
-  private personOnlyRefusal(kind: string): Refusal | null {
-    const why = personOnlyLaunch(kind, (this.options.resolve ?? resolveHarness)(kind), nativeSpec(kind, this.options.specsDir)?.command[0]);
-    return why && refuse("person_only", `${why.reason} See ${why.see}`);
   }
   /** A lead agent now (FAP design 11.0): a depth-0 run of this PC while the person has Lead agents on. */
   private isLead(run: { depth: number; started_by?: string | null; harness?: string }): boolean {
@@ -341,7 +348,7 @@ export class AgentToolHub {
     try { server.listen(this.address); chmodSync(this.address, 0o600); this.server = server; }
     finally { process.umask(mask); }
   }
-  close(): void { this.closed = true; this.unanswer(); this.cards.stale = null; this.watching?.(); this.acp.dispose(); this.fap.dispose(); this.connections.close(); this.server?.close(); this.server = null; }
+  close(): void { this.closed = true; this.options.browserCalls?.close(); this.unanswer(); this.cards.stale = null; this.watching?.(); this.acp.dispose(); this.fap.dispose(); this.connections.close(); this.server?.close(); this.server = null; }
   command(tokenFile: string) {
     const [command, ...args] = projectSafeCommand("agent-mcp");
     if (!command) throw new Error("Missing relay command.");
@@ -355,7 +362,7 @@ export class AgentToolHub {
   }
   private async call(input: unknown, signal: AbortSignal, socket: Socket): Promise<object> {
     if (!isRecord(input) || (input.contract !== FAP_FACE && input.contract !== FAP_CONTRACT && input.contract !== LEGACY_CONTRACT)) return refuse("unknown_contract", "Unknown contract.");
-    const reply = await this.answerCall(input, input.contract, signal, socket);
+    const reply = await this.answerCall(input.contract === FAP_FACE ? { ...input, args: givenArgs(input.args) } : input, input.contract, signal, socket);
     return input.contract === LEGACY_CONTRACT ? toLegacy(input.verb, reply) : input.contract === FAP_FACE ? faceAnswer(reply) : reply;
   }
   private async answerCall(input: Record<string, unknown>, contract: Contract, signal: AbortSignal, socket: Socket): Promise<object> {
@@ -367,7 +374,9 @@ export class AgentToolHub {
     const run = auth();
     if (!run && verb === "scope" && !this.closed && this.setting.level !== "off" && typeof token === "string") {
       const reservation = this.runs.discovery(token);
-      if (reservation) return answer("scope", { verbs: this.verbs(reservation, contract) });
+      // a child asks before its run is bound (an ACP agent at session/new): the browser calls are listed for its harness then too
+      const browser = contract !== LEGACY_CONTRACT && reservation?.harness && this.options.browserCalls?.offered(reservation.harness) ? BROWSER_CALLS : [];
+      if (reservation) return answer("scope", { verbs: [...this.verbs(reservation, contract), ...browser] });
     }
     if (!run) return deny();
     return this.act(run, auth, deny, contract, verb, args, signal, began);
@@ -380,10 +389,12 @@ export class AgentToolHub {
     const { verb, args, pane_hint: hint } = input;
     if (input.principal !== "pane" || Object.keys(input).some(k => !PANE_CALL_FIELDS.has(k)) || (hint !== undefined && (typeof hint !== "string" || !/^[A-Za-z0-9_-]{1,64}$/.test(hint)))) return refuse("bad_request", "Invalid pane call.");
     const stream = contract !== LEGACY_CONTRACT && verb === "events";
-    const valid = contract === FAP_FACE ? stream ? validArgs(FAP_STREAM_SCHEMAS.events, args) : fapCallName(verb) && validArgs(FAP_CALL_SCHEMAS[verb], args)
-      : stream ? validArgs(STREAM_SCHEMAS.events, args) : this.parse(contract, verb, args);
+    if (contract === FAP_FACE && verb !== "scope") { const problem = callProblem(verb, args); if (problem) return problem; }
+    const valid = contract === FAP_FACE || (stream ? validArgs(STREAM_SCHEMAS.events, args) : this.parse(contract, verb, args));
     if (verb !== "scope" && !valid) return refuse("bad_request", "Invalid or unexpected argument.");
     if (this.closed) return refuse("unavailable", "The Ovis server did not answer.");
+    // the browser calls start and send to no agent: the Built-in browser setting is their switch, not this one's
+    if (contract === FAP_FACE && browserCall(verb)) return this.paneBrowse(verb, args, hint as string | undefined, socket, signal);
     if (this.setting.level === "off") return refuse("tools_off", "Agent tools are off.");
     if (this.setting.level !== "start") return refuse("not_granted", "Let agents call other agents is off in Ovis.");
     const began = this.now();
@@ -408,7 +419,41 @@ export class AgentToolHub {
       return new LineStream(async (write, ended) => { try { await reply.run(write, ended); } finally { peer.close(); } });
     } finally { if (!kept) peer.close(); }
   }
+  /**
+   * A browser call from a pane hc started (browser-calls.ts): the pane is proved as for any pane call, and only the
+   * pane is the caller, so a pane Ovis manages may call too (its token run is the same pane).
+   */
+  private async paneBrowse(verb: string, args: unknown, hint: string | undefined, socket: Socket, signal: AbortSignal): Promise<object> {
+    const peer = socketPeer(socket);
+    const outside = fail("scope_denied", "This process is not in one of this PC's herdr-core panes.", "Do not retry: run it in a terminal of Ovis on this PC.", { ovis_code: "not_granted" });
+    if (!peer) return outside;
+    try {
+      const proof = await provePane(peer, hint, this.options.panes ?? hcPanes);
+      if (!proof || !stillIn(peer, proof.key)) return outside;
+      // what another PC's agent opened here reaches no browser of this PC, by its token or as its pane, also once agent
+      // tools are off and its run is gone (its row says so)
+      if (this.ledger.children.get(proof.key.pane)?.fromPeer || this.runs.tokenRuns(proof.key.pane).some(run => this.browserCaller(run) === null)) return fail("unsupported", `Ovis does not offer ${verb} to this agent here.`, "Do not retry.", { op: verb });
+      // the pane's agent decides whose Browser tool choice applies: not knowing it is no answer
+      let agent: string | null;
+      try { agent = await this.options.paneAgent?.(proof.key.pane) ?? null; }
+      catch { return fail("device_unavailable", "Ovis could not tell which agent runs in this pane: nothing was done.", "Call again in a moment.", { ovis_code: "pane_agent_unknown" }); }
+      return await this.browse({ pane: proof.key.pane, kind: TERMINAL_GRANT, born: proof.key.created_ms, ...(agent ? { agent } : {}) }, verb, args, signal);
+    } finally { peer.close(); }
+  }
+  /** the pane a run's browser calls act for: none for what another PC's agent opened here, which reaches no browser of this PC */
+  private browserCaller(run: Run): BrowserCaller | null {
+    if (run.harness === PEER_RUN || !run.self || run.started_by && this.runs.run(run.started_by)?.harness === PEER_RUN) return null;
+    return { pane: run.self, kind: run.harness === PANE_RUN ? TERMINAL_GRANT : run.harness };
+  }
+  private async browse(caller: BrowserCaller | null, verb: string, args: unknown, signal: AbortSignal): Promise<object> {
+    const problem = callProblem(verb, args);
+    if (problem) return problem;
+    if (!caller || !this.options.browserCalls) return fail("unsupported", `Ovis does not offer ${verb} to this agent here.`, "Do not retry.", { op: verb });
+    return this.options.browserCalls.call(caller, verb, args as Record<string, unknown>, signal);
+  }
   private async act(run: Run, auth: () => unknown, deny: () => Refusal, contract: Contract, verb: unknown, args: unknown, signal: AbortSignal, began: number): Promise<object> {
+    // counted by the browser's own limit, not this one: a page is read and acted on in many small steps
+    if (contract === FAP_FACE && browserCall(verb)) return this.browse(this.browserCaller(run), verb, args, signal);
     if (!this.runs.takeCall(run.id, this.now())) return refuse("rate_limited", "Too many calls in the past minute.");
     if (verb === "scope") {
       // a parent may still end what it started after its grant shrinks
@@ -416,7 +461,9 @@ export class AgentToolHub {
       const verbs = this.verbs(run, contract), ends = fap ? ["interrupt", "close", "events"] : ["stop"];
       const ownsChild = !verbs.includes(ends[0]!) && [...this.ledger.children.values()].some(row => row.starter === run.id);
       const listed = ownsChild ? [...verbs, ...ends] : fap && verbs.includes("open") ? [...verbs, "events"] : verbs;
-      return answer("scope", { verbs: fap && this.leadChild(run) ? [...listed, "report"] : listed });
+      const caller = fap ? this.browserCaller(run) : null;
+      const browser = caller && this.options.browserCalls?.offered(caller.kind) ? BROWSER_CALLS : [];
+      return answer("scope", { verbs: [...fap && this.leadChild(run) ? [...listed, "report"] : listed, ...browser] });
     }
     if (contract === FAP_FACE) return this.face(run, auth, deny, verb, args, signal, began);
     return this.dispatch(run, auth, deny, contract, verb, args, signal, began);
@@ -454,9 +501,6 @@ export class AgentToolHub {
     const session = String(args.session ?? "");
     if (verb === "open") {
       const localSpec = !call.legacy && (args.on === undefined || args.on === "local") && (args.wire === undefined || args.wire === "fap");
-      // whatever the grant says, on this PC or another: an agent only a person may prompt is never an agent's child
-      const barred = this.personOnlyRefusal(String(args.harness));
-      if (barred) return barred;
       if (run.depth < this.setting.depth && !this.granted(String(args.harness), localSpec && this.isLead(run))) return refuse("not_granted", "This harness was not enabled.");
       if (!allowed()) return refuse("depth_exceeded", "This run is at its depth limit.");
       if (!call.legacy && args.on !== undefined && args.on !== "local") return this.openOn(run, args, allowed, deny, signal, began);
@@ -507,9 +551,6 @@ export class AgentToolHub {
     // a claim waits in the current owner's queue: what that owner already asked runs first, and nothing it asks after
     if (verb === "claim") return this.serial(row.starter, async () => allowed() ? this.claim(run, row, String(args.secret)) : deny());
     if (row.starter !== run.id) return refuse("not_owner", "Not your child.");
-    // a child opened before its agent became a person's only takes no more tasks or settings; it can still be read and closed
-    const barred = verb === "send" || verb === "model" && (args.model !== undefined || args.effort !== undefined) ? this.personOnlyRefusal(row.harness) : null;
-    if (barred) return barred;
     // still this run's own child: checked again after every wait, since a restarted lead may claim it meanwhile
     const mine = () => !!allowed() && this.ledger.children.get(session) === row && row.starter === run.id;
     // a lane's reports stay readable after it ended, until its lead closes it (FAP design 11.9)
@@ -534,7 +575,10 @@ export class AgentToolHub {
     if (verb === "model") return this.serial(run.id, async () => mine() ? this.model(row, args, mine) : allowed() ? refuse("not_owner", "Not your child.") : deny());
     if (verb === "interrupt") return this.serial(run.id, async () => {
       if (!mine()) return allowed() ? refuse("not_owner", "Not your child.") : deny();
-      const out = await driver.interrupt(row, args.turn);
+      // a queued turn id names the turn it was sent as; one still waiting (or never sent) has nothing running to stop
+      const queued = typeof args.turn === "string" ? queuedEntry(row, args.turn) : undefined;
+      if (queued && queued.started === null) return answer("interrupted", { session, turn_id: queued.id, outcome: "already_ended" });
+      const out = await driver.interrupt(row, queued?.started ?? args.turn);
       if (isRefusal(out)) return out;
       // nothing was sent or pressed: nothing changed, so no audit row and no receipt
       if (out.outcome === "already_ended") return answer("interrupted", { session, turn_id: out.turn_id, outcome: out.outcome });
@@ -565,6 +609,9 @@ export class AgentToolHub {
         }
         // a key that already named a sent turn is a retry of it: the driver answers the first; one a queued message took
         // answers with that message's queued id, as its first receipt did
+        // an attached agent whose spec changed takes nothing more, queued or not
+        const changed = driver === this.fap ? this.fap.specChanged(row) : null;
+        if (changed) return changed;
         const retry = keySent(row, key) && !row.queue?.some(entry => entry.key === key);
         const queued = follows && !retry ? queueAhead(row, task, key, this.now(), run.id) : null;
         if (queued) { this.ledger.save(); return queued; }
@@ -577,6 +624,14 @@ export class AgentToolHub {
         this.ledger.save();
         this.pump(row);
         return held;
+      }
+      // the FAP face's close without force leaves a running turn, or one waiting to go, alone (spec: Thread setup, Closing):
+      // checked here, after every check above and in the child's own queue, so no send slips in between
+      if (args.unless_running === true && !row.held) {
+        // a state that cannot be read does not keep the child: close goes on, as a forced one would
+        const now = await driver.state(row, true).catch(() => ({ state: "idle" }) as SessionState);
+        if (now.state === "working" || now.state === "waiting_human" || now.state === "waiting_parent" || pending(row).length > 0)
+          return answer("closed", { session, closed: false, state: now });
       }
       const refused = await driver.close(row, signal);
       if (refused) return refused;
@@ -768,8 +823,8 @@ export class AgentToolHub {
     const driver = this.driverOf(row), granted = () => this.ledger.children.get(row.terminal) === row && this.granted(row.harness, row.lead === true) && (!row.lead || this.setting.lead === true) && senderMay();
     if (!senderMay()) return this.refuseQueued(row, head, "The run that sent this message may no longer send to this thread.");
     const args = { task: head.task, ...(head.key !== null && { key: head.key }) };
-    const blocked = this.personOnlyRefusal(row.harness) ?? (row.held ? refuse("taken_over", "A person took this session over before the queued message was sent.")
-      : this.revokedGrant(row) ?? (granted() ? null : refuse("not_granted", "The grant ended before the queued message was sent.")));
+    const blocked = row.held ? refuse("taken_over", "A person took this session over before the queued message was sent.")
+      : this.revokedGrant(row) ?? (granted() ? null : refuse("not_granted", "The grant ended before the queued message was sent."));
     if (blocked) return this.refuseQueued(row, head, blocked.error.message);
     // marked before it goes: a restart that finds the mark cannot tell whether it reached the agent, and never sends it again
     head.sending = true; this.ledger.save();
@@ -856,23 +911,24 @@ export class AgentToolHub {
   }
   /** One call of the face (fap-face.ts), counted as one call of the run however many of Ovis's own it takes. */
   private async face(run: Run, auth: () => unknown, deny: () => Refusal, verb: unknown, args: unknown, signal: AbortSignal, began: number): Promise<object> {
+    const problem = callProblem(verb, args);
+    if (problem) return problem;
     const port = this.facePort(run, (v, a) => this.dispatch(run, auth, deny, FAP_CONTRACT, v, a, signal, began));
     if (verb === "events") {
-      if (!validArgs(FAP_STREAM_SCHEMAS.events, args)) return fail("invalid_arguments", "Invalid or unexpected argument.");
       port.stream = inner => !this.verbs(run).includes("open") && ![...this.ledger.children.values()].some(row => row.starter === run.id) ? deny() : this.stream(run, auth, inner);
-      return faceEvents(args, port);
+      return faceEvents(args as Record<string, unknown>, port);
     }
-    if (!fapCallName(verb) || !validArgs(FAP_CALL_SCHEMAS[verb], args)) return fail("invalid_arguments", "Unknown call, or an invalid or unexpected argument.", "Check the call's parameters.");
-    return faceCall(verb, args, port);
+    return faceCall(verb as FapCallName, args as Record<string, unknown>, port);
   }
   /** A person's device calling the face: the same calls as its fap/1 ones (`device`), with no thread names or files of its own. */
   private async deviceFace(input: Record<string, unknown>, who: { id: string; role: "drive" | "watch" }, signal: AbortSignal): Promise<object> {
-    const { verb } = input, args = input.args ?? {};
+    const { verb } = input, args = givenArgs(input.args ?? {});
     const exec = (v: string, a: unknown) => this.device({ contract: FAP_CONTRACT, verb: v, args: a }, who, signal);
     if (verb === "scope") return faceAnswer(await exec("scope", {}));
     if (verb === "events") return fail("unsupported", "Events reach a device on its WebSocket (fap-events).");
-    if (!fapCallName(verb) || !validArgs(FAP_CALL_SCHEMAS[verb], args)) return fail("invalid_arguments", "Unknown call, or an invalid or unexpected argument.", "Check the call's parameters.");
-    return faceCall(verb, args, {
+    const problem = callProblem(verb, args);
+    if (problem) return problem;
+    return faceCall(verb as FapCallName, args as Record<string, unknown>, {
       exec: async (v, a) => await exec(v, a) as Record<string, unknown>,
       resolve: thread => thread, child: () => null, named: () => null, files: () => null, epoch: () => this.events.epoch,
       rename: () => fail("unsupported", "A device names no thread."),
@@ -887,9 +943,7 @@ export class AgentToolHub {
     const t = verb === "read" || session.includes("/") ? null : await (this.options.core ?? hcFapCore).get(session).catch(() => null);
     if (t?.labels[OWNER_LABEL] !== "user") return refuse("unknown_session", "Unknown session.");
     this.ledger.auditRefusal({ run: run.id, self: run.self, principal: run.harness === PANE_RUN ? "pane" : "agent" }, session, t.labels["ovis.agent"] ?? "terminal", verb === "close" ? "close" : verb === "interrupt" ? "interrupt" : "send");
-    // on a person's own Antigravity, say why an agent may not reach it even through its own child
-    const why = personOnly(t.labels["ovis.agent"] ?? "");
-    return refuse("not_owner", `This terminal belongs to a person: an agent cannot type into it, stop its turn or close it.${why ? ` ${why.reason} See ${why.see}` : ""}`);
+    return refuse("not_owner", "This terminal belongs to a person: an agent cannot type into it, stop its turn or close it.");
   }
   /**
    * The events stream (FAP design 1.9): this run's own children only, rechecked before every line, as facts with no text.
@@ -1042,6 +1096,12 @@ export class AgentToolHub {
       if (acp) {
         // an ACP child: a person's Stop is the hold the chat's Stop takes; its words go through its chat
         if (verb === "interrupt") {
+          // a named turn stops only when it is the one running: any other id stops nothing
+          if (args.turn !== undefined) {
+            const last = child?.turns.at(-1), current = child && last && last.end === null ? `${child.id}.${last.n}` : null;
+            if (args.turn !== current) return child?.turns.some(t => `${child.id}.${t.n}` === args.turn)
+              ? answer("interrupted", { session, turn_id: String(args.turn), outcome: "already_ended" }) : refuse("unknown_session", "Unknown turn.", "no_turn");
+          }
           if (!acp.client.connected || !acp.client.session) return refuse("unavailable", "No connected ACP child.");
           const generation = await acp.client.hold(acp.client.session).catch(() => null);
           if (generation === null) return refuse("unavailable", "The keeper could not confirm the hold.");
@@ -1189,7 +1249,7 @@ export class AgentToolHub {
     const regranted = () => this.closed || this.setting.level !== "start" || !this.setting.harnesses.includes(ask.harness) || !run || run.depth >= this.setting.depth || !this.runs.run(ask.run)
       || (card.grant !== undefined && card.state.state === "approved" && card.state.by.startsWith("always:") && !this.cards.granted(card.grant))
       ? refuse("not_granted", "The grant changed after the card was answered.") : null;
-    const changed = this.personOnlyRefusal(ask.harness) ?? regranted();
+    const changed = regranted();
     if (changed || !run) return changed ?? refuse("not_granted", "The run that asked has ended.");
     if (!pc || pc.state !== "connected") return refuse("unavailable", "That PC is not connected now.");
     if (ask.machine.server_id !== null && pcServerId(pc) !== ask.machine.server_id) return refuse("not_granted", "That PC is no longer the one the card named.");
@@ -1222,7 +1282,8 @@ export class AgentToolHub {
     if (!allowed()) return deny();
     if (verb === "send" && this.revokedGrant(row)) return this.revokedGrant(row)!;
     if (verb === "send" && isRecord(args.answer)) return this.remote.answer();
-    const { session: _session, ...rest } = args;
+    // a child on another PC closes there at once: that PC's Ovis may not know `unless_running`
+    const { session: _session, unless_running: _unlessRunning, ...rest } = args;
     const out = await this.remote.forward(row, verb, rest, signal);
     const refused = out.kind === "refusal" && isRecord(out.error) ? String(out.error.code) : null;
     if (verb === "close" && (refused === null || refused === "unknown_session")) return this.drop(row);
@@ -1326,26 +1387,37 @@ export class AgentToolHub {
       : expired() ? refuse("time_limit", "This child no longer starts new work.") : null;
     // what another PC's agent opens here is a leaf: at the depth limit, it opens nothing more without a card of its own
     const depth = run.harness === PEER_RUN ? Math.max(run.depth + 1, this.setting.depth) : run.depth + 1;
-    let key = this.runs.reserve(depth);
-    let opened = await driver.open({ run, kind, cwd, key, args, regranted, lead });
-    // a failed ACP start falls to the terminal wire when the caller named no wire (FAP design 9.1); /0 stays on ACP
-    if (isRefusal(opened) && opened.error.code === "start_failed" && driver.wire === "acp" && args.wire === undefined && !legacy && this.terminal.opens(kind)) {
-      driver = this.terminal;
-      key = this.runs.reserve(depth);
-      opened = await driver.open({ run, kind, cwd, key, args, regranted, lead });
-    }
-    if (isRefusal(opened)) return opened;
+    let key = this.runs.reserve(depth, this.browserCaller(run) === null ? undefined : kind);
+    // a child this PC starts itself (on the ACP or terminal wire) gets the built-in browser where its harness has it: as
+    // the browser calls of its own `ovis-agent` door, and the endpoint in its environment for a browser tool of its own
+    const granted = driver === this.acp || driver === this.terminal ? this.options.browser?.issue(kind) ?? null : null;
+    const browser = granted ? { env: { [BROWSER_CDP_ENV.url]: granted.url, [BROWSER_CDP_ENV.tokenFile]: granted.tokenFile } } : undefined;
+    const dropBrowser = () => { if (granted) this.options.browser!.drop(granted.key); };
+    let opened: ToolChild | Refusal;
+    try {
+      opened = await driver.open({ run, kind, cwd, key, args, regranted, lead, ...(browser && { browser }) });
+      // a failed ACP start falls to the terminal wire when the caller named no wire (FAP design 9.1); /0 stays on ACP
+      if (isRefusal(opened) && opened.error.code === "start_failed" && driver.wire === "acp" && args.wire === undefined && !legacy && this.terminal.opens(kind)) {
+        driver = this.terminal;
+        key = this.runs.reserve(depth, this.browserCaller(run) === null ? undefined : kind);
+        opened = await driver.open({ run, kind, cwd, key, args, regranted, lead, ...(browser && { browser }) });
+      }
+    } catch (error) { dropBrowser(); throw error; }
+    if (isRefusal(opened)) { dropBrowser(); return opened; }
     const row = opened;
     // the thread's schema, kept with it: every send to it carries it
     if (isRecord(args.json_schema)) { row.schema = args.json_schema; this.ledger.save(); }
+    if (this.browserCaller(run) === null || this.ledger.children.get(run.self)?.fromPeer) { row.fromPeer = true; this.ledger.save(); }
     const receipt = receiptOf(this.ledger.audit(row, legacy ? "start" : "open", null), "open", typeof args.key === "string" ? args.key : null, false, "confirmed");
     if (!allowed() || !this.granted(kind, driver === this.fap && lead) || run.depth >= this.setting.depth || !leadHolds()) {
       key.cancel();
       // nothing may outlive a grant that changed while it started
       if (!(await driver.close(row, signal).catch(() => refuse("unavailable", "")))) { this.ledger.audit(row, legacy ? "stop" : "close", null); this.ledger.children.delete(row.terminal); this.ledger.save(); }
+      dropBrowser();
       return refuse("not_granted", "The grant changed while starting.");
     }
     key.bind({ self: row.terminal, depth, root: run.root, harness: kind, started_by: run.id });
+    granted?.bind(row.terminal);
     // the secret that lets a new run of this lead claim the child (FAP design 11.5): shown once, kept as its hash
     const claim = row.lead ? newClaim() : null;
     if (claim) { row.claim = claimHash(claim); if (typeof args.key === "string") row.open_key = args.key; this.ledger.save(); }
